@@ -1,0 +1,116 @@
+SearchLibrium — Simulated Annealing Run
+Run ID       : llm_assistant
+Started      : 20261119_161545
+Output dir   : sa_runs\sa_llm_assistant_20261119_161545
+Criterions   : [('bic', -1)]
+Models       : ['multinomial']
+tI=60, tF=0.01, steps=5, iter/step=3
+────────────────────────────────────────────────────────────
+════════════════════════════════════════════════════════════
+  Initial Solution
+════════════════════════════════════════════════════════════
+Objectives:
+  [0] (Minimise) bic = 563.5489
+
+Model Statistics:
+----------------------------------------------------------------------
+  Model Summary: MNL
+  Time: 0.3s
+  Individuals: 210
+----------------------------------------------------------------------
+  Proportion of Alternatives
+                    air    train      bus      car
+  Observed:       0.276    0.300    0.143    0.281
+  Predicted:      0.284    0.258    0.129    0.329
+----------------------------------------------------------------------
+  Variable         Distr      Coeff        SE      z-val        p-val
+----------------------------------------------------------------------
+  FIXED PARAMETERS
+--------------------
+  size.train                  0.5669     0.1560     3.635     0.000 (***)
+  size.bus                    0.0668     0.1965     0.340     0.734 (-) 
+  size.car                    0.4048     0.1632     2.481     0.013 (*) 
+  vcost                      -0.0148     0.0051    -2.931     0.003 (**)
+  travel                     -0.0033     0.0006    -5.254     0.000 (***)
+----------------------------------------------------------------------
+  GOODNESS OF FIT
+----------------------------------------------------------------------
+  In-Sample
+  LOGLIK = -268  |  AIC = 547  |  BIC = 564  |  McFadden Adj.R²: = 0.078
+----------------------------------------------------------------------
+  Significance:  0 '(***)' 0.001 '(**)' 0.01 '(*)' 0.05 '(.)' 0.1 '(-)' 1
+----------------------------------------------------------------------
+
+Specification:
+asvars   =  ['vcost', 'travel']
+isvars   =  ['size']
+randvars =  {}
+bcvars   =  []
+corvars  =  []
+bctrans  =  False
+asc_ind  =  True
+model    =  multinomial
+model descr = MNL
+
+SA[llm_assistant] step       1/5 | T=      60 | curr=541.9188 | best=541.9188 | acc=1 | t=5.2s
+SA[llm_assistant] step       2/5 | T=   6.817 | curr=541.9188 | best=541.9188 | acc=2 | t=5.7s
+SA[llm_assistant] step       3/5 | T=  0.7746 | curr=541.9188 | best=541.9188 | acc=4 | t=6.0s
+SA[llm_assistant] step       4/5 | T= 0.08801 | curr=541.9188 | best=541.9188 | acc=7 | t=6.4s
+SA[llm_assistant] step       5/5 | T=    0.01 | curr=541.9188 | best=541.9188 | acc=7 | t=6.8s
+════════════════════════════════════════════════════════════
+  EXPLORATION SUMMARY
+════════════════════════════════════════════════════════════
+  Unique specifications explored : 28
+  Cache hits                     : 4
+  Cache hit rate                 : 14.3%
+════════════════════════════════════════════════════════════
+════════════════════════════════════════════════════════════
+  Final Solution
+════════════════════════════════════════════════════════════
+Objectives:
+  [0] (Minimise) bic = 541.9188
+
+Model Statistics:
+----------------------------------------------------------------------
+  Model Summary: MNL
+  Time: 0.2s
+  Individuals: 210
+----------------------------------------------------------------------
+  Proportion of Alternatives
+                    air    train      bus      car
+  Observed:       0.276    0.300    0.143    0.281
+  Predicted:      0.242    0.241    0.130    0.387
+----------------------------------------------------------------------
+  Variable         Distr      Coeff        SE      z-val        p-val
+----------------------------------------------------------------------
+  FIXED PARAMETERS
+--------------------
+  income.train               -0.0561     0.0104    -5.378     0.000 (***)
+  income.bus                 -0.0350     0.0110    -3.188     0.001 (**)
+  income.car                 -0.0450     0.0094    -4.799     0.000 (***)
+  size.train                  0.6238     0.1873     3.330     0.001 (***)
+  size.bus                    0.0190     0.2434     0.078     0.938 (-) 
+  size.car                   -0.0493     0.1913    -0.258     0.797 (-) 
+  wait                       -0.0392     0.0061    -6.468     0.000 (***)
+----------------------------------------------------------------------
+  GOODNESS OF FIT
+----------------------------------------------------------------------
+  In-Sample
+  LOGLIK = -252  |  AIC = 518  |  BIC = 542  |  McFadden Adj.R²: = 0.134
+----------------------------------------------------------------------
+  Significance:  0 '(***)' 0.001 '(**)' 0.01 '(*)' 0.05 '(.)' 0.1 '(-)' 1
+----------------------------------------------------------------------
+
+Specification:
+asvars   =  ['wait']
+isvars   =  ['income', 'size']
+randvars =  {}
+bcvars   =  []
+corvars  =  []
+bctrans  =  True
+asc_ind  =  False
+model    =  multinomial
+model descr = MNL
+
+#Converged=22; #Not Converged=9
+#Accepted=7; #Not Accepted=5

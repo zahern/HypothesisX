@@ -1,0 +1,114 @@
+SearchLibrium — Simulated Annealing Run
+Run ID       : llm_assistant
+Started      : 20261119_161942
+Output dir   : sa_runs\sa_llm_assistant_20261119_161942
+Criterions   : [('bic', -1)]
+Models       : ['multinomial']
+tI=60, tF=0.01, steps=5, iter/step=3
+────────────────────────────────────────────────────────────
+════════════════════════════════════════════════════════════
+  Initial Solution
+════════════════════════════════════════════════════════════
+Objectives:
+  [0] (Minimise) bic = 603.1656
+
+Model Statistics:
+----------------------------------------------------------------------
+  Model Summary: MNL
+  Time: 0.6s
+  Individuals: 210
+----------------------------------------------------------------------
+  Proportion of Alternatives
+                    air    train      bus      car
+  Observed:       0.276    0.300    0.143    0.281
+  Predicted:      0.315    0.209    0.145    0.331
+----------------------------------------------------------------------
+  Variable         Distr      Coeff        SE      z-val        p-val
+----------------------------------------------------------------------
+  FIXED PARAMETERS
+--------------------
+  income.train               -0.0016     0.0070    -0.226     0.821 (-) 
+  income.bus                 -0.0201     0.0082    -2.436     0.015 (*) 
+  income.car                 -0.0051     0.0071    -0.719     0.472 (-) 
+  vcost                      -0.0428     0.0153    -2.794     0.005 (**)
+  travel                     -0.0053     0.0019    -2.793     0.005 (**)
+  gcost                       0.0250     0.0136     1.836     0.066 (.) 
+----------------------------------------------------------------------
+  GOODNESS OF FIT
+----------------------------------------------------------------------
+  In-Sample
+  LOGLIK = -286  |  AIC = 583  |  BIC = 603  |  McFadden Adj.R²: = 0.019
+----------------------------------------------------------------------
+  Significance:  0 '(***)' 0.001 '(**)' 0.01 '(*)' 0.05 '(.)' 0.1 '(-)' 1
+----------------------------------------------------------------------
+
+Specification:
+asvars   =  ['vcost', 'travel', 'gcost']
+isvars   =  ['income']
+randvars =  {}
+bcvars   =  []
+corvars  =  []
+bctrans  =  True
+asc_ind  =  True
+model    =  multinomial
+model descr = MNL
+
+SA[llm_assistant] step       1/5 | T=      60 | curr=541.9188 | best=541.9188 | acc=3 | t=5.7s
+SA[llm_assistant] step       2/5 | T=   6.817 | curr=526.8996 | best=526.8996 | acc=5 | t=6.2s
+SA[llm_assistant] step       3/5 | T=  0.7746 | curr=526.8996 | best=526.8996 | acc=5 | t=6.5s
+SA[llm_assistant] step       4/5 | T= 0.08801 | curr=526.8996 | best=526.8996 | acc=5 | t=7.0s
+SA[llm_assistant] step       5/5 | T=    0.01 | curr=526.8996 | best=526.8996 | acc=5 | t=7.4s
+════════════════════════════════════════════════════════════
+  EXPLORATION SUMMARY
+════════════════════════════════════════════════════════════
+  Unique specifications explored : 31
+  Cache hits                     : 5
+  Cache hit rate                 : 16.1%
+════════════════════════════════════════════════════════════
+════════════════════════════════════════════════════════════
+  Final Solution
+════════════════════════════════════════════════════════════
+Objectives:
+  [0] (Minimise) bic = 526.8996
+
+Model Statistics:
+----------------------------------------------------------------------
+  Model Summary: MNL
+  Time: 0.1s
+  Individuals: 210
+----------------------------------------------------------------------
+  Proportion of Alternatives
+                    air    train      bus      car
+  Observed:       0.276    0.300    0.143    0.281
+  Predicted:      0.253    0.208    0.137    0.402
+----------------------------------------------------------------------
+  Variable         Distr      Coeff        SE      z-val        p-val
+----------------------------------------------------------------------
+  FIXED PARAMETERS
+--------------------
+  income.train               -0.0258     0.0055    -4.706     0.000 (***)
+  income.bus                 -0.0328     0.0063    -5.201     0.000 (***)
+  income.car                 -0.0415     0.0077    -5.363     0.000 (***)
+  wait                       -0.0340     0.0051    -6.719     0.000 (***)
+----------------------------------------------------------------------
+  GOODNESS OF FIT
+----------------------------------------------------------------------
+  In-Sample
+  LOGLIK = -253  |  AIC = 514  |  BIC = 527  |  McFadden Adj.R²: = 0.132
+----------------------------------------------------------------------
+  Significance:  0 '(***)' 0.001 '(**)' 0.01 '(*)' 0.05 '(.)' 0.1 '(-)' 1
+----------------------------------------------------------------------
+
+Specification:
+asvars   =  ['wait']
+isvars   =  ['income']
+randvars =  {}
+bcvars   =  []
+corvars  =  []
+bctrans  =  True
+asc_ind  =  False
+model    =  multinomial
+model descr = MNL
+
+#Converged=24; #Not Converged=7
+#Accepted=5; #Not Accepted=10

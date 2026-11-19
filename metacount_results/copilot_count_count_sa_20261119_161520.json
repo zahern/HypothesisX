@@ -1,0 +1,306 @@
+{
+  "config": {
+    "output_dir": "metacount_results",
+    "experiment_name": "copilot_count",
+    "search_description": "LLM-orchestrated count search; objective=bic",
+    "save_json": true,
+    "checkpoint_every": 0,
+    "checkpoint_name": ""
+  },
+  "family": "count",
+  "algorithm": "sa",
+  "metadata": {
+    "variables": [
+      "LENGTH",
+      "INCLANES",
+      "DECLANES",
+      "WIDTH",
+      "MXMEDSH",
+      "SPEED",
+      "URB",
+      "GRADEBR",
+      "MXGRDIFF",
+      "CURVES",
+      "ACCESS",
+      "ADTLANE",
+      "INTECHAG",
+      "AVEPRE"
+    ],
+    "n_variables": 14,
+    "algorithm": "sa",
+    "max_iter": 5,
+    "seed": 0,
+    "hyperparameters": {
+      "max_iter": 5,
+      "mutation_rate": 0.3,
+      "step_size": 1,
+      "min_changes": 1,
+      "max_changes": 5,
+      "n_starts": 3,
+      "alpha": 0.995
+    },
+    "objective": "bic",
+    "max_time": null,
+    "refit": false,
+    "elapsed_seconds": 257.14726066589355
+  },
+  "result": {
+    "algorithm": "sa",
+    "seed": 0,
+    "solutions": [
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        5,
+        0,
+        0,
+        0,
+        0,
+        3,
+        0,
+        1,
+        1,
+        0,
+        1,
+        4,
+        3,
+        0,
+        3,
+        0,
+        2,
+        3,
+        0,
+        1,
+        1
+      ],
+      [
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        4,
+        3,
+        4,
+        2,
+        4,
+        2,
+        4,
+        1,
+        1,
+        0,
+        1,
+        1,
+        1,
+        1,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        2,
+        0,
+        4,
+        2,
+        3,
+        3,
+        2,
+        1,
+        2,
+        4,
+        3,
+        0,
+        4,
+        3,
+        1,
+        2,
+        0
+      ]
+    ],
+    "scores": [
+      1935.2467608747706,
+      2223.693851842947,
+      2340.9299917097596
+    ],
+    "best_solution": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1,
+      0,
+      5,
+      0,
+      0,
+      0,
+      0,
+      3,
+      0,
+      1,
+      1,
+      0,
+      1,
+      4,
+      3,
+      0,
+      3,
+      0,
+      2,
+      3,
+      0,
+      1,
+      1
+    ],
+    "best_score": 1935.2467608747706,
+    "model_spec": {
+      "fixed_terms": [
+        "URB"
+      ],
+      "rdm_terms": [
+        "AVEPRE:uniform"
+      ],
+      "rdm_cor_terms": [],
+      "grouped_terms": [],
+      "hetro_in_means": [
+        "MXGRDIFF"
+      ],
+      "hetro_in_variances": [],
+      "zi_terms": [],
+      "membership_terms": [],
+      "class_membership": null,
+      "dispersion": 1,
+      "latent_classes": 1,
+      "group_id_col": null
+    },
+    "search_stats": [
+      [
+        {
+          "iter": 0,
+          "temperature": 50000.0,
+          "best": 1935.2467608747706,
+          "archive_size": 1
+        },
+        {
+          "iter": 1,
+          "temperature": 49750.0,
+          "best": 1935.2467608747706,
+          "archive_size": 1
+        },
+        {
+          "iter": 2,
+          "temperature": 49501.25,
+          "best": 1935.2467608747706,
+          "archive_size": 1
+        },
+        {
+          "iter": 3,
+          "temperature": 49253.74375,
+          "best": 1935.2467608747706,
+          "archive_size": 1
+        },
+        {
+          "iter": 4,
+          "temperature": 49007.47503125,
+          "best": 1935.2467608747706,
+          "archive_size": 1
+        }
+      ],
+      [
+        {
+          "iter": 0,
+          "temperature": 2022.923939821169,
+          "best": 2251.6480255746264,
+          "archive_size": 1
+        },
+        {
+          "iter": 1,
+          "temperature": 2012.8093201220631,
+          "best": 2223.693851842947,
+          "archive_size": 1
+        },
+        {
+          "iter": 2,
+          "temperature": 2002.7452735214529,
+          "best": 2223.693851842947,
+          "archive_size": 1
+        },
+        {
+          "iter": 3,
+          "temperature": 1992.7315471538454,
+          "best": 2223.693851842947,
+          "archive_size": 1
+        },
+        {
+          "iter": 4,
+          "temperature": 1982.7678894180763,
+          "best": 2223.693851842947,
+          "archive_size": 1
+        }
+      ],
+      [
+        {
+          "iter": 0,
+          "temperature": 2250.281650886798,
+          "best": 2439.62547212731,
+          "archive_size": 1
+        },
+        {
+          "iter": 1,
+          "temperature": 2239.030242632364,
+          "best": 2439.62547212731,
+          "archive_size": 1
+        },
+        {
+          "iter": 2,
+          "temperature": 2227.8350914192024,
+          "best": 2340.9299917097596,
+          "archive_size": 1
+        },
+        {
+          "iter": 3,
+          "temperature": 2216.6959159621065,
+          "best": 2340.9299917097596,
+          "archive_size": 1
+        },
+        {
+          "iter": 4,
+          "temperature": 2205.6124363822955,
+          "best": 2340.9299917097596,
+          "archive_size": 1
+        }
+      ]
+    ],
+    "stats_csv": [
+      "results\\sa_search_stats_seed0_config0_20261119_161245.csv",
+      "results\\sa_search_stats_seed1_config0_20261119_161413.csv",
+      "results\\sa_search_stats_seed2_config0_20261119_161520.csv"
+    ]
+  }
+}

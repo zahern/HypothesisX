@@ -188,6 +188,16 @@ class SpecSpace:
         if term.key() in present:
             return False, "term already present"
 
+        # Terms that differ only in their distribution share one design
+        # column, so they cannot coexist: change the distribution of the
+        # existing term instead of adding a second copy of it.
+        base = (term.variable, term.transform, term.taste, term.interaction)
+        if any(
+            (t.variable, t.transform, t.taste, t.interaction) == base
+            for t in state
+        ):
+            return False, "term with the same components is already present"
+
         def varies(var: str) -> bool:
             if self.alternatives and var in self.alternatives:
                 return True
