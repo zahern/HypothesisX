@@ -121,6 +121,15 @@ def timer(name="Code block"):
 max_exp_val = 700
 max_val, min_val = 1e+30, 1e-30
 
+# Gradient infinity-norm below which a point counts as stationary even when
+# the optimiser reported failure (see _accept_stationary_point).  Calibrated
+# on TravelMode MNL fits: genuine convergences reach ~4e-8, SLSQP's
+# "iteration/line-search limit" false negatives sit at ~1.7e-6, and fits that
+# really did run out of iterations at ~1.2e-4, so 1e-5 splits the two with ~6x
+# and ~12x margin.  It is a floor, not an override: a caller asking for a
+# looser ``gtol`` gets its own tolerance instead.
+_STATIONARITY_TOL = 1e-5
+
 ''' ---------------------------------------------------------- '''
 ''' ERROR CHECKING AND LOGGING                                 '''
 ''' ---------------------------------------------------------- '''
@@ -560,6 +569,7 @@ class MultinomialLogit(DiscreteChoiceModel):
         args = (kwargs.get('betas',self.betas), kwargs.get('X',self.X), self.y, self.weights, self.avail,
                 self.maxiter, self.ftol, self.gtol, self.jac)
         result = self.optimizer(*args)  # Unpack the tuple and apply the optimizer
+        self._accept_stationary_point(result)
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # Save predicted and observed probabilities to display in summary
@@ -587,6 +597,32 @@ class MultinomialLogit(DiscreteChoiceModel):
             self.post_process(result, self.Xnames, sample_size)
     # }
 
+
+    def _accept_stationary_point(self, result):
+        """Record a failed fit as successful when the point is stationary.
+
+        SLSQP reports ``success=False`` whenever its line search or iteration
+        budget gives up first, which also happens at a point it can no longer
+        improve.  ``post_process`` turns that into ``converged=False``, and a
+        specification search then discards a better-fitting model as invalid.
+        ``get_loglik_and_gradient`` records the achieved gradient in
+        ``gtol_res``, so a negligible gradient separates this from a fit that
+        genuinely stopped short of a solution.
+
+        Only gradient-based fits are re-checked: without a gradient there is
+        nothing to test, and computing one would silently change the problem
+        the caller asked to solve.
+        """
+        if result.get('success', False) or not self.return_grad:
+            return
+        # One extra evaluation at the returned point; it also refreshes
+        # ``Hinv``/``gtol_res`` there, which is where post_process reads them.
+        self.get_loglik_and_gradient(
+            result['x'], self.X, self.y, self.weights, self.avail)
+        grad_norm = float(self.gtol_res)
+        if np.isfinite(grad_norm) and grad_norm <= max(
+                float(self.gtol), _STATIONARITY_TOL):
+            result['success'] = True
 
     def compute_probabilities(self, betas, X, avail, return_logsum = False):
         """Compute choice probabilities for each alternative."""
@@ -764,7 +800,13 @@ class MultinomialLogit(DiscreteChoiceModel):
 
         
         args = (X, y, weights, avail)
-        options = {'gtol': gtol, 'maxiter': maxiter, 'disp': False}
+        # SLSQP does not accept ``gtol``; passing it only raised an
+        # OptimizeWarning and left the achieved gradient unchecked (see the
+        # stationarity test in ``fit``).  Only the gradient methods that read
+        # it get it, so other scipy methods stay warning-free too.
+        options = {'maxiter': maxiter, 'disp': False}
+        if str(self.method).lower() in ('bfgs', 'l-bfgs-b'):
+            options['gtol'] = gtol
         if self.method == 'L-BFGS-B':
             result = minimize(self.get_loglik_and_gradient, betas,
                               args=args, jac=jac, method=self.method, bounds=self.bounds, tol=ftol, options=options)

@@ -1,0 +1,176 @@
+{
+  "args": {
+    "classes": 2,
+    "max_persons": null,
+    "train_frac": 0.7,
+    "seed": 42,
+    "p_val": 0.1,
+    "top_k": 5,
+    "ctrl": "300,0.01,15,10",
+    "maxiter": 120,
+    "lc_n_init": 2,
+    "no_refit_membership": false,
+    "use_availability": false,
+    "joint": false,
+    "out": null
+  },
+  "meta": {
+    "n_tours": 18846,
+    "n_persons": 14490,
+    "mode_shares": {
+      "DA": 0.41934628037779903,
+      "SR": 0.4099013053167781,
+      "Walk": 0.11164172768757295,
+      "Bike": 0.01899607343733418,
+      "Transit": 0.04011461318051576
+    },
+    "mean_distance_km": 4.6022086438132765,
+    "persons": 23189,
+    "source_run": "Z:\\test_runs_tours\\code\\runs\\safety_baseline__27333960.aqua"
+  },
+  "latent_class": {
+    "n_classes": 2,
+    "shares": [
+      0.6101620200995832,
+      0.3898379799004168
+    ],
+    "loglik": -14476.969728133921,
+    "bic": 29129.205699003986,
+    "aic": 28991.939456267843,
+    "converged": true,
+    "iterations": 58,
+    "min_share": 0.3898379799004168
+  },
+  "membership": {
+    "selected_vars": [
+      "is_joint_traveller",
+      "joint_party_n",
+      "cdap_M",
+      "CARLICENCE",
+      "vehrd"
+    ],
+    "cv_accuracy": 0.8130730553090801,
+    "cv_auc": 0.875508215779161,
+    "cv_log_loss": 0.4424271880488187,
+    "tree_rules": "|--- joint_party_n <= 1.000\n|   |--- cdap_M <= 0.500\n|   |   |--- vehrd <= 0.500\n|   |   |   |--- class: 1\n|   |   |--- vehrd >  0.500\n|   |   |   |--- class: 1\n|   |--- cdap_M >  0.500\n|   |   |--- vehrd <= 1.500\n|   |   |   |--- class: 1\n|   |   |--- vehrd >  1.500\n|   |   |   |--- class: 1\n|--- joint_party_n >  1.000\n|   |--- cdap_M <= 0.500\n|   |   |--- CARLICENCE <= 0.500\n|   |   |   |--- class: 0\n|   |   |--- CARLICENCE >  0.500\n|   |   |   |--- class: 0\n|   |--- cdap_M >  0.500\n|   |   |--- joint_party_n <= 2.500\n|   |   |   |--- class: 0\n|   |   |--- joint_party_n >  2.500\n|   |   |   |--- class: 0\n"
+  },
+  "membership_refit": {
+    "loglik": -11869.102941086578,
+    "bic": 23959.59482036618,
+    "bic_delta": -5169.610878637806,
+    "converged": true,
+    "shares": [
+      0.5105424101522053,
+      0.4894575898477948
+    ],
+    "gammas": [
+      [
+        0.224,
+        -1.7244,
+        -0.8731,
+        0.9436,
+        0.7081,
+        -0.1478
+      ]
+    ],
+    "membership_vars": [
+      "_inter",
+      "is_joint_traveller",
+      "joint_party_n",
+      "cdap_M",
+      "CARLICENCE",
+      "vehrd"
+    ]
+  },
+  "pooled": {
+    "train": {
+      "asvars": [
+        "asc_Bike",
+        "asc_Transit",
+        "asc_Walk",
+        "crash",
+        "tt"
+      ],
+      "isvars": [],
+      "randvars": {},
+      "bcvars": [],
+      "model_n": "multinomial",
+      "bic": 30805.68260009686,
+      "aic": 30768.25335687938,
+      "loglik": -15379.12667843969,
+      "converged": true
+    },
+    "test": {
+      "loglik": -6606.140418444937,
+      "n": 28370,
+      "n_choices": 5674,
+      "loglik_per_choice": -1.164282766733334,
+      "accuracy": 0.42421572083186465
+    }
+  },
+  "segmented": {
+    "train": {
+      "loglik": -11150.935704388514,
+      "n": 65860,
+      "n_choices": 13172,
+      "loglik_per_choice": -0.8465635973571601,
+      "sum_bic": 22410.64740997942,
+      "per_class": [
+        {
+          "loglik": -6894.84232485935,
+          "n": 38220,
+          "n_choices": 7644,
+          "loglik_per_choice": -0.9019940247068746,
+          "accuracy": 0.695447409733124
+        },
+        {
+          "loglik": -4256.093379529164,
+          "n": 27640,
+          "n_choices": 5528,
+          "loglik_per_choice": -0.7699155896398633,
+          "accuracy": 0.8134949348769899
+        }
+      ]
+    },
+    "test": {
+      "loglik": -5874.572505534808,
+      "n": 28370,
+      "n_choices": 5674,
+      "loglik_per_choice": -1.0353494017509355,
+      "accuracy": 0.6862883327458583,
+      "per_class": {
+        "0": {
+          "loglik": -3349.3854255721403,
+          "n": 16225,
+          "n_choices": 3245,
+          "loglik_per_choice": -1.032168081840413,
+          "accuracy": 0.6539291217257319,
+          "share_test": 0.571906943954882
+        },
+        "1": {
+          "loglik": -2525.187079962668,
+          "n": 12145,
+          "n_choices": 2429,
+          "loglik_per_choice": -1.039599456551119,
+          "accuracy": 0.7295183202964183,
+          "share_test": 0.4280930560451181
+        }
+      }
+    },
+    "soft_test": {
+      "loglik": -5540.192669624295,
+      "n": 28370,
+      "n_choices": 5674,
+      "loglik_per_choice": -0.9764174602792202,
+      "accuracy": 0.6801198449065915
+    }
+  },
+  "runtime_sec": {
+    "data_sec": 14.8,
+    "lc_fit_sec": 22.9,
+    "membership_sec": 42.1,
+    "membership_refit_sec": 6.8,
+    "pooled_search_sec": 32.9,
+    "class_search_sec": 43.0
+  }
+}

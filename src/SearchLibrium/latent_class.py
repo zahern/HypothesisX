@@ -135,6 +135,9 @@ class LatentClassMixedLogit(DiscreteChoiceModel):
     Supports both fixed class shares and a membership equation
     (``membership_vars``) that uses individual-level covariates to
     predict class assignment via a multinomial logit parameterisation.
+    Set ``membership_intercept=True`` (or include ``'_inter'`` in the
+    membership spec) to add the class-share constant that the equation
+    otherwise omits.
     """
 
     def __init__(
@@ -157,6 +160,7 @@ class LatentClassMixedLogit(DiscreteChoiceModel):
         gamma_max_abs=None,
         share_floor=0.0,
         membership_standardize=False,
+        membership_intercept=False,
         engine="auto",
     ):
         self.n_classes = int(n_classes)
@@ -195,6 +199,13 @@ class LatentClassMixedLogit(DiscreteChoiceModel):
                               else float(gamma_max_abs))
         self.share_floor = float(share_floor)
         self.membership_standardize = bool(membership_standardize)
+        # membership_intercept : add a constant column to the membership
+        #   design.  The multinomial-logit membership equation otherwise has
+        #   no intercept, which forces the average class shares toward
+        #   1/n_classes and makes the equation unable to represent an
+        #   unbalanced split.  A '_inter' marker in ``member_params_spec`` /
+        #   ``membership_vars`` enables the same behaviour per call.
+        self.membership_intercept = bool(membership_intercept)
         self._memb_standardize_ = None
         self._memb_floor_shrinks_ = 0
         # ── compute engine for the EM weighted M-steps ───────────────
@@ -271,7 +282,7 @@ class LatentClassMixedLogit(DiscreteChoiceModel):
     def setup(self, X, y, varnames, ids, alts, avail=None, fit_intercept=False,
               membership_vars=None, member_params_spec=None,
               class_params_spec=None, l1_penalty=None, l2_penalty=None,
-              sd_penalty=None, panels=None):
+              sd_penalty=None, panels=None, membership_intercept=None):
         X = np.asarray(X, dtype=float)
         y = np.asarray(y, dtype=float)
         ids = np.asarray(ids)
@@ -344,6 +355,7 @@ class LatentClassMixedLogit(DiscreteChoiceModel):
         # ── Class-specific specification ────────────────────────────────────
         self._class_specs = None
         self._Ks = None  # K per class
+        self.class_params_spec = class_params_spec
 
         _member_util_exclude = set()
         if membership_vars is not None:
@@ -397,6 +409,9 @@ class LatentClassMixedLogit(DiscreteChoiceModel):
         self.K_membership = 0
         self.membership_vars = None
         self.member_params_spec = None
+        self._memb_intercept = bool(
+            self.membership_intercept if membership_intercept is None
+            else membership_intercept)
 
         if membership_vars is not None or member_params_spec is not None:
             self._has_membership = True
@@ -412,30 +427,50 @@ class LatentClassMixedLogit(DiscreteChoiceModel):
             else:
                 member_vars = list(membership_vars)
 
-            self.membership_vars = member_vars
+            # ``_inter`` is a request for a constant membership column, not a
+            # column in the choice design.  Accept it in either argument so
+            # callers can use the conventional per-class membership spec.
+            member_vars = [str(v) for v in member_vars]
+            if '_inter' in member_vars:
+                self._memb_intercept = True
+                member_vars = [v for v in member_vars if v != '_inter']
+
             self.member_params_spec = member_params_spec
 
             membership_indices = []
             for v in member_vars:
                 if v in varnames:
                     membership_indices.append(varnames.index(v))
-                elif v != '_inter':
+                else:
                     raise ValueError(f"Membership variable '{v}' not found in varnames.")
 
-            self.K_membership = len(membership_indices)
+            K_data = len(membership_indices)
+            self.K_membership = K_data + (1 if self._memb_intercept else 0)
             if self.K_membership > 0:
-                mem_data = X[:, membership_indices]
-                # First take the covariate row of each task, then collapse to
-                # one row per panel (person).  Membership covariates are
-                # constant within a person, so the first task suffices.
-                mem_task = mem_data[np.arange(self.N) * self.J]  # (N_task, Km)
+                if K_data:
+                    mem_data = X[:, membership_indices]
+                    # First take the covariate row of each task, then collapse
+                    # to one row per panel (person).  Membership covariates are
+                    # constant within a person, so the first task suffices.
+                    mem_task = mem_data[np.arange(self.N) * self.J]  # (N_task, Km)
+                else:
+                    mem_task = np.zeros((self.N, 0))
                 self.X_membership = np.zeros((self.n_panels, self.K_membership))
                 seen = np.zeros(self.n_panels, dtype=bool)
                 for t in range(self.N):
                     p = self.panel_idx[t]
                     if not seen[p]:
-                        self.X_membership[p] = mem_task[t]
+                        if self._memb_intercept:
+                            self.X_membership[p, 0] = 1.0
+                            if K_data:
+                                self.X_membership[p, 1:] = mem_task[t]
+                        else:
+                            self.X_membership[p] = mem_task[t]
                         seen[p] = True
+                self.membership_vars = (
+                    (['_inter'] if self._memb_intercept else []) + member_vars)
+            else:
+                self.membership_vars = member_vars
         else:
             self.membership_vars = None
             self.member_params_spec = None
@@ -444,13 +479,20 @@ class LatentClassMixedLogit(DiscreteChoiceModel):
 
         # ── Optional membership standardisation (scale-free bounds) ──────
         # Applied here so the L-BFGS-B box, the L1/L2 penalties and the VIP
-        # swing diagnostics all operate in comparable units.
+        # swing diagnostics all operate in comparable units.  The intercept
+        # column is never standardised (its std is zero by construction).
         if (getattr(self, 'membership_standardize', False)
                 and self.X_membership is not None and self.K_membership > 0):
-            _mu = np.nanmean(self.X_membership, axis=0)
-            _sd = np.nanstd(self.X_membership, axis=0)
-            _sd = np.where(np.isfinite(_sd) & (_sd > 0), _sd, 1.0)
-            self.X_membership = ((self.X_membership - _mu) / _sd).astype(float)
+            _mu = np.zeros(self.K_membership, dtype=float)
+            _sd = np.ones(self.K_membership, dtype=float)
+            start = 1 if self._memb_intercept else 0
+            if start < self.K_membership:
+                _mu[start:] = np.nanmean(self.X_membership[:, start:], axis=0)
+                _sd[start:] = np.nanstd(self.X_membership[:, start:], axis=0)
+                _sd = np.where(np.isfinite(_sd) & (_sd > 0), _sd, 1.0)
+                self.X_membership[:, start:] = (
+                    (self.X_membership[:, start:] - _mu[start:])
+                    / _sd[start:]).astype(float)
             self._memb_standardize_ = {
                 'mean': np.asarray(_mu, dtype=float),
                 'std': np.asarray(_sd, dtype=float),

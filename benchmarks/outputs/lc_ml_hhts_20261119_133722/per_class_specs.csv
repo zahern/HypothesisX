@@ -1,0 +1,4 @@
+class,asvars,isvars,randvars,bcvars,model_n,bic,aic,loglik,converged
+0,"['asc_Bike', 'asc_SR', 'asc_Transit', 'asc_Walk', 'inc_transit', 'tt']",[],{},[],multinomial,13845.06818258299,13803.41812475083,-6895.709062375415,True
+1,"['asc_Bike', 'asc_SR', 'asc_Transit', 'asc_Walk', 'crash', 'inc_transit', 'tt']",[],{},[],multinomial,8565.57922739643,8525.873739203746,-4256.936869601873,True
+pooled,"['asc_Bike', 'asc_Transit', 'asc_Walk', 'crash', 'tt']",[],{},[],multinomial,30805.68260009686,30768.25335687938,-15379.12667843969,True

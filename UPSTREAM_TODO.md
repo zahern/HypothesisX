@@ -63,3 +63,28 @@ These could become first-class Parameters options (e.g.
 
 Push `main` and re-run jobs to pick these up
 (`job_mode_choice_search.pbs` force-reinstalls from git at start).
+
+## 4. MNL availability path returns zero standard errors
+
+**Status:** confirmed 2026-11-19 while building the HHTS latent-class
+benchmark (`benchmarks/lc_ml_hhts.py`).
+
+**Symptom:** fitting `MultinomialLogit` with a non-trivial `avail` mask gives
+a sensible log-likelihood and coefficients, but every `stderr` is exactly
+zero.  The singularity guard in `_choice_model.post_process` then adds a
+200-point BIC penalty, so every specification looks "ill-conditioned" and the
+search ranks the wrong models.  `fit_mnl` without `avail` returns normal SEs.
+
+**Why it matters:** availability is the realistic mode-choice setup; the
+benchmark currently disables it for the pooled/per-class search arms to keep
+the comparison clean (`--use-availability` only affects the latent-class fit).
+
+**Likely cause:** the JAX optimisation path (`MultinomialLogit.optimize`)
+does not populate `self.Hinv`, and the `result.hess_inv` fallback is absent
+for the default SLSQP path.  Note also the reversed assignment at
+`multinomial_logit.setup`:
+`self.function_hessian = compute_hessian_inverse_dummy if return_hess else compute_hessian_inverse`.
+
+**Acceptance test:** on the HHTS mode frame, a full-variable MNL with
+`avail` returns non-zero, finite SEs and no `[singularity]` penalty, and the
+search's BIC ranking matches a manually computed OPG Hessian.

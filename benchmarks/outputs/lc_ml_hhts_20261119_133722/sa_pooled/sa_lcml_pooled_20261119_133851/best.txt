@@ -1,0 +1,9 @@
+asvars   =  ['asc_Bike', 'asc_Transit', 'asc_Walk', 'crash', 'tt']
+isvars   =  []
+randvars =  {}
+bcvars   =  []
+corvars  =  []
+bctrans  =  False
+asc_ind  =  False
+model    =  multinomial
+model descr = MNL

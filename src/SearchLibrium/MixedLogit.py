@@ -339,8 +339,13 @@ class MixedLogit(DiscreteChoiceModel):
         self._person_batch_active = False
         self.draw_seed = int(draw_seed)
         self.halton_opts = dict(halton_opts or {})
-        if self.person_batch_size is not None:
-            self.halton_opts.setdefault("seed", self.draw_seed)
+        # Always seed the draw stream.  Draws default to scrambled Sobol,
+        # whose scramble is fresh entropy whenever the seed is None, so an
+        # identical specification fitted in two processes returned different
+        # log-likelihoods (TravelMode, 200 draws: -193.55 vs -193.48).  A
+        # search that is trained on such a reward is fitting the draw noise.
+        # ``draw_seed`` defaults to 0, so this is stable for existing callers.
+        self.halton_opts.setdefault("seed", self.draw_seed)
 
         # CRITICAL FIX: Recreate draws_generator with proper halton_opts AND rvdist
         # The __init__ creates it with halton_opts=None, but setup() gets the actual options

@@ -1089,7 +1089,9 @@ class Parameters:
             'LCR', 'verbose', 'asc_ind', 'nests', 'lambdas', 'varnest',
             '_jax', 'all_sig', 'de_init', 'de_popsize', 'de_maxiter',
             'de_tol', 'de_polish', 'sd_penalty', 'halton_opts', 'latent_class',
-            'num_classes',
+            'num_classes', 'membership_intercept', 'optimise_class',
+            'optimise_membership', 'class_params_spec', 'member_params_spec',
+            'mem_vars',
             # Read explicitly above but were still warned about here:
             'auto_as_is', 'report_auto_as_is', 'l1_penalty', 'l2_penalty',
             'verbose_convergence', 'allow_het_mean', 'allow_het_var',
@@ -1266,6 +1268,10 @@ class Solution(UserDict):
         self.data.setdefault('asvars', [])
         self.data.setdefault('class_params_spec', None)
         self.data.setdefault('member_params_spec', None)
+        self.data.setdefault('class_probs', None)
+        self.data.setdefault('class_gammas', None)
+        self.data.setdefault('membership_vars', None)
+        self.data.setdefault('class_posterior', None)
         self.data.setdefault('coeff_names', [])
         self.data.setdefault('pvalues', None)
 
@@ -1608,8 +1614,11 @@ class Search():
         self._var_attrition_limit = int(getattr(param, 'var_attrition_limit', 40))
 
         # ── Latent class feature toggles ────────────────────────────────
-        self.optimise_class = kwargs.get('optimise_class', False)
-        self.optimise_membership = kwargs.get('optimise_membership', False)
+        self.optimise_class = kwargs.get(
+            'optimise_class', bool(getattr(param, 'optimise_class', False)))
+        self.optimise_membership = kwargs.get(
+            'optimise_membership',
+            bool(getattr(param, 'optimise_membership', False)))
         self.fixed_solution = kwargs.get('fixed_solution', None)
         self.LCC_CLASS = kwargs.get('LCC_CLASS', None)
 
@@ -2498,10 +2507,59 @@ class Search():
             )
         else:
             state = None
-       
+
+        # ── Latent-class starting specification ────────────────────────
+        # When the caller supplies class/membership specs, preserve them; when
+        # class/membership search is enabled, generate a non-empty random
+        # starting spec so the perturbation moves have something to mutate.
+        # ``None`` keeps the estimator's default (all utility variables in
+        # every class / intercept-free membership).
+        class_params_spec = getattr(self.param, 'class_params_spec', None)
+        member_params_spec = getattr(self.param, 'member_params_spec', None)
+        if getattr(self.param, 'latent_class', False):
+            if class_params_spec is not None:
+                class_params_spec = [
+                    list(dict.fromkeys(map(str, spec or [])))
+                    for spec in class_params_spec
+                ]
+            elif self.optimise_class:
+                pool = list(dict.fromkeys(list(asvars) + list(isvars)))
+                forced = [v for v in self._get_forced_vars() if v in pool]
+                n_classes = max(2, int(getattr(self.param, 'num_classes', 2)))
+                class_params_spec = []
+                for _c in range(n_classes):
+                    if len(pool) <= 1:
+                        spec = list(pool)
+                    else:
+                        k = int(np.random.randint(1, len(pool) + 1))
+                        spec = list(np.random.choice(pool, size=k, replace=False))
+                    spec = list(dict.fromkeys(forced + spec))
+                    if not spec and pool:
+                        spec = [str(np.random.choice(pool))]
+                    class_params_spec.append(spec)
+            if member_params_spec is not None:
+                if hasattr(member_params_spec, 'shape'):
+                    member_params_spec = np.array(member_params_spec, copy=True)
+                else:
+                    member_params_spec = np.array(member_params_spec, dtype=object)
+            elif self.optimise_membership:
+                mem_pool = list(dict.fromkeys(
+                    getattr(self.param, 'mem_vars', None)
+                    or getattr(self.param, 'isvarnames', None)
+                    or []))
+                if mem_pool:
+                    n_classes = max(2, int(getattr(self.param, 'num_classes', 2)))
+                    blocks = []
+                    for _c in range(n_classes - 1):
+                        k = int(np.random.randint(1, len(mem_pool) + 1))
+                        blocks.append(list(np.random.choice(
+                            mem_pool, size=k, replace=False)))
+                    member_params_spec = np.array(blocks, dtype=object)
+
         solution = Solution(self.nb_crit, asvars=asvars, isvars=isvars, bcvars=bcvars, corvars=corvars,
             bctrans=bctrans, cor=cor, randvars=randvars, model_n = model_n, state = state,
-             asc_ind=asc_ind)
+             asc_ind=asc_ind, class_params_spec=class_params_spec,
+             member_params_spec=member_params_spec)
         solution = self.align_model_with_solution(solution)
         self._enforce_mutual_exclusion(solution)
         self._enforce_min_behavioral(solution)
@@ -2929,11 +2987,23 @@ class Search():
         if 'membership_vars' in lc_constraints:
             member_vars = list(lc_constraints['membership_vars'].keys())
             existing_member = solution.data.get('member_params_spec', None)
-            if existing_member is None or len(existing_member) == 0:
-                solution['member_params_spec'] = np.array(member_vars, dtype='<U64')
-            else:
-                merged = list(set(list(existing_member) + member_vars))
-                solution['member_params_spec'] = np.array(merged, dtype='<U64')
+            if existing_member is not None and len(existing_member) > 0:
+                # Existing specs may be 1-D (common covariates) or 2-D
+                # (one row per non-reference class); flatten before merging.
+                if hasattr(existing_member, 'flat'):
+                    _flat = list(existing_member.flat)
+                else:
+                    _flat = []
+                    for row in existing_member:
+                        if isinstance(row, (list, tuple, np.ndarray)):
+                            _flat.extend(list(row))
+                        else:
+                            _flat.append(row)
+                member_vars = list(dict.fromkeys(
+                    [str(v) for v in _flat if str(v) != '_inter']
+                    + [str(v) for v in member_vars]))
+            solution['member_params_spec'] = np.array(
+                list(dict.fromkeys(member_vars)), dtype='<U64')
     
     def _apply_mixed_model_constraints(self, solution, mm_constraints):
         """Apply constraints specific to mixed models."""
@@ -3003,7 +3073,9 @@ class Search():
             state = state,
             randvars=randvars,
             model_n=model_n,
-            asc_ind=solution.data['asc_ind']  # Retain original intercept setting
+            asc_ind=solution.data['asc_ind'],  # Retain original intercept setting
+            class_params_spec=solution.data.get('class_params_spec'),
+            member_params_spec=solution.data.get('member_params_spec'),
         )
         repaired_solution = self.align_model_with_solution(repaired_solution)
 
@@ -5342,7 +5414,8 @@ class Search():
                 num_classes=2, ids=None, transvars=None, maxiter=50, gtol=1e-6,
                 gtol_membership_func=1e-5, avail=None, avail_latent=None,
                 intercept_opts=None, weights=None, seed=None,
-                alts=None, ftol_lccm=1e-6, base_alt=None):
+                alts=None, ftol_lccm=1e-6, base_alt=None, panels=None,
+                membership_intercept=None):
         """Fit a latent class multinomial logit model with optional membership equation.
 
         Uses the modern ``LatentClassMixedLogit`` from ``latent_class.py``.
@@ -5371,6 +5444,10 @@ class Search():
             smart_jitter=getattr(self.param, 'lc_smart_jitter', 0.5),
             min_share=getattr(self.param, 'lc_min_share', 0.05),
             sort_classes=getattr(self.param, 'lc_sort_classes', True),
+            membership_intercept=(bool(getattr(self.param,
+                                                'membership_intercept', False))
+                                  if membership_intercept is None
+                                  else bool(membership_intercept)),
             _jax=getattr(self.param, '_jax', None),
             engine=getattr(self.param, 'engine', 'auto'),
         )
@@ -5398,6 +5475,8 @@ class Search():
             membership_vars=membership_vars,
             member_params_spec=member_params_spec,
             class_params_spec=class_params_spec,
+            panels=panels,
+            membership_intercept=membership_intercept,
         )
         model.fit(em_method="squarem")
         model.get_loglik_null()
@@ -5425,6 +5504,8 @@ class Search():
             avail=avail,
             weights=weights,
             alts=alts,
+            panels=panels,
+            membership_intercept=getattr(self.param, 'membership_intercept', None),
         )
 
     def fit_nested(self, X, y, varnames, isvars, alts, ids, nests, lambdas, lambdas_mapping, fit_intercept):
@@ -5552,7 +5633,11 @@ class Search():
                       if hasattr(member_params_spec, 'flat')
                       else member_params_spec)
             all_vars_set.update(str(v) for v in values)
+        all_vars_set.discard('_inter')
         all_vars = [v for v in self.param.varnames if v in all_vars_set]
+        _df_cols = set(getattr(self.param.df, 'columns', []))
+        all_vars += [v for v in sorted(all_vars_set)
+                     if v not in all_vars and v in _df_cols]
         X, all_vars = self._get_orthogonalized_X(all_vars)
         model = self.fit_larch(
             'LarchLatentClass', X=X, y=self.param.choices,
@@ -5911,28 +5996,25 @@ class Search():
         member_params_spec = sol.get('member_params_spec', None)
         num_classes = getattr(self.param, 'num_classes', 2)
 
-        # Build all_vars as the UNION of all per-class variable specs
-        # (plus membership vars, plus asvars/isvars fallback).
-        if class_params_spec is not None and len(class_params_spec) > 0:
-            all_vars_set = set()
-            for c in range(len(class_params_spec)):
-                if class_params_spec[c] is not None and len(class_params_spec[c]) > 0:
-                    for v in class_params_spec[c]:
-                        all_vars_set.add(str(v))
-            # Also include member params
-            if member_params_spec is not None:
-                if hasattr(member_params_spec, 'flat'):
-                    for v in member_params_spec.flat:
-                        all_vars_set.add(str(v))
-                elif hasattr(member_params_spec, '__iter__'):
-                    for v in member_params_spec:
-                        all_vars_set.add(str(v))
-            # Fallback to asvars+isvars for any vars not captured
-            for v in (as_vars + is_vars):
-                all_vars_set.add(str(v))
-            all_vars = [v for v in self.param.varnames if v in all_vars_set]
-        else:
-            all_vars = [var for var in self.param.varnames if var in (as_vars + is_vars)]
+        # Build all_vars as the UNION of all per-class variable specs,
+        # membership covariates and the flat asvars/isvars fallback.
+        all_vars_set = set(map(str, as_vars + is_vars))
+        if class_params_spec is not None:
+            for spec in class_params_spec:
+                if spec is not None:
+                    all_vars_set.update(str(v) for v in spec)
+        if member_params_spec is not None:
+            if hasattr(member_params_spec, 'flat'):
+                all_vars_set.update(str(v) for v in member_params_spec.flat)
+            elif hasattr(member_params_spec, '__iter__'):
+                all_vars_set.update(str(v) for v in member_params_spec)
+        all_vars_set.discard('_inter')
+        all_vars = [v for v in self.param.varnames if v in all_vars_set]
+        # Membership covariates are often supplied outside the utility
+        # candidate pool; they still need to be in the design matrix.
+        _df_cols = set(getattr(self.param.df, 'columns', []))
+        all_vars += [v for v in sorted(all_vars_set)
+                     if v not in all_vars and v in _df_cols]
 
         X, all_vars = self._get_orthogonalized_X(all_vars)
         y = self.param.choices
@@ -5955,11 +6037,28 @@ class Search():
             weights=self.param.weights,
             alts=alts,
             base_alt=self.param.base_alt,
+            panels=self.param.ind_id,
+            membership_intercept=getattr(self.param, 'membership_intercept', None),
         )
 
         sol['model'] = model
         sol['coeff'] = model.coeff_est
         sol['model_n'] = 'latent_class'
+        # Persist the fitted class structure so downstream refinement /
+        # perturbation moves (perturb_class_paramfeature /
+        # perturb_member_paramfeature) operate on what was actually fitted.
+        if getattr(model, 'class_params_spec', None) is not None:
+            sol['class_params_spec'] = model.class_params_spec
+        elif class_params_spec is not None:
+            sol['class_params_spec'] = class_params_spec
+        if getattr(model, 'member_params_spec', None) is not None:
+            sol['member_params_spec'] = model.member_params_spec
+        elif member_params_spec is not None:
+            sol['member_params_spec'] = member_params_spec
+        sol['class_probs'] = getattr(model, 'class_probs', None)
+        sol['class_gammas'] = getattr(model, 'class_gammas', None)
+        sol['membership_vars'] = getattr(model, 'membership_vars', None)
+        sol['class_posterior'] = getattr(model, 'posterior', None)
         converged = model.converged
 
         # Standard errors / p-values: needed by significance-based refinement

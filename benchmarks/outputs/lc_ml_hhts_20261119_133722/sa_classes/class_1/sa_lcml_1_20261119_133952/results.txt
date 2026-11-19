@@ -1,0 +1,126 @@
+SearchLibrium — Simulated Annealing Run
+Run ID       : lcml_1
+Started      : 20261119_133952
+Output dir   : C:\Users\ahernz\source\SearchLibrium\benchmarks\outputs\lc_ml_hhts_20261119_133722\sa_classes\class_1\sa_lcml_1_20261119_133952
+Criterions   : [('bic', -1)]
+Models       : ['multinomial']
+tI=300, tF=0.01, steps=15, iter/step=10
+────────────────────────────────────────────────────────────
+════════════════════════════════════════════════════════════
+  Initial Solution
+════════════════════════════════════════════════════════════
+Objectives:
+  [0] (Minimise) bic = 8565.5792
+
+Model Statistics:
+----------------------------------------------------------------------
+  Model Summary: MNL
+  Time: 0.3s
+  Individuals: 5528
+----------------------------------------------------------------------
+  Proportion of Alternatives
+                      1        2        3        4        5
+  Observed:       0.820    0.016    0.075    0.016    0.074
+  Predicted:      0.746    0.016    0.149    0.016    0.074
+----------------------------------------------------------------------
+  Variable         Distr      Coeff        SE      z-val        p-val
+----------------------------------------------------------------------
+  FIXED PARAMETERS
+--------------------
+  tt                          0.1257     0.0382     3.289     0.001 (**)
+  crash                       1.0984     0.0279    39.355     0.000 (***)
+  asc_SR                     -3.8692     0.1089   -35.545     0.000 (***)
+  asc_Bike                   -2.2230     0.1124   -19.785     0.000 (***)
+  asc_Transit                -0.6925     0.0596   -11.615     0.000 (***)
+  inc_transit                -0.4261     0.0556    -7.667     0.000 (***)
+----------------------------------------------------------------------
+  GOODNESS OF FIT
+----------------------------------------------------------------------
+  In-Sample
+  LOGLIK = -4257  |  AIC = 8526  |  BIC = 8566  |  McFadden Adj.R²: = 0.522
+----------------------------------------------------------------------
+  Significance:  0 '(***)' 0.001 '(**)' 0.01 '(*)' 0.05 '(.)' 0.1 '(-)' 1
+----------------------------------------------------------------------
+
+Specification:
+asvars   =  ['tt', 'crash', 'asc_SR', 'asc_Bike', 'asc_Transit', 'inc_transit']
+isvars   =  []
+randvars =  {}
+bcvars   =  []
+corvars  =  []
+bctrans  =  True
+asc_ind  =  False
+model    =  multinomial
+model descr = MNL
+
+SA[lcml_1] step      1/15 | T=     300 | curr=7323.0229 | best=7323.0229 | acc=4 | t=5.5s
+SA[lcml_1] step      2/15 | T=   143.7 | curr=7323.0229 | best=7323.0229 | acc=6 | t=6.9s
+SA[lcml_1] step      3/15 | T=   68.79 | curr=7323.0229 | best=7323.0229 | acc=6 | t=8.0s
+SA[lcml_1] step      4/15 | T=   32.94 | curr=7323.0229 | best=7323.0229 | acc=6 | t=9.3s
+SA[lcml_1] step      5/15 | T=   15.77 | curr=7323.0229 | best=7323.0229 | acc=6 | t=9.5s
+SA[lcml_1] step      6/15 | T=   7.554 | curr=7323.0229 | best=7323.0229 | acc=6 | t=10.0s
+SA[lcml_1] step      7/15 | T=   3.617 | curr=7323.0229 | best=7323.0229 | acc=6 | t=10.5s
+SA[lcml_1] step      8/15 | T=   1.732 | curr=7323.0229 | best=7323.0229 | acc=6 | t=11.0s
+SA[lcml_1] step      9/15 | T=  0.8294 | curr=7323.0229 | best=7323.0229 | acc=6 | t=11.0s
+SA[lcml_1] step     10/15 | T=  0.3972 | curr=7323.0229 | best=7323.0229 | acc=6 | t=11.6s
+SA[lcml_1] step     11/15 | T=  0.1902 | curr=7323.0229 | best=7323.0229 | acc=6 | t=12.2s
+SA[lcml_1] step     12/15 | T= 0.09107 | curr=7323.0229 | best=7323.0229 | acc=6 | t=12.4s
+SA[lcml_1] step     13/15 | T= 0.04361 | curr=7323.0229 | best=7323.0229 | acc=6 | t=12.7s
+SA[lcml_1] step     14/15 | T= 0.02088 | curr=7323.0229 | best=7323.0229 | acc=6 | t=13.4s
+SA[lcml_1] step     15/15 | T=    0.01 | curr=7323.0229 | best=7323.0229 | acc=6 | t=13.9s
+════════════════════════════════════════════════════════════
+  EXPLORATION SUMMARY
+════════════════════════════════════════════════════════════
+  Unique specifications explored : 56
+  Cache hits                     : 51
+  Cache hit rate                 : 91.1%
+════════════════════════════════════════════════════════════
+════════════════════════════════════════════════════════════
+  Final Solution
+════════════════════════════════════════════════════════════
+Objectives:
+  [0] (Minimise) bic = 7323.0229
+
+Model Statistics:
+----------------------------------------------------------------------
+  Model Summary: MNL
+  Time: 0.2s
+  Individuals: 5528
+----------------------------------------------------------------------
+  Proportion of Alternatives
+                      1        2        3        4        5
+  Observed:       0.820    0.016    0.075    0.016    0.074
+  Predicted:      0.746    0.016    0.149    0.016    0.074
+----------------------------------------------------------------------
+  Variable         Distr      Coeff        SE      z-val        p-val
+----------------------------------------------------------------------
+  FIXED PARAMETERS
+--------------------
+  tt                          0.1257     0.0382     3.289     0.001 (**)
+  crash                       1.0984     0.0279    39.355     0.000 (***)
+  asc_SR                     -3.8692     0.1089   -35.545     0.000 (***)
+  asc_Bike                   -2.2230     0.1124   -19.785     0.000 (***)
+  asc_Transit                -0.6925     0.0596   -11.615     0.000 (***)
+  inc_transit                -0.4261     0.0556    -7.667     0.000 (***)
+----------------------------------------------------------------------
+  GOODNESS OF FIT
+----------------------------------------------------------------------
+  In-Sample
+  LOGLIK = -4257  |  AIC = 8526  |  BIC = 8566  |  McFadden Adj.R²: = 0.522
+----------------------------------------------------------------------
+  Significance:  0 '(***)' 0.001 '(**)' 0.01 '(*)' 0.05 '(.)' 0.1 '(-)' 1
+----------------------------------------------------------------------
+
+Specification:
+asvars   =  ['asc_Bike', 'asc_SR', 'asc_Transit', 'asc_Walk', 'crash', 'inc_transit', 'tt']
+isvars   =  []
+randvars =  {}
+bcvars   =  []
+corvars  =  []
+bctrans  =  True
+asc_ind  =  False
+model    =  multinomial
+model descr = MNL
+
+#Converged=43; #Not Converged=81
+#Accepted=6; #Not Accepted=76

@@ -37,8 +37,10 @@ estimation of each candidate model.
 12. [Bundled datasets](#bundled-datasets)
 13. [CLI](#cli)
 14. [Differential Evolution warm start](#differential-evolution-warm-start)
-15. [Troubleshooting & FAQ](#troubleshooting--faq)
-16. [License](#license) / [Citation](#citation)
+15. [ML-guided latent classes](#ml-guided-latent-classes)
+16. [LLM-assisted experiment setup](#llm-assisted-experiment-setup)
+17. [Troubleshooting & FAQ](#troubleshooting--faq)
+18. [License](#license) / [Citation](#citation)
 
 ---
 
@@ -511,6 +513,217 @@ params = Parameters(
 ```
 
 You can also pass `de_init=False` explicitly to guarantee it stays off.
+
+---
+
+## ML-guided latent classes
+
+`SearchLibrium.lc_ml` implements a practical answer to *"what is the class-membership
+model, and what is the best choice model inside each class?"*:
+
+1. **Fit latent classes** with EM (`fit_latent_classes`).  The posterior class
+   probabilities define behaviourally distinct segments without imposing a
+   membership equation.
+2. **Discover the membership model with ML** (`discover_membership`).  An Extra
+   Trees classifier (or Random Forest) predicts class membership from
+   person/household covariates.  You get cross-validated AUC / accuracy /
+   log-loss, permutation importance, a compact multinomial logit and
+   decision-tree rules.
+3. **Search inside each class** (`search_within_classes`).  People are assigned
+   to their most likely class, and the ordinary SearchLibrium search runs
+   independently inside every class.  Each class gets its own best MNL/MXL/RRM/...
+   specification.
+4. **Or search jointly** (`search_joint_latent_class`).  The ML-discovered
+   membership covariates seed a latent-class specification search in which
+   SearchLibrium also searches the per-class utility specifications.
+
+```python
+from SearchLibrium import (
+    fit_latent_classes, discover_membership, search_within_classes,
+)
+
+# long_df: balanced long format, one row per alternative per choice task
+# person_frame: one row per person/panel, indexed by the panel id
+lc = fit_latent_classes(
+    long_df,
+    utility_vars=["TIME", "COST", "ASC_TRAIN", "ASC_BUS"],
+    n_classes=2, n_init=2, maxiter=120,
+)
+
+disc = discover_membership(
+    lc, person_frame,
+    candidate_vars=["INCOME", "CARS", "AGE", "LICENCE", "WORKSTATUS"],
+    top_k=5,
+)
+print(disc.summary())            # CV scores + importance + decision rules
+print(disc.selected_vars)        # the discovered membership covariates
+
+# Assign each person to a class, then run the usual search per class.
+assignment = dict(zip(lc.panel_ids, disc.hard_labels))
+per_class = search_within_classes(
+    long_df, assignment,
+    utility_vars=["TIME", "COST", "ASC_TRAIN", "ASC_BUS"],
+    models=["multinomial"], criterions=[("bic", -1)],
+    ctrl=(300, 0.01, 15, 10),
+)
+for cls, best in per_class.items():
+    print(cls, best["asvars"], best["bic"])
+```
+
+Notes:
+
+- Class labels are estimated, so `discover_membership` scores are
+  *pseudo-label* scores unless you fit the LC model on a training split and
+  evaluate the classifier on held-out people.
+- `search_within_classes` uses hard assignments; `search_joint_latent_class`
+  keeps the soft membership equation.
+- Use a held-out choice log-likelihood to compare the pooled and segmented
+  models; per-class BICs are not directly comparable to a pooled BIC.
+- A complete HHTS mode-choice example, including pooled-vs-segmented test
+  log-likelihood and soft-membership prediction, is in
+  `benchmarks/lc_ml_hhts.py`:
+
+```bash
+python benchmarks/lc_ml_hhts.py --classes 2 --ctrl 300,0.01,15,10
+```
+
+`membership_intercept=True` on `LatentClassMixedLogit` (or `'_inter'` in a
+membership spec) adds the class-share constant to the membership equation.
+
+---
+
+## LLM-assisted experiment setup
+
+Yes — the package ships an optional, provider-agnostic experiment assistant.
+It drives the *setup* conversation (data path → response → model classes →
+variable pruning → constraint hierarchy → objective), then runs the ordinary
+SearchLibrium search, diagnoses the result, and can revise the constraints for
+another round.
+
+The LLM is **not required**.  With no API key it uses a deterministic offline
+planner.  With a provider configured it receives only the schema and summary
+statistics by default — never your rows.
+
+```python
+from SearchLibrium import ExperimentAssistant, LLMConfig
+
+exp = ExperimentAssistant(
+    data=r"C:\data\mode_choice.csv",
+    response="choice",                     # the count/response column
+    config=LLMConfig.from_env(),           # offline if nothing is configured
+)
+
+print(exp.profile().summary())             # file shape, dtypes, missingness
+print(exp.roles().summary())               # choice / alt / ids / AS / IS
+
+plan = exp.plan()                          # models, variables, constraints,
+                                           # objectives, open questions
+print(plan.summary())
+
+best = exp.run(plan)                       # ordinary, full SearchLibrium search
+issues = exp.diagnose(best)                # non-convergence, singularity,
+                                           # class collapse, insignificance, ...
+print(issues)
+plan = exp.revise(issues)                  # apply suggested constraints
+best = exp.run(plan)                       # retry with the revised plan
+```
+
+Interactive mode asks the questions directly:
+
+```python
+exp = ExperimentAssistant(interactive=True)
+exp.chat()
+```
+
+Provider configuration is via `LLMConfig` or standard environment variables:
+
+| Provider | Configuration |
+| --- | --- |
+| OpenAI / OpenAI-compatible | `OPENAI_API_KEY`, or `LLMConfig(provider="openai", model="gpt-4o-mini")` |
+| Anthropic | `ANTHROPIC_API_KEY`, or `LLMConfig(provider="anthropic")` |
+| Ollama (local) | `OLLAMA_HOST`, or `LLMConfig(provider="ollama")` |
+| Downloaded GGUF (local) | `LLMConfig(provider="local", model_path=r"C:\models\model.gguf")` |
+| Custom endpoint | `LLMConfig(provider="custom", base_url=..., api_key=...)` |
+| Offline (default) | no configuration; deterministic planner |
+
+### Using a free downloaded local LLM
+
+The simplest route is **Ollama** (free, no API key):
+
+```bash
+ollama pull qwen2.5:7b-instruct
+```
+
+```python
+from SearchLibrium import ExperimentAssistant, LLMConfig
+
+exp = ExperimentAssistant(
+    data=r"C:\data\mode_choice.csv",
+    response="choice",
+    config=LLMConfig(provider="ollama", model="qwen2.5:7b-instruct"),
+)
+```
+
+If you already have a **GGUF file** (e.g. from Hugging Face, LM Studio, or
+TheBloke), use the direct local backend:
+
+```bash
+pip install llama-cpp-python
+```
+
+```python
+from SearchLibrium import ExperimentAssistant, LLMConfig, find_local_models
+
+# Optional: search common model folders for *.gguf files.
+print(find_local_models(r"C:\models"))
+
+exp = ExperimentAssistant(
+    data=r"C:\data\mode_choice.csv",
+    response="choice",
+    config=LLMConfig(
+        provider="local",
+        model_path=r"C:\models\Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        n_ctx=8192,
+        n_gpu_layers=-1,   # offload all layers when the build supports it
+    ),
+)
+```
+
+LM Studio is also free and exposes an OpenAI-compatible local server:
+
+```python
+LLMConfig(
+    provider="custom",
+    base_url="http://localhost:1234/v1",
+    api_key="lm-studio",
+    model="local-model",
+)
+```
+
+Suggested small models for experiment planning: **Qwen2.5-7B-Instruct**,
+**Llama-3.1-8B-Instruct**, **Mistral-7B-Instruct**, or **Phi-3.5-mini**.
+A 4-bit quantised 7B/8B model runs on a normal laptop CPU (slowly) or a
+reasonably sized GPU. Once the model is downloaded, setup and planning are
+fully offline; only the schema/summary is sent to the model.
+
+Useful details:
+
+- `ExperimentAssistant.plan(answers={...})` accepts explicit overrides such as
+  `models`, `objectives`, `p_val`, `allow_random`, `force_include`,
+  `force_exclude`, `mutually_exclusive` and `min_behavioral`.
+- `diagnose` returns machine-readable `Issue` objects with a `patch` that
+  `revise` can apply (e.g. add a mutual-exclusion constraint, increase
+  `maxiter`, reduce the number of latent classes).
+- `run_loop(max_rounds=3)` automates run → diagnose → revise → re-run.
+- `send_data=False` (the default) keeps raw values local; only column names,
+  dtypes and summary statistics are sent to a remote provider.
+- `read_table` supports CSV/TSV, Parquet, pickle, JSON, Excel and Stata.
+
+A zero-configuration demo on the bundled travel-mode dataset:
+
+```bash
+python benchmarks/llm_setup_demo.py
+```
 
 ---
 
