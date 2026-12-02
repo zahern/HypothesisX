@@ -43,7 +43,6 @@ STAGES = ("frequency", "day_budget", "duration", "timing",
 #: Which package fits what (SearchLibrium = this package, searched natively).
 ESTIMATOR_MAP = {
     "ordered_logit": "SearchLibrium (searched)",
-    "ordered_probit": "SearchLibrium (searched)",
     "zero_inflated_ordered_probit": "SearchLibrium (searched)",
     "multinomial": "SearchLibrium (searched)",
     "nested_logit": "SearchLibrium (searched)",
@@ -62,7 +61,7 @@ ESTIMATOR_MAP = {
 _STAGE_DEFAULTS = {
     "frequency": {
         "description": "Activity frequency per purpose/day (ordered outcomes).",
-        "models": ["ordered_logit", "ordered_probit"],
+        "models": ["ordered_logit"],
         "algorithm": "agds",
         "notes": "Count alternatives (NB2/ZIP/ZINB) via MetaCountRegressor sit "
                  "alongside; SearchLibrium covers the ordered family.",

@@ -77,7 +77,7 @@ preferences (e.g., brand reputation).
 ''' LIBRARIES                                                  '''
 ''' ---------------------------------------------------------- '''
 import warnings
-from abc import ABC #, abstractmethod
+from abc import ABC, abstractmethod
 from time import time
 import numpy as np
 import pandas as pd
@@ -300,9 +300,13 @@ class DiscreteChoiceModel(ABC):
     ''' ---------------------------------------------------------- '''
     ''' Function. Virtual                                          '''
     ''' ---------------------------------------------------------- '''
-    #@abstractmethod
-    def fit(self): # {
-        pass
+    @abstractmethod
+    def fit(self, *args, **kwargs): # {
+        """Estimate the model. Every concrete subclass must implement this."""
+        raise NotImplementedError(
+            f"{type(self).__name__}.fit() is not implemented; concrete "
+            "DiscreteChoiceModel subclasses must override fit()."
+        )
     # }
 
     @staticmethod
@@ -692,7 +696,7 @@ class DiscreteChoiceModel(ABC):
         self.varnames = np.array(varnames, dtype="<U64")
         lst = self.varnames.tolist()
         #print(lst)
-        ispos = [lst.index(str) for str in self.isvars if str in lst]  # Position of IS vars
+        ispos = [lst.index(nm) for nm in self.isvars if nm in lst]  # Position of IS vars
         #print('is pos is ', ispos)
         #print('and X is', X)
         ispos_old = [self.varnames.tolist().index(i) for i in self.isvars]  # Position of IS va
@@ -747,20 +751,20 @@ class DiscreteChoiceModel(ABC):
         self.S = S
 
         lst = self.varnames.tolist()
-        self.ispos = [lst.index(str) for str in self.isvars if str in lst]  # Position of isvars in varnames
-        self.aspos = [lst.index(str) for str in asvars_construct_matrix if str in lst]  # Position of asvars in varnames
-        randpos = [lst.index(str) for str in randvars if str in lst]  # Position of randvars
-        randtranspos = [lst.index(str) for str in randtransvars if str in lst]  # bc transformed variables with random coeffs
-        fixedtranspos = [lst.index(str) for str in fixedtransvars if str in lst]  # bc transformed variables with fixed coeffs
+        self.ispos = [lst.index(nm) for nm in self.isvars if nm in lst]  # Position of isvars in varnames
+        self.aspos = [lst.index(nm) for nm in asvars_construct_matrix if nm in lst]  # Position of asvars in varnames
+        randpos = [lst.index(nm) for nm in randvars if nm in lst]  # Position of randvars
+        randtranspos = [lst.index(nm) for nm in randtransvars if nm in lst]  # bc transformed variables with random coeffs
+        fixedtranspos = [lst.index(nm) for nm in fixedtransvars if nm in lst]  # bc transformed variables with fixed coeffs
 
         self.correlationpos = []
         if randvars:
-            self.correlationpos = [lst.index(str) for str in self.varnames if str in self.randvars]  # Position of correlated variables within randvars
+            self.correlationpos = [lst.index(nm) for nm in self.varnames if nm in self.randvars]  # Position of correlated variables within randvars
 
         if (isinstance(self.correlated_vars, list)):
         #{
-            self.correlationpos = [lst.index(str) for str in self.varnames if str in self.correlated_vars]
-            self.uncorrelatedpos = [lst.index(str) for str in self.varnames if str not in self.correlated_vars]
+            self.correlationpos = [lst.index(nm) for nm in self.varnames if nm in self.correlated_vars]
+            self.uncorrelatedpos = [lst.index(nm) for nm in self.varnames if nm not in self.correlated_vars]
         #}
 
         self.Kf = sum(self.fxidx)           # Set number of fixed coeffs from idx
@@ -896,8 +900,8 @@ class DiscreteChoiceModel(ABC):
 
         if (isinstance(self.correlated_vars, list)):  # if not all r.v.s correlated
         # {
-            sd_uncorrelated_pos = [lst.index(str) for str in self.varnames
-                    if str not in self.correlated_vars and str in randvars]
+            sd_uncorrelated_pos = [lst.index(nm) for nm in self.varnames
+                    if nm not in self.correlated_vars and nm in randvars]
             br_w_names = np.char.add("sd.", self.varnames[sd_uncorrelated_pos])
         # }
 
@@ -990,7 +994,7 @@ class DiscreteChoiceModel(ABC):
 
         lst = lst.tolist()
 
-        ispos = [lst.index(str) for str in self.isvars if str in lst]  # Position of IS vars
+        ispos = [lst.index(nm) for nm in self.isvars if nm in lst]  # Position of IS vars
         #print(ispos)
         #ispos = [self.varnames.tolist().index(i) for i in self.isvars]  # Position of IS vars
 
@@ -1102,13 +1106,13 @@ class DiscreteChoiceModel(ABC):
         self.correlationpos = []
         self.uncorrelatedpos = []
         if randvars:
-            self.correlationpos = [lst.index(str) for str in self.varnames if
-                                   str in self.randvars]  # Position of correlated variables within randvars
+            self.correlationpos = [lst.index(nm) for nm in self.varnames if
+                                   nm in self.randvars]  # Position of correlated variables within randvars
 
         if (isinstance(self.correlated_vars, list)):
             # {
-            self.correlationpos = [lst.index(str) for str in self.varnames if str in self.correlated_vars]
-            self.uncorrelatedpos = [lst.index(str) for str in self.varnames if str not in self.correlated_vars and str in randvars]
+            self.correlationpos = [lst.index(nm) for nm in self.varnames if nm in self.correlated_vars]
+            self.uncorrelatedpos = [lst.index(nm) for nm in self.varnames if nm not in self.correlated_vars and nm in randvars]
         # }
 
         self.Kf = sum(self.fxidx)  # set number of fixed coeffs from idx
@@ -1225,8 +1229,8 @@ class DiscreteChoiceModel(ABC):
 
 
             names_for_p = self.varnames
-            sd_uncorrelated_pos = [lst.index(str) for str in names_for_p
-                                   if str not in self.correlated_vars and str in randvars]
+            sd_uncorrelated_pos = [lst.index(nm) for nm in names_for_p
+                                   if nm not in self.correlated_vars and nm in randvars]
             br_w_names = np.char.add("sd.", names_for_p[sd_uncorrelated_pos])
         # }
 

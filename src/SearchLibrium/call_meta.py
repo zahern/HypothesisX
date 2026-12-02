@@ -824,7 +824,8 @@ def call_threshold(parameters, init_sol=None, ctrl=None, **kwargs):
         solver.run()
     finally:
         solver.close_files()
-    best = solver.return_best()
+    # TA stores the incumbent on ``best_sol`` (it has no ``return_best``).
+    best = solver.copy_solution(solver.best_sol)
     _print_dashboard(solver, best, algorithm='TA')
     return best
 
@@ -850,17 +851,6 @@ def call_parcopsa(parameters, init_sol=None, nthrds=8, ctrl=None):
         ctrl = estimate_ctrl(parameters, algorithm='sa')
     parcopsa = PARCOPSA(parameters, init_sol, ctrl, nthrds=nthrds)
     parcopsa.run()
-
-
-def call_threshold(parameters, init_sol=None, ctrl=None):
-    """Run Threshold Accepting search."""
-    if ctrl is None:
-        ctrl = (10, 20, 20)     # (threshold, max_steps, max_iter)
-    solver = TA(parameters, init_sol, ctrl)
-    try:
-        solver.run()
-    finally:
-        solver.close_files()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
