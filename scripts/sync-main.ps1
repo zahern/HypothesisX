@@ -30,11 +30,25 @@ function Invoke-Git {
         [string[]] $Arguments
     )
 
-    $output = & git @Arguments 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    # Windows PowerShell 5.1 can promote redirected native stderr to a
+    # terminating NativeCommandError even when Git succeeds (git fetch writes
+    # its summary to stderr). Relax the preference only around the native call,
+    # then decide success from $LASTEXITCODE.
+    $previousErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $gitExitCode = 1
+    try {
+        $output = & git @Arguments 2>&1
+        $gitExitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+
+    if ($gitExitCode -ne 0) {
         $text = ($output | ForEach-Object { "$_" }) -join [Environment]::NewLine
         throw ("git {0} failed (exit {1}).{2}{3}" -f `
-            ($Arguments -join ' '), $LASTEXITCODE, [Environment]::NewLine, $text)
+            ($Arguments -join ' '), $gitExitCode, [Environment]::NewLine, $text)
     }
     return $output
 }
