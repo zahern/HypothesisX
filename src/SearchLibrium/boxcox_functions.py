@@ -42,8 +42,10 @@ def truncate(x, minval, maxval): # {
 def transform(x, lmda):
 # {
     if lmda == 0:
-        #return np.log(x)
-        return np.log1p(x)
+        # Limit of (x**lambda - 1) / lambda as lambda -> 0.  log1p(x) is a
+        # different transformation and made the profile likelihood jump at
+        # lambda = 0.
+        return np.log(np.maximum(x, min_val))
     else:
         val = (np.power(x, lmda) - 1) / lmda
         return np.nan_to_num(val)
@@ -57,14 +59,14 @@ def transform_derivative(x, lmda):
     """ Derivative of the Box-Cox transform with respect to lmda.
 
     Must be consistent with ``transform``: for lmda != 0 the transform is
-    ``(x**lmda - 1) / lmda`` so the derivative uses ``log(x)`` (NOT
-    ``log1p(x)``); the lmda == 0 branch is ``log1p(x)`` and uses
-    ``log1p`` accordingly.
+    ``(x**lmda - 1) / lmda`` so the derivative uses ``log(x)``; the
+    lmda == 0 limit is ``log(x)`` and its derivative is
+    ``0.5 * log(x)**2``.
     """
     x = x.astype(float)
 
     if lmda == 0:
-        return 0.5*(np.log1p(x))**2
+        return 0.5 * (np.log(np.maximum(x, min_val))) ** 2
     else:
     # {
         ln_x = np.log(x)

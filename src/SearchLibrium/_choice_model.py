@@ -101,6 +101,25 @@ except ImportError:
     from _device import device as dev
     
 
+def panel_slots(panels, J):
+    """Panels in order of first appearance, with the task rows of each.
+
+    ``balance_panels`` lays the panels out in this order and the draw bank is
+    indexed by the resulting slot, so a slot derived from the sorted label
+    values hands each person a different quasi-random block as soon as the
+    panels are renumbered: the same rows then fit to a different likelihood.
+    First appearance in the rows is invariant to any relabelling.
+
+    Returns ``(labels, rows)`` -- the label at each slot in that order, and the
+    indices of the task rows belonging to it.
+    """
+    task_panel = np.asarray(panels).reshape(-1, int(J))[:, 0]
+    labels, first = np.unique(task_panel, return_index=True)
+    labels = labels[np.argsort(first, kind="stable")]
+    rows = [np.flatnonzero(task_panel == label) for label in labels]
+    return labels, rows
+
+
 #library for keeping track of variables
 #from watchpoints import watch
 
@@ -274,6 +293,7 @@ class DiscreteChoiceModel(ABC):
         self.varnames, self.isvars, self.transvars = None, None, None
         self.base_alt, self.alts, self.panels = None, None, None
         self.bic, self.aic, self.mae = None, None, None  # Metrics
+        self.n_bic = None   # base of the BIC penalty (choice situations)
         self.loglik = None
 
         # Initialise empty arrays
@@ -408,6 +428,45 @@ class DiscreteChoiceModel(ABC):
 
     ''' ---------------------------------------------------------- '''
     ''' Function                                                   '''
+    ''' Number of choice situations in the fitted data             '''
+    ''' ---------------------------------------------------------- '''
+    def choice_situations(self, sample_size=None):
+        """Number of choice situations the likelihood is summed over.
+
+        BIC needs one base across model types.  A plain logit treats each
+        choice situation as its own observation, so the ``sample_size`` it
+        passes is already the trip count; a mixed logit groups the situations
+        into panels and passes the *panel* count instead, which would charge
+        ``log(panels)`` per parameter against a likelihood summed over trips.
+        Both likelihoods sum over the same trips, so the penalty is formed on
+        those trips for every model, and ``n_bic`` records the number used.
+
+        ``P_i`` -- the tasks per panel the design matrix was built from -- is
+        exact even after ``balance_panels`` has padded the panels to a common
+        length, which is why it is preferred over the padded ``S`` array.
+        """
+        P_i = getattr(self, 'P_i', None)
+        if P_i is not None:
+            try:
+                total = int(np.sum(np.asarray(P_i, dtype=float)))
+            except Exception:
+                total = 0
+            if total > 0:
+                return total
+        S = getattr(self, 'S', None)
+        if S is not None:
+            try:
+                arr = np.asarray(S)
+                if arr.ndim == 3:
+                    total = int(arr[:, :, 0].sum())
+                    if total > 0:
+                        return total
+            except Exception:
+                pass
+        return int(sample_size) if sample_size else 1
+
+    ''' ---------------------------------------------------------- '''
+    ''' Function                                                   '''
     ''' convert hess inverse for L-BFGS-B optimisation method      '''
     ''' ---------------------------------------------------------- '''
     def post_process(self, result, coeff_names, sample_size, hess_inv=None):
@@ -535,6 +594,22 @@ class DiscreteChoiceModel(ABC):
             self.pvalues = 2 * (1 - ss.norm.cdf(np.abs(self.zvalues)))
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+        # Unidentified coefficients
+        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+        # A zero (or numerically zero) or non-finite standard error means the
+        # Hessian was singular: the coefficient is unidentified, not perfectly
+        # significant.  Left alone, the division above turns it into a huge
+        # z-value and a p-value of zero, and every significance-based criterion
+        # then prefers the degenerate design.  Report p = 1 and z = 0 instead.
+        if self.stderr is not None:
+            _se = np.asarray(self.stderr, dtype=float).ravel()
+            if _se.size == np.size(self.pvalues):
+                _unidentified = ~np.isfinite(_se) | (np.abs(_se) <= 1e-12)
+                if _unidentified.any():
+                    self.pvalues = np.where(_unidentified, 1.0, self.pvalues)
+                    self.zvalues = np.where(_unidentified, 0.0, self.zvalues)
+
+        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # Compute Number of Non-Significant pvalues
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         non_sigs = self.num_of_exceeding_pvalues(self.pvalues, getattr(self, 'pval_threshold', 0.05))
@@ -550,7 +625,13 @@ class DiscreteChoiceModel(ABC):
 
 
         self.aic = 2 * num_params - 2 * self.loglik
-        self.bic = np.log(sample_size) * num_params - 2 * self.loglik
+        # One base for every model type: the choice situations the likelihood
+        # is summed over, not the panel count a mixed logit happens to group
+        # them into.  ``sample_size`` is left as the caller passed it because
+        # the p-value rule above reads it, but BIC must not: a mixture and a
+        # plain model on the same rows are otherwise not comparable.
+        self.n_bic = self.choice_situations(sample_size) or 1
+        self.bic = np.log(self.n_bic) * num_params - 2 * self.loglik
 
         # ── Singularity penalty ──────────────────────────────────────────
         # When the Hessian is near-singular (near-constant or collinear
@@ -969,10 +1050,13 @@ class DiscreteChoiceModel(ABC):
         self.N = N
         self.J = J
         if self.panels is not None:
-            # panels size
-            self.P_i = ((np.unique(self.panels, return_counts=True)[1])/J).astype(int)
-            self.P = np.max(self.P_i)
-            self.N = len(self.P_i)
+            # Tasks per panel slot, in the same first-appearance order that
+            # balance_panels uses: the draw bank is indexed by this slot, so it
+            # must not follow the numeric value of the panel label.
+            labels, rows = panel_slots(self.panels, J)
+            self.P_i = np.array([len(r) for r in rows], dtype=int)
+            self.P = int(np.max(self.P_i))
+            self.N = len(labels)
         else:
             self.P = 1
             self.P_i = np.ones([N]).astype(int)
@@ -1450,6 +1534,16 @@ class DiscreteChoiceModel(ABC):
             warnings.warn("The current model has not been yet estimated",
                           UserWarning)
             return None
+        # This generic path reconstructs one utility per row from the mean
+        # coefficient vector; it cannot integrate a mixing distribution.
+        # MixedLogit overrides this method for Kr > 0.  Every other
+        # random-parameter model must refuse rather than report a mean-only
+        # plug-in as if it were the fitted prediction.
+        if getattr(self, 'Kr', 0) > 0 and type(self).__name__ != 'MixedLogit':
+            raise NotImplementedError(
+                f"{type(self).__name__}.oos_metrics cannot integrate random "
+                "coefficients. Refit/score the test frame with that model's "
+                "simulation path, or use MixedLogit.oos_metrics.")
         cn = [str(x) for x in _np.asarray(
             getattr(self, "coeff_names",
                     getattr(self, "labels", []))).ravel()]

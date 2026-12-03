@@ -529,16 +529,23 @@ class MultiTaskDelphos:
 
     # -- one episode -------------------------------------------------------
     def _episode(self, task: Task) -> tuple[list[Term], list[tuple]]:
-        state: list[Term] = []
+        # Every episode starts from the environment's structural terms, not
+        # from the empty specification.
+        state: list[Term] = list(task.env.structural_terms)
         trajectory: list[tuple] = []
         for _ in range(self.max_steps):
             actions = task.env.actions(state)
+            if len(state) >= self.max_terms:
+                actions = [a for a in actions if a[0] != "add"]
             if not actions:
                 break
             idx = self.policy.choose(task, state, actions)
             action = actions[min(idx, len(actions) - 1)]
             trajectory.append((list(state), action))
             if action[0] == "terminate":
+                break
+            if len(state) >= self.max_terms:
+                trajectory.append((list(state), ("terminate",)))
                 break
             state = task.env.apply(state, action)
             if len(state) >= self.max_terms:

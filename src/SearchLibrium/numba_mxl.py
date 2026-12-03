@@ -95,27 +95,21 @@ def _negloglik_nb(betas, X, y, panel, draws,
         for k in range(Kr):
             mb = betas[Kf + k]
             dc = dcodes[k]
-            if dc == 4:
-                # uniform: sd = cholesky row norm (exact when correlated,
-                # identical to Br_w[k] when uncorrelated)
-                s = 0.0
+            for r in range(R):
+                v = mb
                 for q in range(Kr):
-                    s += chol[k, q] * chol[k, q]
-                s = np.sqrt(s)
-                for r in range(R):
-                    Br[k, r] = mb + s * (draws[n, k, r] - 0.5)
-            else:
-                for r in range(R):
-                    v = mb
-                    for q in range(Kr):
-                        v += chol[k, q] * draws[n, q, r]
-                    if dc == 1:
-                        v = np.exp(min(50.0, max(-50.0, v)))
-                    elif dc == 2:
-                        v = -np.exp(min(50.0, max(-50.0, v)))
-                    elif dc == 3:
-                        v = v if v >= 0.0 else -v
-                    Br[k, r] = v
+                    v += chol[k, q] * draws[n, q, r]
+                if dc == 1:
+                    v = np.exp(min(50.0, max(-50.0, v)))
+                elif dc == 2:
+                    v = -np.exp(min(50.0, max(-50.0, v)))
+                elif dc == 3:
+                    v = v if v >= 0.0 else -v
+                # dc == 4 ('u'): draws are already in [-1, 1], so v is the
+                # uniform coefficient.  No special case: the old
+                # mb + ||chol[k]|| * draw collapsed a correlated uniform to a
+                # single draw and shifted its mean.
+                Br[k, r] = v
         # ---- mean over draws of the joint panel probability ----
         mean_p = 0.0
         for r in range(R):

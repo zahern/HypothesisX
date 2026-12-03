@@ -78,25 +78,27 @@ class Halton:
     def generate_draws(self, sample_size, n_draws, n_vars, offset=0):
         """Generate random draws for multiple variables.
 
-        When ``antithetic=True``, draws of size ``n_draws // 2`` are generated
-        then mirrored (1 - u) to produce negatively-correlated antithetic pairs.
+        With ``antithetic=True`` the first ``ceil(n_draws / 2)`` draws are
+        mirrored as ``1 - u`` and the bank truncated to exactly ``n_draws``; an
+        odd ``n_draws`` leaves the middle column unpaired.
         """
+        # Sobol must generate only the half it keeps: its points sit in a
+        # power-of-two block, so generating n_draws and truncating would shift
+        # every point.  The Halton path is person-major over one sequence, so
+        # it must generate the full bank and mirror its first half.
         if self.use_sobol:
-            # Use Sobol sequence (newer method)
-            base = n_draws // 2 if self.antithetic else n_draws
+            count = (n_draws + 1) // 2 if self.antithetic else n_draws
             draws = _sobol_generate(
-                sample_size, base, n_vars, shuffled=self.shuffled,
+                sample_size, count, n_vars, shuffled=self.shuffled,
                 seed=self.seed, offset=offset)
-            if self.antithetic:
-                draws = np.concatenate([draws, 1.0 - draws], axis=2)
         else:
-            # Use traditional Halton sequence (compatible with searchlogit)
             draws = self._generate_halton_draws(
                 sample_size, n_draws, n_vars, offset=offset)
-            if self.antithetic:
-                draws_half = draws[:, :, : n_draws // 2]
-                draws = np.concatenate([draws_half, 1.0 - draws_half], axis=2)
-
+        if self.antithetic:
+            half = (n_draws + 1) // 2
+            draws = np.concatenate(
+                [draws[:, :, :half], 1.0 - draws[:, :, :half]], axis=2
+            )[:, :, :n_draws]
         return draws
 
     def _generate_halton_draws(self, sample_size, n_draws, n_vars, offset=0):
@@ -142,9 +144,13 @@ def _sobol_generate(sample_size, n_draws, n_vars, shuffled=False, seed=None,
         draws = np.random.uniform(size=(sample_size, n_vars, n_draws))
 
     if shuffled:
-        draws = draws.reshape(sample_size, -1)
-        np.random.shuffle(draws)
-        draws = draws.reshape(sample_size, n_vars, n_draws)
+        # Shuffle each variable's draw column.  Reshaping to
+        # (sample_size, -1) and shuffling permuted individuals, not draws
+        # (and was a no-op for a single sample).
+        rng = np.random.default_rng(seed)
+        for i in range(sample_size):
+            for j in range(n_vars):
+                rng.shuffle(draws[i, j, :])
 
     return draws
 
@@ -205,5 +211,10 @@ class Draws:
                 betas_random[:, k, :] = -np.exp(
                     np.clip(betas_random[:, k, :], -50.0, 50.0))
             elif distr == 'tn':
-                betas_random[:, k, :] = np.maximum(betas_random[:, k, :], 0)
+                # Folded normal (the convention used by the JAX/numba
+                # likelihoods): both tails map to the positive axis.  The
+                # old maximum(., 0) was a censored normal with an atom at
+                # zero, so fitting and NumPy prediction described different
+                # distributions.
+                betas_random[:, k, :] = np.abs(betas_random[:, k, :])
         return betas_random

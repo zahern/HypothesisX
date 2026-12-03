@@ -44,6 +44,20 @@ def test_duplicate_term_is_masked():
     assert "already present" in reason
 
 
+def test_duplicate_term_is_masked_across_distributions():
+    """A term differing from one in the state only by its distribution reuses
+    the same design column, so the duplicate guard must reject it (0.0.275)."""
+    space = SpecSpace(["TIME"], distributions=(None, "n", "ln"))
+    for existing, candidate in (
+        (Term("TIME"), Term("TIME", distribution="n")),
+        (Term("TIME", distribution="n"), Term("TIME", distribution="ln")),
+        (Term("TIME", distribution="n"), Term("TIME")),
+    ):
+        ok, reason = space.feasible([existing], candidate)
+        assert not ok, f"{candidate} admitted alongside {existing}"
+        assert reason == "term with the same components is already present"
+
+
 def test_boxcox_needs_positive_attribute():
     space = SpecSpace(["TIME"], transformations=("linear", "boxcox"))
     ok, reason = space.feasible([], Term("TIME", transform="boxcox"))

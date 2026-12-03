@@ -1,6 +1,7 @@
 from typing import Optional
 import itertools
 import os
+import warnings
 import numpy as np
 import scipy.stats as ss
 from scipy.optimize import minimize, differential_evolution
@@ -20,7 +21,7 @@ try:
     from RandomP import RandomParameters
     from Halton import HaltonSequence, Draws
 
-    from _choice_model import  DiscreteChoiceModel
+    from _choice_model import  DiscreteChoiceModel, panel_slots
     from _device import device as dev
     from boxcox_functions import boxcox_param_deriv_mixed, boxcox_transformation_mixed, truncate, truncate_lower
     from multinomial_logit import MultinomialLogit
@@ -28,7 +29,7 @@ except ImportError:
     from .RandomP import RandomParameters
     from .Halton import HaltonSequence, Draws
 
-    from ._choice_model import DiscreteChoiceModel
+    from ._choice_model import DiscreteChoiceModel, panel_slots
     from ._device import device as dev
     from .boxcox_functions import boxcox_param_deriv_mixed, boxcox_transformation_mixed, truncate, truncate_lower
     from .multinomial_logit import MultinomialLogit
@@ -191,6 +192,58 @@ class MixedLogit(DiscreteChoiceModel):
             elif distr_k == 'u':
                 values[:, k, :] = 2 * values[:, k, :] - 1
         return values
+
+    @staticmethod
+    def _aligned_distribution(distribution, mean):
+        """One-sided distribution whose sign is implied by its mean.
+
+        ``ln`` is positive and ``nln`` negative.  When the starting (MNL) mean
+        has the opposite sign the two are swapped, which is the same rule
+        ``_mxl_random_start`` applies when it builds a start.  A raw ``ln``
+        mean is a *latent* mean: for a negative coefficient the fitted model is
+        ``-exp(mu + sd z)`` (``nln``), not ``exp(mu + sd z)``.
+        """
+        try:
+            value = float(mean)
+        except (TypeError, ValueError):
+            return distribution
+        if not np.isfinite(value):
+            return distribution
+        if distribution == 'ln' and value < 0.0:
+            return 'nln'
+        if distribution == 'nln' and value > 0.0:
+            return 'ln'
+        return distribution
+
+    def align_random_distributions_to_means(self, target_means):
+        """Apply the ``ln``/``nln`` sign alignment to the draw distributions.
+
+        ``setup()`` stores the distributions as requested (e.g. ``ln``), but
+        ``fit()`` swaps ``ln`` for ``nln`` when the coefficient is negative.
+        Any path that evaluates a *supplied* coefficient vector -- an
+        out-of-sample score, ``loglik_at``, or a maxiter=0 refit -- must make
+        the same swap or it evaluates the opposite-signed distribution.
+
+        Returns the effective distributions, one per random coefficient, in
+        draw order.
+        """
+        if not getattr(self, 'align_random_distributions', True):
+            return [d for d in self.rvdist if d is not False]
+        distributions = [d for d in self.rvdist if d is not False]
+        try:
+            means = (np.asarray(target_means, dtype=float).ravel()
+                     if target_means is not None else np.asarray([]))
+        except (TypeError, ValueError):
+            return distributions
+        if len(distributions) != self.Kr or means.size != self.Kr:
+            return distributions
+        effective = [self._aligned_distribution(str(d), float(m))
+                     for d, m in zip(distributions, means)]
+        self.effective_rvdist = list(effective)
+        if effective != distributions:
+            self.rvdist = list(effective)
+            self.draws_generator.rvdist = list(effective)
+        return effective
 
     def generate_draws_halton(self, sample_size, n_draws, offset=0):
         """Generate Halton/Sobol draws (respects halton_opts configuration)."""
@@ -1024,6 +1077,17 @@ class MixedLogit(DiscreteChoiceModel):
             self.init_coeff = None
             betas = np.repeat(0.1, n_coeff)
 
+        # Explicit starts (maxiter=0 out-of-sample scoring, warm starts) skip
+        # the MNL block above, so the ln/nln sign swap never ran.  Apply it
+        # from the supplied random-mean segment; otherwise a training ``nln``
+        # coefficient is evaluated as an ``ln`` one and prediction flips sign.
+        if (_explicit_init and self.init_coeff is not None
+                and getattr(self, 'align_random_distributions', True)):
+            _start = np.asarray(self.init_coeff, dtype=float).ravel()
+            if _start.size >= self.Kf + self.Kr:
+                self.align_random_distributions_to_means(
+                    _start[self.Kf:self.Kf + self.Kr])
+
         # Log-share seeding for alternative-specific constants detected as
         # exact alternative dummies: alpha_j = log(s_j / s_base). Cheap
         # closed form; skipped for explicitly user-supplied starts.
@@ -1453,15 +1517,11 @@ class MixedLogit(DiscreteChoiceModel):
                     jnp.clip(Br[:, k, :], -50.0, 50.0)))
             elif dist == 'tn':
                 Br = Br.at[:, k, :].set(jnp.abs(Br[:, k, :]))
-            elif dist == 'u':
-                # Marginal sd = Cholesky row norm: exact for correlated vars
-                # and identical to Br_w[k] when uncorrelated (single-nonzero
-                # row, symmetric uniform so the abs() is distribution-neutral).
-                # Direct Br_w[k] indexing breaks with IndexError whenever
-                # correlated vars exist (Kbw < Kr) or Kbw == 0.
-                _sd_k = jnp.linalg.norm(chol_mat[k, :])
-                Br = Br.at[:, k, :].set(
-                    Br_b[k] + _sd_k * (draws_jax[:, k, :] - 0.5))
+            # 'u' needs no transform: generate_draws() already maps u to
+            # [-1, 1], so Br = Br_b + chol @ draws is the uniform coefficient.
+            # Replacing it with Br_b[k] + ||chol[k]|| * draw (as the old code
+            # did) both shifted an uncorrelated draw by -0.5 sd and discarded
+            # the correlation structure of a correlated uniform coefficient.
 
         # ---- utility ----
         P = X_jax.shape[1]
@@ -1589,10 +1649,9 @@ class MixedLogit(DiscreteChoiceModel):
                         jnp.clip(Br[:, k, :], -50.0, 50.0)))
                 elif dist == 'tn':
                     Br = Br.at[:, k, :].set(jnp.abs(Br[:, k, :]))
-                elif dist == 'u':
-                    sd = jnp.linalg.norm(chol_mat[k, :])
-                    Br = Br.at[:, k, :].set(
-                        Br_b[k] + sd * (draws_batch[:, k, :] - 0.5))
+                # 'u' needs no transform: draws are already in [-1, 1] and
+                # Br = Br_b + chol @ draws is the coefficient (see
+                # _jax_mxl_negloglik).
 
             utility = UB[:, :, :, None] + jnp.einsum(
                 'npjk,nkr->npjr', Xr, Br)
@@ -1665,8 +1724,8 @@ class MixedLogit(DiscreteChoiceModel):
         Br = jnp.where(codes == 1, jnp.exp(safe_base), Br)                   # ln
         Br = jnp.where(codes == 2, -jnp.exp(safe_base), Br)                  # nln
         Br = jnp.where(codes == 3, jnp.abs(base), Br)                        # tn
-        Br = jnp.where(codes == 4,
-                       Br_b[None, :, None] + Br_w[None, :, None] * (d - 0.5), Br)  # u
+        # code 4 ('u') needs no transform: d is already in [-1, 1] and
+        # base = Br_b + Br_w * d is the (diagonal, uncorrelated) coefficient.
         Br = Br * mask_r[None, :, None]                  # inactive random -> 0
 
         Xf = X_jax[:, :, :, :KF]                         # (N, P, J, KF)
@@ -1781,6 +1840,100 @@ class MixedLogit(DiscreteChoiceModel):
         if not getattr(self, "save_prob_full", False):
             self.prob_full = None
         type(self)._clear_jit_cache()
+
+    def oos_metrics(self, df_test, alt_col="alt", choice_col="choice",
+                    id_col="ind_id"):
+        """Out-of-sample metrics with the mixing distribution integrated.
+
+        The generic :meth:`DiscreteChoiceModel.oos_metrics` rebuilds utility
+        from the coefficient vector and ignores ``sd.*`` terms.  That is a
+        plug-in prediction at the mean coefficient, not ``E[P(beta)]``, and is
+        wrong for a random-parameter model.  Rebuild the test design with the
+        fitted specification and score it at the fitted theta (maxiter=0), so
+        the probabilities are averaged over the same draw mechanism used in
+        estimation.
+        """
+        if getattr(self, 'Kr', 0) <= 0 or type(self) is not MixedLogit:
+            # Subclasses with a different likelihood (e.g. ordered logit) must
+            # not be scored as a multinomial mixed logit; the generic method
+            # refuses random coefficients rather than silently plugging in
+            # the mean.
+            return super().oos_metrics(
+                df_test, alt_col=alt_col, choice_col=choice_col,
+                id_col=id_col)
+        if self.coeff_est is None:
+            warnings.warn("The current model has not been yet estimated",
+                          UserWarning)
+            return None
+
+        varnames = [str(v) for v in np.asarray(self.varnames).ravel()]
+        missing = [v for v in varnames if v not in df_test.columns]
+        if missing:
+            raise ValueError(
+                "the test frame is missing model variable(s): "
+                + ", ".join(missing))
+        randvars = getattr(self, 'randvarsdict', None) or {}
+
+        def _names(value):
+            return ([str(v) for v in np.asarray(value).ravel()]
+                    if value is not None else [])
+
+        tmp = type(self)()
+        try:
+            tmp.engine = getattr(self, 'engine', None)
+        except Exception:
+            pass
+        tmp.setup(
+            X=df_test[varnames].to_numpy(dtype=float),
+            y=df_test[choice_col].to_numpy(dtype=float),
+            varnames=varnames,
+            alts=df_test[alt_col].to_numpy(),
+            ids=df_test[id_col].to_numpy(),
+            isvars=_names(getattr(self, 'isvars', None)),
+            transvars=_names(getattr(self, 'transvars', None)),
+            randvars=dict(randvars),
+            panels=None,
+            fit_intercept=bool(getattr(self, 'fit_intercept', False)),
+            init_coeff=np.asarray(self.coeff_est, dtype=float),
+            maxiter=0,
+            n_draws=int(getattr(self, 'n_draws', 200) or 200),
+            draw_seed=int(getattr(self, 'draw_seed', 0) or 0),
+            halton_opts=getattr(self, 'halton_opts', None),
+            correlated_vars=getattr(self, 'correlated_vars', None),
+            l1_penalty=0.0, reg_penalty=0.0, sd_penalty=0.0,
+            align_random_distributions=getattr(
+                self, 'align_random_distributions', True),
+        )
+        if (list(map(str, tmp.Xnames)) != list(map(str, self.Xnames))
+                or (tmp.Kf, tmp.Kr, tmp.Kchol, tmp.Kbw)
+                != (self.Kf, self.Kr, self.Kchol, self.Kbw)):
+            raise ValueError(
+                "the test design does not match the fitted design; cannot "
+                "apply the fitted random-coefficient theta")
+        tmp.fit()
+        p = np.asarray(tmp.ind_pred_prob, dtype=float)
+        y = np.asarray(tmp.y, dtype=float)
+        if y.ndim > p.ndim:
+            y = y.reshape(p.shape) if y.size == p.size else y[..., 0]
+        if y.shape != p.shape:
+            raise ValueError(
+                f"prediction shape {p.shape} does not match test choices "
+                f"{y.shape}")
+        chosen = np.argmax(y, axis=1)
+        chosen_pred = np.argmax(p, axis=1)
+        acc = float(np.mean(chosen_pred == chosen)) if len(chosen) else 0.0
+        obs_sh = y.mean(axis=0)
+        pred_sh = p.mean(axis=0)
+        share_rmse = float(np.sqrt(np.mean((pred_sh - obs_sh) ** 2)))
+        alt_names = [str(a) for a in np.asarray(
+            getattr(tmp, 'alts', np.arange(p.shape[1]))).ravel()]
+        return dict(acc=acc, test_mae=1.0 - acc,
+                    share_rmse=share_rmse,
+                    observed_share=dict(zip(
+                        alt_names, obs_sh.round(6).tolist())),
+                    predicted_share=dict(zip(
+                        alt_names, pred_sh.round(6).tolist())),
+                    n_obs=int(p.shape[0]))
 
     def _run_jaxopt(self, betas, X_jax, y_jax, pi_jax, draws_jax,
                     _fn, _cache_key):
@@ -2833,10 +2986,15 @@ class MixedLogit(DiscreteChoiceModel):
     def balance_panels(self, X, y, avail, panels):
     #
         _, J, K = X.shape
-        _, p_obs = np.unique(panels, return_counts=True)
-        p_obs = (p_obs / J).astype(int)
+        # Slots follow the panels' first appearance in the rows, never the
+        # numeric value of their labels: the draw bank is indexed by this slot,
+        # so a label-derived order hands each person a different quasi-random
+        # block as soon as the panels are renumbered, and the same rows then fit
+        # to a different likelihood.  See ``panel_slots``.
+        labels, rows = panel_slots(panels, J)
+        p_obs = np.array([len(r) for r in rows], dtype=int)
         N = len(p_obs)  # This is the new N after accounting for panels
-        P = np.max(p_obs)  # panels length for all records
+        P = int(np.max(p_obs))  # panels length for all records
         NP = N * P
         if not np.all(p_obs[0] == p_obs):  # Balancing needed
         # {
@@ -2846,15 +3004,15 @@ class MixedLogit(DiscreteChoiceModel):
             ybal = np.zeros((NP, J, 1))
             availbal = np.zeros((NP, J, 1))
             panel_info = np.zeros((N, P))
-            cum_p = 0  # Cumulative sum of n_obs at every iteration
-            for n, p in enumerate(p_obs):  # {
-                # Copy data from original to balanced version
+            for n, idx in enumerate(rows):  # {
+                # Copy this panel's own rows into its slot, preserving their
+                # order inside the panel even when the panel is not contiguous.
+                p = len(idx)
                 nP = n * P
-                Xbal[nP:nP + p, :, :] = X[cum_p:cum_p + p, :, :]
-                ybal[nP:nP + p, :, :] = y[cum_p:cum_p + p, :, :] if y is not None else None  # TODO? predict mode in xlogit?
-                availbal[nP:nP + p, :, :] = avail[cum_p:cum_p + p, :, :] if avail is not None else None
+                Xbal[nP:nP + p, :, :] = X[idx, :, :]
+                ybal[nP:nP + p, :, :] = y[idx, :, :] if y is not None else None
+                availbal[nP:nP + p, :, :] = avail[idx, :, :] if avail is not None else None
                 panel_info[n, :p] = np.ones(p)
-                cum_p += p
             # }
         # }
         else:  # No balancing needed
@@ -3227,10 +3385,15 @@ class MixedLogit(DiscreteChoiceModel):
     def balance_panels(self, X, y, avail, panels):
     #
         _, J, K = X.shape
-        _, p_obs = np.unique(panels, return_counts=True)
-        p_obs = (p_obs / J).astype(int)
+        # Slots follow the panels' first appearance in the rows, never the
+        # numeric value of their labels: the draw bank is indexed by this slot,
+        # so a label-derived order hands each person a different quasi-random
+        # block as soon as the panels are renumbered, and the same rows then fit
+        # to a different likelihood.  See ``panel_slots``.
+        labels, rows = panel_slots(panels, J)
+        p_obs = np.array([len(r) for r in rows], dtype=int)
         N = len(p_obs)  # This is the new N after accounting for panels
-        P = np.max(p_obs)  # panels length for all records
+        P = int(np.max(p_obs))  # panels length for all records
         NP = N * P
         if not np.all(p_obs[0] == p_obs):  # Balancing needed
         # {
@@ -3240,15 +3403,15 @@ class MixedLogit(DiscreteChoiceModel):
             ybal = np.zeros((NP, J, 1))
             availbal = np.zeros((NP, J, 1))
             panel_info = np.zeros((N, P))
-            cum_p = 0  # Cumulative sum of n_obs at every iteration
-            for n, p in enumerate(p_obs):  # {
-                # Copy data from original to balanced version
+            for n, idx in enumerate(rows):  # {
+                # Copy this panel's own rows into its slot, preserving their
+                # order inside the panel even when the panel is not contiguous.
+                p = len(idx)
                 nP = n * P
-                Xbal[nP:nP + p, :, :] = X[cum_p:cum_p + p, :, :]
-                ybal[nP:nP + p, :, :] = y[cum_p:cum_p + p, :, :] if y is not None else None  # TODO? predict mode in xlogit?
-                availbal[nP:nP + p, :, :] = avail[cum_p:cum_p + p, :, :] if avail is not None else None
+                Xbal[nP:nP + p, :, :] = X[idx, :, :]
+                ybal[nP:nP + p, :, :] = y[idx, :, :] if y is not None else None
+                availbal[nP:nP + p, :, :] = avail[idx, :, :] if avail is not None else None
                 panel_info[n, :p] = np.ones(p)
-                cum_p += p
             # }
         # }
         else:  # No balancing needed
@@ -3308,13 +3471,46 @@ class MixedLogit(DiscreteChoiceModel):
         distr = distr if distr else self.rvdist
         if any(set(distr).intersection(['ln', 'nln', 'tn'])):  # ln / negative-ln / tn
         # {
+            # tn is the folded normal |z|, so its derivative is sign(z), not
+            # an indicator on the *transformed* coefficient (which is always
+            # positive after |.|).  Rebuild the latent z from the supplied
+            # mean/sd and draws; this is exact for both independent and
+            # correlated coefficients.
+            latent = None
+            if 'tn' in list(distr):
+                try:
+                    if trans:
+                        mean = betas[-3 * Kr:-2 * Kr]
+                        sd = betas[-2 * Kr:-Kr]
+                        latent = (dev.np.asarray(mean)[None, :, None]
+                                  + draws[:, :Kr, :]
+                                  * dev.np.asarray(sd)[None, :, None])
+                    else:
+                        mean = betas[self.Kf:self.Kf + self.Kr]
+                        if chol_mat is not None and getattr(chol_mat, 'size', 0):
+                            latent = (dev.np.asarray(mean)[None, :, None]
+                                      + dev.np.matmul(
+                                          chol_mat[:self.Kr, :self.Kr],
+                                          draws[:, :self.Kr, :]))
+                        else:
+                            latent = (dev.np.asarray(mean)[None, :, None]
+                                      + draws[:, :self.Kr, :])
+                except Exception:
+                    latent = None
             for k, distr_k in enumerate(distr):  # {
                 if distr_k in ('ln', 'nln'):
                     # ln: Br = exp(z); nln: Br = -exp(z). In both cases
                     # d Br / d z = Br, so the derivative is the coefficient.
                     der[:, k, :] = betas_random[:, k, :]
-                elif distr_k == 'tn':  # Set any element > 0 as 1 and 0 otherwise
-                    der[:, k, :] = (betas_random[:, k, :] > 0).astype(int)
+                elif distr_k == 'tn':
+                    if (latent is not None and latent.shape[0] == N
+                            and latent.shape[2] == R):
+                        der[:, k, :] = dev.np.sign(latent[:, k, :])
+                    else:
+                        # Fallback: the sign of the transformed value is
+                        # uninformative, so preserve the previous behaviour
+                        # only when the latent draw cannot be reconstructed.
+                        der[:, k, :] = 1.0
             # }
         # }
         return der

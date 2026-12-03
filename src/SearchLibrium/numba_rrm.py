@@ -128,8 +128,8 @@ def _mrrm_negloglik_nb(theta, D, y_idx, eta, uni,
 
     theta : (Mf + 2*Kr,) [fixed | mu | log-sd]; D : (N,J,J,M) pairwise
     diffs x[n,j,m]-x[n,i,m]; eta/uni : (N,Kr,R) normal/uniform draws.
-    dist ids: 0=n, 1=ln, 2=tn, else uniform (mirrors the numpy/JAX
-    else-branch).
+    dist ids: 0=n, 1=ln, 2=tn, 3=uniform, 4=triangular (mirrors the
+    numpy/JAX branches).
     """
     N = D.shape[0]
     J = D.shape[1]
@@ -156,8 +156,15 @@ def _mrrm_negloglik_nb(theta, D, y_idx, eta, uni,
                 elif d == 2:
                     v = mu + sd * e
                     B[n, mcol, r] = v if v >= 0.0 else -v
-                else:
+                elif d == 3:
                     B[n, mcol, r] = mu + sd * (2.0 * uni[n, k, r] - 1.0)
+                else:
+                    u = uni[n, k, r]
+                    if u <= 0.5:
+                        tri = np.sqrt(2.0 * u) - 1.0
+                    else:
+                        tri = 1.0 - np.sqrt(2.0 * (1.0 - u))
+                    B[n, mcol, r] = mu + sd * tri
     # mean over draws of choice probs
     prob = np.zeros((N, J))
     reg = np.empty(J)

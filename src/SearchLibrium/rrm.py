@@ -349,6 +349,13 @@ class RandomRegret(DiscreteChoiceModel):
             self.X = Xis_numeric
 
         self.pre_process(alts, varnames, isvars, transvars, base_alt, self.fit_intercept, transformation, maxiter, panels)
+        if len(self.transvars):
+            # The transform/lambda path is commented out in this class; the
+            # design stays raw, so accepting transvars would silently fit a
+            # different specification.
+            raise NotImplementedError(
+                "RandomRegret does not implement Box-Cox/transformed variables "
+                f"({list(self.transvars)}); fit the untransformed specification.")
         self.weights, self.avail = weights, avail
         self.engine = engine if engine is not None else getattr(self, 'engine', None)
 
@@ -413,7 +420,8 @@ class RandomRegret(DiscreteChoiceModel):
         self.y[chosen_rows['id'].values - 1] = chosen_rows['alt'].values - 1
         
         '''
-        self.y = np.zeros((self.nb_samples), dtype=int)
+        # Do not overwrite the chosen alternative computed above; this line
+        # used to make every RRM fit believe alternative 0 was chosen.
         self.attrs = kwargs.get("varnames", varnames)
         self.normalize = kwargs.get('normalize', False)
         self.initialise()
@@ -475,8 +483,25 @@ class RandomRegret(DiscreteChoiceModel):
     # {
         self.df = kwargs.get('df')  # The full dataframe
         self.nb_samples = len(self.df)
-        self.nb_alt = len(np.unique(self.df['choice']))
-        self.attrs = list(dict.fromkeys(col.split('_')[0] for col in self.df.columns if col != 'choice'))
+        # ``choice`` is the chosen alternative index (1..J), not a label
+        # column.  Counting the distinct *chosen* indices understates J when
+        # an alternative is never chosen, which then allocates too small an X
+        # and either crashes or silently drops alternatives.  Prefer the
+        # widest ``attr_<j>`` suffix, which is present even for an unchosen
+        # alternative; fall back to the largest chosen index.
+        self.attrs = list(dict.fromkeys(
+            col.split('_')[0] for col in self.df.columns if col != 'choice'))
+        suffixes = []
+        for col in self.df.columns:
+            if col == 'choice' or '_' not in col:
+                continue
+            try:
+                suffixes.append(int(str(col).rsplit('_', 1)[1]))
+            except ValueError:
+                pass
+        choices = np.asarray(self.df['choice'])
+        self.nb_alt = (max(suffixes) if suffixes
+                       else (int(np.max(choices)) if choices.size else 0))
         self.nb_attr = len(self.attrs)
         self.normalize = kwargs.get('normalize')
         if self.normalize: self.normalize_data_short(self.df)

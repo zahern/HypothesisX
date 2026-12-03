@@ -921,13 +921,18 @@ class ChoiceSetFrame:
         degrading to float32.
         """
         stacked, mask, offs, chosen_utility, weights = self._packed()
-        device = getattr(self, "_packed_device", None)
+        cache = getattr(self, "_packed_device", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._packed_device = cache
+        key = (int(sel.size), sel.tobytes())
+        device = cache.get(key)
         if device is None:
             device = (jnp.asarray(stacked[sel]), jnp.asarray(mask[sel]),
                       jnp.asarray(offs[sel]), jnp.asarray(chosen_utility[sel]),
                       jnp.asarray(weights[sel]),
                       jnp.asarray(np.asarray(self.chosen, dtype=int)[sel]))
-            self._packed_device = device
+            cache[key] = device
         x, valid, off, chosen_x, w, chosen_col = device
 
         beta_j = jnp.asarray(beta, dtype=jnp.float64)
@@ -971,12 +976,12 @@ class ChoiceSetFrame:
         ex = np.einsum("na,nap->np", p, x)
         n, k, d = x.shape
         info = np.zeros((d, d))
+        w = np.asarray(weights, dtype=float)
         for i in range(n):
             xi = x[i, mask[i]]
             pi = p[i, mask[i]]
             ei = pi @ xi
-            info += (xi * pi[:, None]).T @ xi - np.outer(ei, ei)
-        w = np.asarray(weights, dtype=float)
+            info += w[i] * ((xi * pi[:, None]).T @ xi - np.outer(ei, ei))
         gradient = np.einsum("n,np->p", w, chosen_x - ex)
         scores = (chosen_x - ex) * w[:, None]
         opg = scores.T @ scores
@@ -1163,7 +1168,8 @@ def _case_subsample(frame: ChoiceSetFrame, indices: np.ndarray, k: int,
         else:
             selected = available
         x.append(frame.x[index][selected])
-        chosen.append(0 if frame.chosen[index] in selected else int(frame.chosen[index]))
+        match = np.flatnonzero(selected == frame.chosen[index])
+        chosen.append(int(match[0]) if match.size else int(frame.chosen[index]))
         offsets.append(frame.offsets[index][selected])
         ids.append(frame.case_ids[index])
         alts.append(frame.alt_ids[index][selected])

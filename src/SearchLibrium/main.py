@@ -866,10 +866,8 @@ def test_search():
     alt_var = df['alt']  # the df column name containing the alternative variable
     base_alt = None  # Reference alternative
     distr = ['n', 'u', 't', 'tn']  # List of random distributions to select from
-    criterions = [['bic', 'mae']]
-    models = ['ordered_logit', 'random_regret', 'multinomial_logit','mixed_logit']
-    models = ['random_regret']
-    models = ['ordered_logit']
+    criterions = [['bic', -1], ['mae', -1]]
+    models = ['ordered_logit', 'random_regret', 'multinomial_logit', 'mixed_logit']
     #model = ['nested_logit']
     parameters = Parameters(criterions=criterions, df=df, choice_set=choice_set, choice_id=choice_id, distr = distr,
                             alt_var=alt_var, varnames=varnames, isvarnames=isvarnames, asvarnames=asvarnames,
@@ -913,7 +911,7 @@ def test_nested_search():
 
     lambdas = {
         "Nests1": 0.8,
-        "Nest2": 1.1,
+        "Nests2": 1.1,
     }
 
 
@@ -922,7 +920,7 @@ def test_nested_search():
     params = Parameters(
         criterions=[("bic", -1), ("mae", -1)],  # Minimize BIC
         df=train_df,
-        choice_set = np.unique(train_df['CHOICE']),
+        choice_set = np.unique(train_df['mode']),
         choices = train_df['CHOICE'],
         ind_id= train_df['individual'
         ],

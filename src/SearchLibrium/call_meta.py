@@ -852,17 +852,6 @@ def call_parcopsa(parameters, init_sol=None, nthrds=8, ctrl=None):
     parcopsa.run()
 
 
-def call_threshold(parameters, init_sol=None, ctrl=None):
-    """Run Threshold Accepting search."""
-    if ctrl is None:
-        ctrl = (10, 20, 20)     # (threshold, max_steps, max_iter)
-    solver = TA(parameters, init_sol, ctrl)
-    try:
-        solver.run()
-    finally:
-        solver.close_files()
-
-
 # ─────────────────────────────────────────────────────────────────────────────
 # Covering-array helper for hyperparameter experiments
 # ─────────────────────────────────────────────────────────────────────────────

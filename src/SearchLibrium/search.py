@@ -354,7 +354,8 @@ def scale(solutions, i, maxcrit=False):
 # {
     # Extract objective i values:
 
-    values = [solution[i] for solution in solutions if solution is not  None]
+    values = [(solution.obj(i) if hasattr(solution, 'obj') else solution[i])
+              for solution in solutions if solution is not None]
 
     if maxcrit == 'single':
         return values
@@ -429,7 +430,11 @@ def sort_solutions(fronts, crowd, solutions):
 
         # Sort the solutions in each front by crowding distance and record the solution indices
         index = {i: dist for i, dist in crowd.items() if i in item}  # (i: dist) records for sorting
-        sorted_sols = sorted(index.items(), key=lambda item: item[1])  # Sort the pairs by dist
+        # Boundary solutions have distance inf and should be kept first;
+        # ascending order discarded the extremes and kept the most crowded
+        # interior points.
+        sorted_sols = sorted(index.items(), key=lambda item: item[1],
+                             reverse=True)  # Sort the pairs by dist
         sorted_soln_index.extend([i for i, val in sorted_sols])  # Record the indices
     # }
 
@@ -948,11 +953,17 @@ class Parameters:
         # Set to True to see the full collinearity / scale / draw-count diagnostic.
         self.verbose_convergence = kwargs.get('verbose_convergence', False)
 
-        # Halton draw options forwarded to MixedLogit.setup().
-        # antithetic=True (default) mirrors each draw (u → 1-u) for free variance
-        # reduction: equivalent to ~2x draws for normal-based distributions.
-        # shuffled=True applies Owen scrambling to reduce inter-dimension correlation.
-        self.halton_opts = kwargs.get('halton_opts', {'antithetic': True})
+        # Halton/Sobol draw options forwarded to MixedLogit.setup().  ``None``
+        # inherits the estimator's own default, which is what a direct
+        # ``MixedLogit`` fit -- and therefore any specification scored outside
+        # the search -- uses.  The search used to inject
+        # ``{'antithetic': True}`` here; antithetic halves the sequence and
+        # mirrors it, so the same ``n_draws`` built a different bank and the
+        # search maximised a simulated likelihood that the shared scorer did not
+        # reproduce (the same specification then scored ~3.6 BIC apart depending
+        # on which path estimated it).  Pass halton_opts explicitly to opt into
+        # antithetic draws or Owen scrambling.
+        self.halton_opts = kwargs.get('halton_opts', None)
 
         # Larch estimator options forwarded to Search.fit_larch() and the
         # Larch*MNL/Nested/Mixed wrappers. Keys: compute_engine ('jax'/'numba'/None
@@ -980,6 +991,12 @@ class Parameters:
         # ── Regularisation (primarily for latent class) ──────────────
         self.l1_penalty = kwargs.get('l1_penalty', 0.1)
         self.l2_penalty = kwargs.get('l2_penalty', 0.5)
+        # Penalty per insignificant coefficient applied to the log-likelihood
+        # before AIC/BIC are formed.  None keeps the estimator default (5); 0.0
+        # gives a pure-likelihood fit, which is what a search ranking on fit
+        # alone needs in order to be comparable with a Delphos reward that
+        # already sets ``pval_penalty=0.0``.
+        self.pval_penalty = kwargs.get('pval_penalty', None)
 
         self.intercept_opts = intercept_opts
         self.base_alt = base_alt
@@ -1094,6 +1111,7 @@ class Parameters:
             'mem_vars',
             # Read explicitly above but were still warned about here:
             'auto_as_is', 'report_auto_as_is', 'l1_penalty', 'l2_penalty',
+            'pval_penalty',
             'verbose_convergence', 'allow_het_mean', 'allow_het_var',
             'het_mean_covariates', 'het_var_covariates', 'larch_opts',
             'lc_n_init', 'lc_smart_init', 'lc_smart_jitter', 'lc_min_share',
@@ -2282,7 +2300,8 @@ class Search():
             candidate_models = [
                 m for m in candidate_models
                 if m not in {"multinomial", "nested_logit", "random_regret", "ordered_logit", "ordered_probit",
-                             "larch_mnl", "larch_nested"}
+                             "larch_mnl", "larch_nested",
+                             "larch_latent_class"}
             ]
             # mixed_nested only valid when nests are configured
             if not has_nests and "mixed_nested" in candidate_models:
@@ -2314,6 +2333,13 @@ class Search():
 
     def align_model_with_solution(self, solution):
         compatible_models = self.valid_model_names(solution.get('randvars'))
+        # Latent-class Larch rejects random coefficients; do not hand it a
+        # genome the estimator cannot represent.
+        if solution.get('randvars'):
+            filtered = [m for m in compatible_models
+                        if m != 'larch_latent_class']
+            if filtered:
+                compatible_models = filtered
         if solution.get('model_n') not in compatible_models:
             solution['model_n'] = self.random_choice(compatible_models)
         return solution
@@ -2555,6 +2581,26 @@ class Search():
                         blocks.append(list(np.random.choice(
                             mem_pool, size=k, replace=False)))
                     member_params_spec = np.array(blocks, dtype=object)
+
+        # A Larch latent-class genome needs the same class/membership
+        # specification as the native LC genome, even when
+        # ``param.latent_class`` was not set (the model name itself selects
+        # the latent-class estimator).
+        if model_n == 'larch_latent_class' and class_params_spec is None:
+            n_classes = max(2, int(getattr(self.param, 'num_classes', 2)))
+            # Larch's latent-class utility is alternative-varying; keep
+            # individual-specific variables for the membership equation.
+            pool = list(dict.fromkeys(list(asvars))) or list(
+                dict.fromkeys(list(isvars)))
+            class_params_spec = [list(pool) for _ in range(n_classes)]
+            if member_params_spec is None and self.optimise_membership:
+                mem_pool = list(dict.fromkeys(
+                    getattr(self.param, 'mem_vars', None)
+                    or getattr(self.param, 'isvarnames', None) or []))
+                if mem_pool:
+                    member_params_spec = np.array(
+                        [list(mem_pool) for _ in range(n_classes - 1)],
+                        dtype=object)
 
         solution = Solution(self.nb_crit, asvars=asvars, isvars=isvars, bcvars=bcvars, corvars=corvars,
             bctrans=bctrans, cor=cor, randvars=randvars, model_n = model_n, state = state,
@@ -3187,8 +3233,10 @@ class Search():
         # Note: |euclidist| = |solns|
         euclidist = np.sqrt(np.sum(norm_sqd, axis=0))
 
-        # Identify the index of the element with the smallest Euclidean distance
-        best_sol_id = np.argmin(euclidist)
+        # ``scale`` maps the best value of every criterion to 1 and the worst
+        # to 0, so the best compromise is the point furthest from the origin.
+        # argmin selected the worst solution.
+        best_sol_id = np.argmax(euclidist)
 
         return solns[best_sol_id] # Return the solution object
     # }
@@ -3229,19 +3277,27 @@ class Search():
         for sol in solutions: # {
             bool_arr = []
             for i, val_i in copied_new_sol.items(): # {
-                if hasattr(sol[i], 'dtype') and sol[i].dtype == np.object_: # {
-                    obj_arr1 = np.concatenate(sol[i])
+                old_i = sol.get(i) if hasattr(sol, 'get') else sol[i]
+                if old_i is None or val_i is None:
+                    # Treat None as a value rather than crashing on an
+                    # object-array comparison; two missing entries match.
+                    bool_arr.append(old_i is None and val_i is None)
+                    continue
+                if hasattr(old_i, 'dtype') and old_i.dtype == np.object_: # {
+                    obj_arr1 = np.concatenate(old_i)
                     obj_arr2 = np.concatenate(val_i)
-                    bool_arr.append(len(obj_arr1) == len(obj_arr2) and np.all(obj_arr1 == obj_arr2))
+                    bool_arr.append(len(obj_arr1) == len(obj_arr2)
+                                    and np.all(obj_arr1 == obj_arr2))
                 # }
                 else: # {
-                    if sol[i] is None and getattr(list[i], 'dtype', None) == 'O':
-                        bool_arr.append(False)
-                    else:
-                        bool_arr.append(np.all(sol[i] == val_i))
+                    bool_arr.append(np.all(old_i == val_i))
                 # }
             # }
-            return np.all(bool_arr)
+            # Every earlier return here returned after comparing only the
+            # first stored solution, so a duplicate of solution 2, 3, ... was
+            # reported as new.  Keep scanning until a full match is found.
+            if np.all(bool_arr):
+                return True
         # }
         return False
     # }
@@ -3251,7 +3307,9 @@ class Search():
     ''' ---------------------------------------------------------- '''
     def get_kpi(self, kpi, model):
     # {
-        kpi_mapping = {"MAE": model.mae, "LL": model.loglikelihood, "BIC": model.bic, "AIC": model.aic}
+        kpi_mapping = {"MAE": model.mae,
+                       "LL": getattr(model, "loglik", None),
+                       "BIC": model.bic, "AIC": model.aic}
         return kpi_mapping.get(kpi)
     # }
 
@@ -3465,7 +3523,11 @@ class Search():
         solution['isvars'] = sorted(list(set_isvars))
         #need to remove from asvars and isvars
         solution['asvars'] = [var for var in solution['asvars'] if var not in solution['isvars']]
-        solution['randvars'] = {var: val for var, val in solution['randvars'].items() if var in solution['isvars']}
+        isvars = set(solution['isvars'])
+        solution['randvars'] = {
+            var: val for var, val in solution['randvars'].items()
+            if str(var) in isvars or str(var).split('.', 1)[0] in isvars
+        }
         return solution
     # }
 
@@ -3497,6 +3559,20 @@ class Search():
             return solution
         solution['isvars'] = [var for var in solution['isvars'] if var != rem_isvar]
         solution['isvars'] = sorted(list(set(solution['isvars']).union(self.param.ps_isvars)))
+        # Drop random / transformed / correlated parameters that belonged to
+        # the removed individual-specific variable (including per-alternative
+        # keys such as ``var.alt``).
+        def _belongs(key):
+            key = str(key)
+            return (key in solution['isvars']
+                    or key.split('.', 1)[0] in solution['isvars'])
+        solution['randvars'] = {var: val for var, val in
+                                solution.get('randvars', {}).items()
+                                if _belongs(var)}
+        solution['corvars'] = [var for var in solution.get('corvars', [])
+                               if _belongs(var)]
+        solution['bcvars'] = [var for var in solution.get('bcvars', [])
+                              if _belongs(var)]
         return  solution
     # }
 
@@ -3504,8 +3580,9 @@ class Search():
     # {
         if solution['isvars']:
             rem_isvar = self.random_choice(solution['isvars'])
-            #solution = self.remove_isvar(rem_isvar, solution)
-            solution['isvars'].remove(rem_isvar)
+            # Route through remove_isvar so forced/protected variables and
+            # dependent random/transform keys are handled consistently.
+            solution = self.remove_isvar(rem_isvar, solution)
 
         return  solution
 
@@ -3653,9 +3730,12 @@ class Search():
         # Set neighbourhood for local search
         make_change: Callable[[str, Solution], None] = self.add_isvar if add else self.remove_isvar
 
-        # Find candidate variables to add or remove
+        # Find candidate variables to add or remove.  This is the isvar
+        # search; using asvarnames here moved alternative-specific variables
+        # into the individual-specific block.
         if add:
-            candidates = [var for var in self.param.asvarnames if var not in solution['isvars']]
+            candidates = [var for var in self.param.isvarnames
+                          if var not in solution['isvars']]
         else:
             candidates = [var for var in solution['isvars']]
 
@@ -4306,10 +4386,19 @@ class Search():
         make_change: Callable[[str, str, Solution], None] = self.change_distribution
         if solution['randvars']:  # Solution has randvars present
         # {
-            randvars = [randvar for randvar in solution['randvars'] if randvar not in self.param.ps_randvars]
-            chosen_randvar = self.random_choice(randvars)
-            candidates = [distr for distr in self.param.distr if distr not in solution['randvars'][chosen_randvar]]
-            solution = self.local_search(candidates, make_change, solution, obj_num, chosen_randvar)
+            randvars = [randvar for randvar in solution['randvars']
+                        if randvar not in self.param.ps_randvars]
+            if randvars:
+                chosen_randvar = self.random_choice(randvars)
+                current = solution['randvars'][chosen_randvar]
+                # ``distr not in current`` is substring membership: "ln" and
+                # "tn" are excluded when current is "n", and a current "ln"
+                # would admit "n".  Compare the codes exactly.
+                candidates = [distr for distr in self.param.distr
+                              if distr != current]
+                solution = self.local_search(
+                    candidates, make_change, solution, obj_num,
+                    chosen_randvar)
         # }
         return solution
     # }
@@ -5228,10 +5317,32 @@ class Search():
     ''' ---------------------------------------------------------- '''
     ''' Function                                                   '''
     ''' ---------------------------------------------------------- '''
+    ''' ---------------------------------------------------------- '''
+    ''' Function. Apply the Parameters-level p-value penalty to a   '''
+    ''' freshly built model.                                       '''
+    '''                                                            '''
+    ''' The estimator penalises the likelihood by ``pval_penalty``  '''
+    ''' per insignificant coefficient *before* it forms AIC and BIC '''
+    ''' (default 5), so significance is baked into the fit numbers. '''
+    ''' That is the paper's acceptance rule for Delphos, and         '''
+    ''' ``SpecEnvironment`` can already override it, but a search    '''
+    ''' ranking purely on fit has no way to switch it off from the   '''
+    ''' search side.  A Parameters-level value fixes that; ``None``   '''
+    ''' keeps the historical default untouched.                     '''
+    ''' ---------------------------------------------------------- '''
+    def apply_pval_penalty(self, model):
+    # {
+        value = getattr(self.param, 'pval_penalty', None)
+        if value is not None and hasattr(model, 'pval_penalty'):
+            model.pval_penalty = float(value)
+        return model
+    # }
+
     def fit_mnl(self, X, y, varnames, isvars, alts, ids, transvars, fit_intercept, init_coeff,
                 weights, avail, base_alt, maxiter, ftol, gtol):
     # {
         model = MultinomialLogit()
+        self.apply_pval_penalty(model)
 
 
 
@@ -5295,12 +5406,31 @@ class Search():
         # randvars: sorted dict items so order doesn’t matter
         randvars_tuple = tuple(sorted(sol.get('randvars', {}).items()))
 
+        def _norm(value):
+            """JSON/hash-safe normal form for nested spec structures."""
+            if value is None or isinstance(value, (bool, int, float, str)):
+                return value
+            if isinstance(value, np.ndarray):
+                return _norm(value.tolist())
+            if isinstance(value, dict):
+                return {str(k): _norm(v) for k, v in sorted(
+                    value.items(), key=lambda kv: str(kv[0]))}
+            if isinstance(value, (list, tuple, set)):
+                return [_norm(v) for v in value]
+            return str(value)
+
         sig_dict = {
             "as_vars":   sorted(sol.get('asvars',  [])),
             "is_vars":   sorted(sol.get('isvars',  [])),
             "bc_vars":   sorted(sol.get('bcvars',  [])),
             "cor_vars":  sorted(sol.get('corvars', [])),
             "randvars":  list(randvars_tuple),
+            "rand_het_mean": _norm(sol.get('randvars_het_mean', {})),
+            "rand_het_var":  _norm(sol.get('randvars_het_var', {})),
+            "class_spec":    _norm(sol.get('class_params_spec')),
+            "member_spec":   _norm(sol.get('member_params_spec')),
+            "class_num":     sol.get('class_num'),
+            "n_classes":     sol.get('n_classes'),
             "model_n":   sol.get('model_n', ''),
             "bctrans":   bool(sol.get('bctrans', False)),
             "cor":       bool(sol.get('cor',     False)),
@@ -5376,6 +5506,7 @@ class Search():
         if align_random_distributions is None:
             align_random_distributions = getattr(self.param, 'align_random_distributions', True)
         model = MixedLogit(_jax=getattr(self.param, '_jax', None))
+        self.apply_pval_penalty(model)
         # Optional execution engine (e.g. params.engine='numba'); honoured
         # by installs carrying the engine kwarg, harmlessly ignored by old
         # ones (their fit() never reads it).
@@ -5451,6 +5582,7 @@ class Search():
             _jax=getattr(self.param, '_jax', None),
             engine=getattr(self.param, 'engine', 'auto'),
         )
+        self.apply_pval_penalty(model)
 
         membership_vars = None
         if member_params_spec is not None:
@@ -5586,6 +5718,74 @@ class Search():
                   common_draws=None, corvars=None, class_params_spec=None,
                   member_params_spec=None, num_classes=None):
     # {
+        _opts = dict(getattr(self.param, 'larch_opts', {}) or {})
+        if not transvars:
+            return self._fit_larch_once(
+                cls_name, X, y, varnames, isvars, alts, ids, [], fit_intercept,
+                init_coeff, weights, avail, base_alt, maxiter, ftol, gtol,
+                randvars=randvars, nests=nests, n_draws=n_draws,
+                draw_method=draw_method, draw_seed=draw_seed,
+                common_draws=common_draws, corvars=corvars,
+                class_params_spec=class_params_spec,
+                member_params_spec=member_params_spec,
+                num_classes=num_classes)
+        try:
+            from boxcox_functions import transform as _bc_transform
+        except ImportError:
+            from .boxcox_functions import transform as _bc_transform
+
+        def _transform(values, lam):
+            Xt = np.array(values, dtype=float, copy=True)
+            for i, name in enumerate(varnames):
+                if name in transvars:
+                    Xt[:, i] = _bc_transform(Xt[:, i], float(lam))
+            return Xt
+
+        fixed = _opts.get('boxcox_lambdas')
+        if fixed is not None:
+            Xt = np.array(X, dtype=float, copy=True)
+            for i, name in enumerate(varnames):
+                if name in transvars:
+                    lams = fixed if isinstance(fixed, dict) else {}
+                    lam = (lams.get(str(name), _opts.get('boxcox_lambda', 0.5))
+                           if isinstance(lams, dict) else float(fixed))
+                    Xt[:, i] = _bc_transform(Xt[:, i], float(lam))
+            return self._fit_larch_once(
+                cls_name, Xt, y, varnames, isvars, alts, ids, [],
+                fit_intercept, init_coeff, weights, avail, base_alt, maxiter,
+                ftol, gtol, randvars=randvars, nests=nests, n_draws=n_draws,
+                draw_method=draw_method, draw_seed=draw_seed,
+                common_draws=common_draws, corvars=corvars,
+                class_params_spec=class_params_spec,
+                member_params_spec=member_params_spec,
+                num_classes=num_classes)
+        grid = _opts.get('boxcox_grid', (0.0, 0.5, 1.0))
+        best = None
+        for lam in grid:
+            model = self._fit_larch_once(
+                cls_name, _transform(X, lam), y, varnames, isvars, alts, ids,
+                [], fit_intercept, init_coeff, weights, avail, base_alt,
+                maxiter, ftol, gtol, randvars=randvars, nests=nests,
+                n_draws=n_draws, draw_method=draw_method,
+                draw_seed=draw_seed, common_draws=common_draws,
+                corvars=corvars, class_params_spec=class_params_spec,
+                member_params_spec=member_params_spec,
+                num_classes=num_classes)
+            model.boxcox_lambda = float(lam)
+            if best is None or float(getattr(model, 'bic', np.inf)) < float(
+                    getattr(best, 'bic', np.inf)):
+                best = model
+        return best
+
+    def _fit_larch_once(self, cls_name, X, y, varnames, isvars, alts, ids,
+                        transvars, fit_intercept, init_coeff, weights, avail,
+                        base_alt, maxiter, ftol, gtol, randvars=None,
+                        nests=None, n_draws=None, draw_method=None,
+                        draw_seed=None, common_draws=None, corvars=None,
+                        class_params_spec=None, member_params_spec=None,
+                        num_classes=None):
+    # {
+        _opts = dict(getattr(self.param, 'larch_opts', {}) or {})
         try:
             from larch_models import (
                 LarchMNL, LarchNestedLogit, LarchMixedLogit, LarchLatentClass)
@@ -5595,7 +5795,6 @@ class Search():
         _cls = {'LarchMNL': LarchMNL, 'LarchNestedLogit': LarchNestedLogit,
                 'LarchMixedLogit': LarchMixedLogit,
                 'LarchLatentClass': LarchLatentClass}[cls_name]
-        _opts = dict(getattr(self.param, 'larch_opts', {}) or {})
         model = _cls()
         model.setup(X=X, y=y, varnames=list(varnames), alts=alts, ids=ids,
                     isvars=list(isvars or []), weights=weights, avail=avail,
@@ -5639,9 +5838,10 @@ class Search():
         all_vars += [v for v in sorted(all_vars_set)
                      if v not in all_vars and v in _df_cols]
         X, all_vars = self._get_orthogonalized_X(all_vars)
+        larch_isvars = [v for v in self.param.isvarnames if v in all_vars]
         model = self.fit_larch(
             'LarchLatentClass', X=X, y=self.param.choices,
-            varnames=all_vars, isvars=[], alts=self.param.alt_var,
+            varnames=all_vars, isvars=larch_isvars, alts=self.param.alt_var,
             ids=self.param.choice_id, transvars=[],
             fit_intercept=bool(sol.get('asc_ind', False)), init_coeff=None,
             weights=self.param.weights, avail=self.param.avail,
@@ -5963,6 +6163,7 @@ class Search():
                         base_alt=self.param.base_alt, save_fitted_params=False,
                         random_sd_start=getattr(self.param, 'random_sd_start', 0.1),
                         random_sd_floor=getattr(self.param, 'random_sd_floor', 0.05),
+                        halton_opts=getattr(self.param, 'halton_opts', None),
                         align_random_distributions=getattr(
                             self.param, 'align_random_distributions', True))
             model.mae = self.compute_mae(test_model)
@@ -6110,6 +6311,7 @@ class Search():
         y = self.param.choices
 
         model = NestedLogit(_jax=getattr(self.param, '_jax', None))
+        self.apply_pval_penalty(model)
         model.setup(X=X, X_nest=X_nest, y=y, varnames=all_vars, isvars=is_vars,
                     alts=self.param.alt_var, ids=self.param.choice_id,
                     nests=nests, lambdas=lambdas, fit_intercept=asc_ind,
@@ -6131,6 +6333,7 @@ class Search():
             X_test, _ = self._get_orthogonalized_X(all_vars, df=_df_test)
             y_test = self.param.test_choices
             test_model = NestedLogit()
+            self.apply_pval_penalty(test_model)
             test_model.setup(X=X_test, y=y_test, varnames=all_vars, isvars=is_vars,
                              alts=self.param.test_alt_var, ids=self.param.test_choice_id,
                              nests=nests, lambdas=lambdas, fit_intercept=asc_ind,
@@ -6616,7 +6819,7 @@ class Search():
         ranks = getattr(self.param, 'ranks', None)
         if ranks is None:
             # Assume standard choice (not ranked) - use last choice as rank 1
-            ranks = self.np.ones_like(y)
+            ranks = np.ones_like(y)
         alt_var = self.param.alt_var
         origin_var = getattr(self.param, 'origin_var', None)
         avail = self.param.avail
@@ -6705,7 +6908,7 @@ class Search():
         y = self.param.choices
         ranks = getattr(self.param, 'ranks', None)
         if ranks is None:
-            ranks = self.np.ones_like(y)
+            ranks = np.ones_like(y)
         alt_var = self.param.alt_var
         origin_var = getattr(self.param, 'origin_var', None)
         avail = self.param.avail

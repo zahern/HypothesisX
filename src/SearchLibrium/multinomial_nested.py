@@ -203,8 +203,9 @@ class NestedLogit(MultinomialLogit):
 
         return lower_probs
 
-    def setup(self, X, X_nest, y, varnames=None, isvars=None, alts=None, ids=None,
-              nests=None, lambdas=None, fit_intercept=False, **kwargs):
+    def setup(self, X, X_nest=None, y=None, varnames=None, isvars=None,
+              alts=None, ids=None, nests=None, lambdas=None,
+              fit_intercept=False, **kwargs):
         """
         Setup the Nested Logit model. 2 level
         """
@@ -589,7 +590,7 @@ class NestedLogit(MultinomialLogit):
 
             
             for idx, nest_name in enumerate(self.nests.keys()):                
-                dV_root_dbeta += P_nest_root[:, idx:idx+1] * dV_nest[nest_name].squeeze()
+                dV_root_dbeta += P_nest_root[:, idx:idx+1] * dV_nest[nest_name]
             
             
             # For each individual, compute gradient for chosen alternative
@@ -713,7 +714,7 @@ class NestedLogit(MultinomialLogit):
                         grad_lambdas_obs[i, h_idx] = dlogh_dlambda
 
                 
-            grad = self.np.concatenate([grad_X.squeeze(), grad_lambdas])  # Shape: (K + num_nests)
+            grad = self.np.concatenate([grad_X.reshape(-1), grad_lambdas])  # Shape: (K + num_nests)
 
             
             # Compute gradient per observation for OPG
@@ -829,7 +830,7 @@ class NestedLogit(MultinomialLogit):
             dV_root_dbeta = self.np.zeros((N, num_features))
 
             for idx, nest_name in enumerate(self.nests.keys()):
-                dV_root_dbeta += P_nest_root[:, idx:idx + 1] * dV_nest[nest_name].squeeze()
+                dV_root_dbeta += P_nest_root[:, idx:idx + 1] * dV_nest[nest_name]
 
             # For each individual, compute gradient for chosen alternative
             for i in range(N):
@@ -850,9 +851,10 @@ class NestedLogit(MultinomialLogit):
                 term1 = (X[i, chosen_alt, :] - dV_nest[chosen_nest][i]) / lambda_g
                 term2 = dV_nest[chosen_nest][i] - dV_root_dbeta[i]
                 dlogP_dbeta = term1 + term2
+                w_i = float(weights[i, 0]) if weights is not None else 1.0
 
-                grad_X += dlogP_dbeta
-                grad_X_obs[i, :] = dlogP_dbeta
+                grad_X += w_i * dlogP_dbeta
+                grad_X_obs[i, :] = w_i * dlogP_dbeta
 
             # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
             # grad_lambdas for Nested Logit
@@ -904,6 +906,7 @@ class NestedLogit(MultinomialLogit):
                 import pdb
                 # pdb.set_trace()
                 chosen_alt = self.np.where(y[i, :] == 1)[0][0]
+                w_i = float(weights[i, 0]) if weights is not None else 1.0
                 # Nest of chosen alternative
                 chosen_nest_idx = None
                 for idx, (name, alts) in enumerate(self.nests.items()):
@@ -930,9 +933,11 @@ class NestedLogit(MultinomialLogit):
 
                 dlogP_dlambda = term1 + term2
 
-                # Gradient contributrion for choosen Nest
-                grad_lambdas[chosen_nest_idx] += dlogP_dlambda
-                grad_lambdas_obs[i, chosen_nest_idx] = dlogP_dlambda
+                # Gradient contribution for chosen nest.  ``weights`` was
+                # applied to the likelihood but not to the score; multiply it
+                # here so the two remain the derivative of the same objective.
+                grad_lambdas[chosen_nest_idx] += w_i * dlogP_dlambda
+                grad_lambdas_obs[i, chosen_nest_idx] = w_i * dlogP_dlambda
 
                 # Gradient contributrion for NON choosen Nest
                 for h_idx, h_name in enumerate(nest_names):
@@ -947,10 +952,17 @@ class NestedLogit(MultinomialLogit):
 
                         P_h = P_nests_matrix[i, h_idx]  # P(i,h)
                         dlogh_dlambda = - P_h * (logS_h - (sumPV_h / lambda_h))
-                        grad_lambdas[h_idx] += dlogh_dlambda
-                        grad_lambdas_obs[i, h_idx] = dlogh_dlambda
+                        grad_lambdas[h_idx] += w_i * dlogh_dlambda
+                        grad_lambdas_obs[i, h_idx] = w_i * dlogh_dlambda
 
-            grad = self.np.concatenate([grad_X.squeeze(), grad_lambdas])  # Shape: (K + num_nests)
+            # The optimiser carries the logistic transform
+            # lambda = 1/(1+exp(-theta)); the expressions above are
+            # d log P / d lambda, so apply d lambda / d theta.
+            jac = lambdas * (1.0 - lambdas)
+            grad_lambdas = grad_lambdas * jac
+            grad_lambdas_obs = grad_lambdas_obs * jac[self.np.newaxis, :]
+
+            grad = self.np.concatenate([grad_X.reshape(-1), grad_lambdas])  # Shape: (K + num_nests)
 
             # Compute gradient per observation for OPG
             if return_opg:
@@ -1040,7 +1052,7 @@ class NestedLogit(MultinomialLogit):
 
             dV_root_dbeta = self.np.zeros((N, num_features))
             for idx, nest_name in enumerate(nest_names):
-                dV_root_dbeta += P_nest_root[:, idx:idx + 1] * dV_nest[nest_name].squeeze()
+                dV_root_dbeta += P_nest_root[:, idx:idx + 1] * dV_nest[nest_name]
 
             def compute_individual_gradient(i, carry):
                 grad_X, grad_X_obs, grad_lambdas, grad_lambdas_obs = carry
@@ -1095,7 +1107,7 @@ class NestedLogit(MultinomialLogit):
             )
 
             # Combine gradients
-            grad = self.np.concatenate([grad_X.squeeze(), grad_lambdas])
+            grad = self.np.concatenate([grad_X.reshape(-1), grad_lambdas])
 
             if return_opg:
                 gradients_per_obs = self.np.concatenate([grad_X_obs, grad_lambdas_obs], axis=1)

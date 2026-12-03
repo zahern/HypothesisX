@@ -978,22 +978,28 @@ class LatentClassMixedLogit(DiscreteChoiceModel):
 
             def objective(beta):
                 value, grad = grad_fn(self.jnp.asarray(beta), weights_backend)
-                l2 = self.l2_penalty * float(self.jnp.sum(self.jnp.sum(beta)))
-                l1 = self.l1_penalty * float(self.jnp.sum(self.jnp.abs(beta)))
-                # sd_penalty on br_w (SD) parameters - they are at the end of each class's beta vector
+                beta_np = np.asarray(beta, dtype=float)
+                # Quadratic L2, matching the numba/numpy branch and the
+                # 2*l2*beta derivative.  The old value used sum(beta), so the
+                # objective and gradient disagreed and the JAX M-step
+                # converged to different betas.
+                l2 = self.l2_penalty * float(np.sum(beta_np * beta_np))
+                l1 = self.l1_penalty * float(np.sum(np.abs(beta_np)))
+                penalty_grad = 2.0 * self.l2_penalty * beta_np
+                # sd_penalty on br_w (SD) parameters, which sit at the end of
+                # each class's beta vector.
                 sd = 0.0
-                if hasattr(self, 'sd_penalty') and self.sd_penalty > 0:
-                    # Find Kbw (number of SD params) for this class
-                    # br_w params are the last Kbw params in the class beta vector
-                    if self._class_specs is not None and class_idx is not None:
-                        K = X_c.shape[2]  # Kf + Kr for this class
-                        # Assuming Kr random params => Kbw = Kr (uncorrelated) or Kr - correlationLength (correlated)
-                        # For simplicity, use the last Kbw params where Kbw = number of random params
-                        Kbw = getattr(self, '_Kbw', getattr(self, 'Kr', 0))
-                        if Kbw > 0 and len(beta) >= Kbw:
-                            sd = self.sd_penalty * float(self.jnp.sum(self.jnp.square(beta[-Kbw:])))
-                grad_l1 = self._regularize_l1_grad(np.asarray(beta))
-                return float(value) + l2 + l1 + sd, np.asarray(grad, dtype=float) + 2.0 * self.l2_penalty * np.asarray(beta) + grad_l1
+                Kbw = 0
+                if getattr(self, 'sd_penalty', 0.0) > 0:
+                    Kbw = int(getattr(self, '_Kbw', getattr(self, 'Kr', 0)))
+                    if Kbw > 0 and len(beta_np) >= Kbw:
+                        sd = self.sd_penalty * float(
+                            np.sum(beta_np[-Kbw:] ** 2))
+                        penalty_grad[-Kbw:] += (
+                            2.0 * self.sd_penalty * beta_np[-Kbw:])
+                grad_l1 = self._regularize_l1_grad(beta_np)
+                return (float(value) + l2 + l1 + sd,
+                        np.asarray(grad, dtype=float) + penalty_grad + grad_l1)
         else:
             def objective(beta):
                 utilities = np.einsum("njk,k->nj", X_c, beta)
@@ -2036,11 +2042,18 @@ class LatentClassMixedLogit(DiscreteChoiceModel):
             betas.append(params[offset:offset + k])
             offset += k
 
-        has_gamma = (self._has_membership and self.optimise_membership
-                     and self.class_gammas is not None and self.K_membership > 0)
+        # Infer the gamma block from the parameter layout.  During
+        # ``fit_direct`` the attribute ``class_gammas`` is still None while
+        # the optimiser is already passing gamma entries, so keying the block
+        # on the attribute silently ignored the membership equation.
+        n_gamma = ((C - 1) * self.K_membership
+                   if (self._has_membership and self.optimise_membership
+                       and self.K_membership > 0) else 0)
+        has_gamma = (n_gamma > 0
+                     and len(params) >= offset + n_gamma)
         if has_gamma:
-            n_gamma = (C - 1) * self.K_membership
-            gammas = params[offset:offset + n_gamma].reshape(C - 1, self.K_membership)
+            gammas = params[offset:offset + n_gamma].reshape(
+                C - 1, self.K_membership)
             priors = self._compute_membership_priors(gammas)
         else:
             priors = np.broadcast_to(pi[None, :], (self.n_panels, self.n_classes))
@@ -2665,12 +2678,25 @@ class LatentClassMixedLogit(DiscreteChoiceModel):
             return        
         
         self.se_params = stats["params"]
-        self.stderr       = stats["se"]
-        self.zvalues      = stats["t_stats"]
-        self.pvalues      = stats["p_values"]
-        self.ci_lo        = stats["ci_lo"]
-        self.ci_hi        = stats["ci_hi"]
-        self.param_names  = stats["param_names"]
+        # Keep the full vectors under explicit names, but expose the
+        # class-beta block on the standard attributes.  ``coeff_est`` and
+        # ``coeff_names`` contain only that block, so the previous full-length
+        # p-values were shifted by the class-share parameters and made the
+        # search's significance tests read the wrong coefficients.
+        self.full_stderr = stats["se"]
+        self.full_zvalues = stats["t_stats"]
+        self.full_pvalues = stats["p_values"]
+        self.full_ci_lo = stats["ci_lo"]
+        self.full_ci_hi = stats["ci_hi"]
+        n_phi = max(int(getattr(self, 'n_classes', 1)) - 1, 0)
+        _Ks = getattr(self, '_Ks', None)
+        n_beta = int(np.sum(np.asarray(_Ks))) if _Ks is not None else 0
+        self.stderr = np.asarray(stats["se"])[n_phi:n_phi + n_beta]
+        self.zvalues = np.asarray(stats["t_stats"])[n_phi:n_phi + n_beta]
+        self.pvalues = np.asarray(stats["p_values"])[n_phi:n_phi + n_beta]
+        self.ci_lo = np.asarray(stats["ci_lo"])[n_phi:n_phi + n_beta]
+        self.ci_hi = np.asarray(stats["ci_hi"])[n_phi:n_phi + n_beta]
+        self.param_names = stats["param_names"]
 
         self.se_pi        = stats["se_pi"]
         self.ci_lo_pi     = stats["ci_lo_pi"]

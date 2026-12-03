@@ -21,8 +21,10 @@ class RandomParameters:
     def _apply_single_distribution(self, backend, values, distribution_name):
         if distribution_name == "ln":
             return backend.exp(values)
+        if distribution_name == "nln":
+            return -backend.exp(values)
         if distribution_name == "tn":
-            return backend.maximum(values, 0)
+            return backend.abs(values)
         if distribution_name == "t":
             return backend.where(
                 values <= 0.5,

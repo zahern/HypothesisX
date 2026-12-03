@@ -219,6 +219,11 @@ class SparseEAAGDS(Search):
         self.memory = []
         self.best_sol = None
         self.start = None
+        # Index of the generation whose offspring are being evaluated, so a
+        # caller that hooks ``evaluate_solution`` can attribute each fit to a
+        # generation.  -1 means the initial population (built by
+        # ``_initialize`` before the loop starts).
+        self.generation = -1
 
     # ------------------------------------------------------------------ #
     #  dec x mask helpers                                                 #
@@ -491,6 +496,7 @@ class SparseEAAGDS(Search):
 
         try:
             for gen in range(self.maxiter):
+                self.generation = gen
                 children = self._reproduce(memory)
                 memory = self._environmental_selection(memory + children, self.pop_size)
                 best = self._sort_mem(memory)[0]

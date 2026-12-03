@@ -316,8 +316,12 @@ class MultinomialLogit(DiscreteChoiceModel):
         self.scipy_optimisation = scipy_optimisation
 
         HessianFunction = Callable[[np.ndarray], np.ndarray]
-        self.function_hessian: HessianFunction = self.compute_hessian_inverse_dummy \
-            if return_hess else self.compute_hessian_inverse
+        # ``return_hess=False`` is the opt-out: use the dummy (returns None).
+        # The old ordering selected the dummy when the caller *asked* for a
+        # Hessian, so every SLSQP fit reported all-zero standard errors and
+        # tripped the singularity penalty in post_process.
+        self.function_hessian: HessianFunction = self.compute_hessian_inverse \
+            if return_hess else self.compute_hessian_inverse_dummy
 
         Args = Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, float, float, bool]
         OptimizeFunction = Callable[[Args], OptimizeResult]
@@ -800,6 +804,17 @@ class MultinomialLogit(DiscreteChoiceModel):
 
         
         args = (X, y, weights, avail)
+
+        def _objective(beta):
+            """Scipy objective: (f, g) only.
+
+            ``get_loglik_and_gradient`` may also return the cached Hessian
+            inverse as a third element; SciPy's ``jac=True`` contract is a
+            two-tuple, and some SciPy versions reject the extra item.
+            """
+            out = self.get_loglik_and_gradient(beta, X, y, weights, avail)
+            return (out[0], out[1]) if jac else out[0]
+
         # SLSQP does not accept ``gtol``; passing it only raised an
         # OptimizeWarning and left the achieved gradient unchecked (see the
         # stationarity test in ``fit``).  Only the gradient methods that read
@@ -808,8 +823,8 @@ class MultinomialLogit(DiscreteChoiceModel):
         if str(self.method).lower() in ('bfgs', 'l-bfgs-b'):
             options['gtol'] = gtol
         if self.method == 'L-BFGS-B':
-            result = minimize(self.get_loglik_and_gradient, betas,
-                              args=args, jac=jac, method=self.method, bounds=self.bounds, tol=ftol, options=options)
+            result = minimize(_objective, betas,
+                              jac=jac, method=self.method, bounds=self.bounds, tol=ftol, options=options)
 
 
 
@@ -819,8 +834,8 @@ class MultinomialLogit(DiscreteChoiceModel):
                     self.return_grad = True
                     jac = True
                     self.robust = False
-                    result = minimize(self.get_loglik_and_gradient, betas,
-                                 args=args, jac=jac,
+                    result = minimize(_objective, betas,
+                                 jac=jac,
                                  method=self.method, tol=ftol, options=options)
 
             else:

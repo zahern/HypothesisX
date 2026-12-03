@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 import warnings
 from types import SimpleNamespace
@@ -263,21 +264,65 @@ class _LarchBase(DiscreteChoiceModel):
               l1_ratio=0.0, verbose=False, draw_method="larch",
               draw_seed=0, common_draws=True, structural_equations=None,
               corvars=None,
-              float_dtype=np.float32,
+              float_dtype=np.float64,
               **kwargs):
         # {
         _require_larch()
         X = np.asarray(X, dtype=float)
         y = np.asarray(y, dtype=float).ravel()
         varnames = list(varnames or [])
+        # Larch expressions (and numba/sharrow) require identifier-like
+        # column names.  SearchLibrium genomes routinely contain 'asc[a]',
+        # 'bc.cost(0.5)' or interaction labels, so keep a safe internal name
+        # for the data tree/expressions and map results back to the genome
+        # names in _finalize.
+        used = set()
+        self._orig_to_safe = {}
+        for name in varnames:
+            base = re.sub(r"\W+", "_", str(name)).strip("_") or "v"
+            if base[0].isdigit():
+                base = "v_" + base
+            safe = base
+            suffix = 2
+            while safe in used:
+                safe = f"{base}_{suffix}"
+                suffix += 1
+            used.add(safe)
+            self._orig_to_safe[str(name)] = safe
+        self._safe_to_orig = {safe: orig
+                              for orig, safe in self._orig_to_safe.items()}
+        self.larch_varnames = [self._orig_to_safe[str(v)] for v in varnames]
         self.varnames, self.asvars = varnames, varnames
         self.isvars = list(isvars or [])
-        self.alts = np.asarray(alts).ravel() if alts is not None else np.unique(
-            np.zeros(len(y), dtype=int))
-        self.alt_codes = [int(a) for a in np.unique(self.alts)]
+        raw_alts = (np.asarray(alts).ravel() if alts is not None
+                    else np.zeros(len(y), dtype=int))
+        # Larch's idca index requires integer alternative ids.  SearchLibrium
+        # genomes routinely carry labels ("car", "train", ...), so factorise
+        # them and keep the original labels for reporting.
+        alt_labels, alt_index = np.unique(raw_alts, return_inverse=True)
+        self.alt_labels = [str(a) for a in alt_labels]
+        self.alts = alt_index.astype(int)
+        self.alt_codes = list(range(len(alt_labels)))
         self.ids = np.asarray(ids).ravel() if ids is not None else np.repeat(
             np.arange(len(y) // max(len(self.alt_codes), 1)), len(self.alt_codes))
-        self.base_alt = self.alt_codes[0] if base_alt is None else int(base_alt)
+        if base_alt is None:
+            self.base_alt = self.alt_codes[0]
+        else:
+            matches = [i for i, label in enumerate(self.alt_labels)
+                       if label == str(base_alt)]
+            if matches:
+                self.base_alt = matches[0]
+            else:
+                try:
+                    self.base_alt = int(base_alt)
+                except (TypeError, ValueError):
+                    raise ValueError(
+                        f"base_alt {base_alt!r} is not one of "
+                        f"{self.alt_labels}") from None
+                if self.base_alt not in self.alt_codes:
+                    raise ValueError(
+                        f"base_alt {base_alt!r} is not one of "
+                        f"{self.alt_codes}")
         self.fit_intercept = bool(fit_intercept)
         self.init_coeff = init_coeff
         self.maxiter, self.ftol, self.gtol = maxiter, ftol, gtol
@@ -293,6 +338,11 @@ class _LarchBase(DiscreteChoiceModel):
         self.structural_equations = dict(structural_equations or {})
         self.randvars = dict(randvars or {})
         self.corvars = list(corvars or [])
+        random_isvars = [v for v in self.randvars if str(v) in self.isvars]
+        if random_isvars and not getattr(self, "supports_random_isvars", False):
+            raise NotImplementedError(
+                "this Larch wrapper does not implement random coefficients on "
+                f"individual-specific variables: {random_isvars}")
         self.avail_long = None if avail is None else np.asarray(avail).ravel()
         self.weights = None if weights is None else np.asarray(weights, dtype=float).ravel()
 
@@ -301,7 +351,7 @@ class _LarchBase(DiscreteChoiceModel):
         if X.shape[1] != len(varnames):
             raise ValueError(f"X cols ({X.shape[1]}) != varnames ({len(varnames)})")
 
-        frame = pd.DataFrame(X, columns=[str(v) for v in varnames])
+        frame = pd.DataFrame(X, columns=self.larch_varnames)
         frame["_sl_case"] = self.ids
         frame["_sl_alt"] = np.asarray(self.alts).ravel()
         frame[_CHOICE_COL] = y
@@ -324,6 +374,14 @@ class _LarchBase(DiscreteChoiceModel):
     def _engine(self):
         if self.compute_engine:
             return str(self.compute_engine)
+        if self.isvars:
+            # Larch's JAX engine currently fails SLSQP for utility_co terms
+            # (individual-specific variables); its numba engine handles them.
+            try:
+                import numba  # noqa: F401
+                return "numba"
+            except Exception:
+                pass
         try:
             from .jax_utils import ensure_jax_environment, is_large_model
         except ImportError:  # pragma: no cover
@@ -350,6 +408,17 @@ class _LarchBase(DiscreteChoiceModel):
         except Exception:
             return lx.Model(ds, **kw)
 
+    def _display_name(self, name):
+        """Map a sanitised Larch parameter name back to the genome name."""
+        name = str(name)
+        if name.startswith("B_"):
+            return self._safe_to_orig.get(name[2:], name[2:])
+        if name.startswith("sigma_"):
+            return "sd." + self._safe_to_orig.get(name[6:], name[6:])
+        # Latent-class parameter names are part of the existing public
+        # contract (``LC0_B_x``, ``LCM1_z``); keep them unchanged.
+        return name
+
     def _linear_utility(self, P, LX, cols):
         expr = None
         for c in cols:
@@ -358,7 +427,10 @@ class _LarchBase(DiscreteChoiceModel):
         return expr if expr is not None else 0
 
     def _specify_mnl_utilities(self, m, P, LX, cols):
-        expr = self._linear_utility(P, LX, cols)
+        isvars = {self._orig_to_safe.get(str(v), str(v))
+                  for v in self.isvars}
+        ca_cols = [c for c in cols if c not in isvars]
+        expr = self._linear_utility(P, LX, ca_cols)
         for target, covariates in self.structural_equations.items():
             if target not in cols:
                 continue
@@ -367,10 +439,29 @@ class _LarchBase(DiscreteChoiceModel):
                     name = f"SE_{target}_{covariate}"
                     expr = expr + P(name) * LX(target) * LX(covariate)
         m.utility_ca = expr
+        if self.isvars:
+            # Individual-specific variables are constant across
+            # alternatives, so a generic utility_ca term cancels.  Enter
+            # them through alternative-specific utilities, with one
+            # coefficient per non-base alternative.
+            for alt in self.alt_codes:
+                if int(alt) == int(self.base_alt):
+                    continue
+                term = None
+                for var in isvars:
+                    if var in cols:
+                        piece = P(f"B_{var}_{alt}") * LX(var)
+                        term = piece if term is None else term + piece
+                if term is not None:
+                    m.utility_co[int(alt)] = term
         if self.fit_intercept:
             for alt in self.alt_codes:
                 if int(alt) != int(self.base_alt):
-                    m.utility_co[int(alt)] = P(f"ASC_{alt}")
+                    asc = P(f"ASC_{alt}")
+                    try:
+                        m.utility_co[int(alt)] = m.utility_co[int(alt)] + asc
+                    except Exception:
+                        m.utility_co[int(alt)] = asc
 
     def _finalize(self, m, coeff_names, sample_size):
         """Extract larch results into the SearchLibrium post-fit contract."""
@@ -432,7 +523,8 @@ class _LarchBase(DiscreteChoiceModel):
         result = SimpleNamespace(success=result.success, x=result.x, fun=result.fun,
                                  nit=result.nit, stderr=np.asarray(se, dtype=float))
         self.fit_start_time = t0
-        self.post_process(result, list(coeff_names), n)
+        self.post_process(
+            result, [self._display_name(name) for name in coeff_names], n)
         self.betas = np.asarray(self.coeff_est, dtype=float)
         # Predicted shares for downstream observed-vs-predicted plots.
         try:
@@ -487,7 +579,7 @@ class LarchMNL(_LarchBase):
             ds = lx.Dataset.construct.from_idca(frame)
             m = self._new_model(ds, lx)
             _set_choice_columns(m)
-            cols = [str(v) for v in self.varnames]
+            cols = list(self.larch_varnames)
             self._specify_mnl_utilities(m, P, LX, cols)
             if self.init_coeff is not None:
                 try:
@@ -506,6 +598,7 @@ class LarchMNL(_LarchBase):
             except Exception:
                 pass
             names = [str(n) for n in m.pnames]
+            self._larch_model = m
             return self._finalize(m, names, self.sample_size)
         except Exception as e:  # noqa: BLE001
             logger.debug("LarchMNL.fit failed: %r", e)
@@ -532,8 +625,17 @@ class LarchNestedLogit(_LarchBase):
             except Exception:
                 g.add_node(int(alt))
             alt_names[int(alt)] = True
+        def _code(child):
+            if str(child) in self.alt_labels:
+                return self.alt_labels.index(str(child))
+            return int(child)
+
         for nest, children in (self.nests or {}).items():
-            kids = [int(c) for c in children if int(c) in alt_names]
+            try:
+                kids = [_code(c) for c in children]
+            except (TypeError, ValueError):
+                kids = []
+            kids = [c for c in kids if c in alt_names]
             if not kids:
                 continue
             try:
@@ -554,7 +656,7 @@ class LarchNestedLogit(_LarchBase):
             ds = lx.Dataset.construct.from_idca(frame)
             m = self._new_model(ds, lx, graph=self._build_tree(lx))
             _set_choice_columns(m)
-            cols = [str(v) for v in self.varnames]
+            cols = list(self.larch_varnames)
             self._specify_mnl_utilities(m, P, LX, cols)
             if self.init_coeff is not None:
                 try:
@@ -575,6 +677,7 @@ class LarchNestedLogit(_LarchBase):
             except Exception:
                 pass
             names = [str(n) for n in m.pnames]
+            self._larch_model = m
             return self._finalize(m, names, self.sample_size)
         except Exception as e:  # noqa: BLE001
             logger.debug("LarchNestedLogit.fit failed: %r", e)
@@ -586,10 +689,14 @@ class LarchNestedLogit(_LarchBase):
 class LarchMixedLogit(_LarchBase):
     """Larch 6 mixed logit with Normal mixing on long-format data.
 
-    ``randvars`` maps variable name -> distribution code (only ``'n'``
-    Normal mixing is currently wired; other codes fall back to Normal with
-    a warning, matching ``MixedRandomRegret``'s convention).
+    Random coefficients on individual-specific variables are represented by
+    per-alternative `utility_co` coefficients (one random mixture per
+    non-base alternative).
+
+    ``randvars`` maps variable name -> distribution code.
     """
+
+    supports_random_isvars = True
 
     def fit(self, **kwargs):
         # {
@@ -616,22 +723,24 @@ class LarchMixedLogit(_LarchBase):
             except Exception:
                 m = model_class(ds)
             _set_choice_columns(m)
-            cols = [str(v) for v in self.varnames]
+            cols = list(self.larch_varnames)
             self._specify_mnl_utilities(m, P, LX, cols)
             mixed = set(self.randvars or {})
+            safe = lambda v: self._orig_to_safe.get(str(v), str(v))
             correlated = [
-                var for var in self.corvars
-                if var in mixed and var in cols
+                safe(var) for var in self.corvars
+                if var in mixed and safe(var) in cols
             ]
             if len(correlated) >= 2 and any(
                     str(self.randvars[var]).lower() not in {"n", "normal"}
-                    for var in correlated):
+                    for var in self.corvars if var in mixed):
                 raise ValueError(
                     "Larch correlated coefficients currently require Normal "
                     "distributions")
             for var in mixed:
+                var_safe = safe(var)
                 for suffix in [""] + [f"_{a}" for a in self.alt_codes]:
-                    pname = f"B_{var}{suffix}"
+                    pname = f"B_{var_safe}{suffix}"
                     try:
                         if pname not in m.pf.index:
                             continue
@@ -640,33 +749,38 @@ class LarchMixedLogit(_LarchBase):
                             dist = str(spec.get("dist", "n")).lower()
                         else:
                             dist = str(spec).lower()
-                        if var in correlated:
+                        if var_safe in correlated:
                             mixture = _correlated_normal_mixture(
-                                lx, correlated, pname, correlated.index(var))
+                                lx, correlated, pname,
+                                correlated.index(var_safe))
                         elif dist in {"n", "normal"}:
                             mixture = lx.mixtures.Normal(
-                                pname, f"sigma_{var}{suffix}")
+                                pname, f"sigma_{var_safe}{suffix}")
                         elif dist in {"ln", "lognormal"}:
                             mixture = lx.mixtures.LogNormal(
-                                pname, f"sigma_{var}{suffix}")
+                                pname, f"sigma_{var_safe}{suffix}")
                         elif dist in {"nln", "neglognormal"}:
                             mixture = lx.mixtures.NegLogNormal(
-                                pname, f"sigma_{var}{suffix}")
+                                pname, f"sigma_{var_safe}{suffix}")
                         elif dist in {"u", "uniform"}:
+                            # Larch's Uniform.roll writes its *low* parameter.
+                            # Passing a free ``low_...`` name that never
+                            # appears in the utility left the coefficient
+                            # fixed and both bounds unidentified.  Reuse the
+                            # utility coefficient as the low bound.
                             mixture = lx.mixtures.Uniform(
-                                f"low_{var}{suffix}",
-                                f"high_{var}{suffix}")
+                                pname, f"high_{var_safe}{suffix}")
                         elif dist in {"t", "triangular"}:
                             mixture = _triangular_mixture(
-                                lx, pname, f"low_{var}{suffix}",
-                                f"high_{var}{suffix}")
+                                lx, pname, f"low_{var_safe}{suffix}",
+                                f"high_{var_safe}{suffix}")
                         else:
                             warnings.warn(
                                 f"Unsupported Larch mixture {dist!r} "
                                 f"for {var}; using Normal.",
                                 RuntimeWarning, stacklevel=2)
                             mixture = lx.mixtures.Normal(
-                                pname, f"sigma_{var}{suffix}")
+                                pname, f"sigma_{var_safe}{suffix}")
                         m.mixtures.append(mixture)
                     except Exception:
                         logger.debug("Unable to configure Larch mixture %s",
@@ -704,6 +818,7 @@ class LarchMixedLogit(_LarchBase):
                 pass
             names = [str(n) for n in m.pnames]
             self.Kr = len(mixed)
+            self._larch_model = m
             return self._finalize(m, names, self.sample_size)
         except Exception as e:  # noqa: BLE001
             logger.debug("LarchMixedLogit.fit failed: %r", e)
@@ -750,11 +865,17 @@ class LarchLatentClass(_LarchBase):
         )
         if unknown:
             raise ValueError(f"Unknown latent-class variables: {sorted(unknown)}")
+        safe = lambda v: self._orig_to_safe.get(str(v), str(v))
+        self.class_params_spec_safe = [
+            [safe(v) for v in spec] for spec in self.class_params_spec
+        ]
+        self.member_params_spec_safe = [safe(v) for v in self.member_params_spec]
         return self
 
     @staticmethod
-    def _class_parameter_name(class_number, variable):
-        return f"LC{class_number}_B_{variable}"
+    def _class_parameter_name(class_number, variable, alt=None):
+        suffix = "" if alt is None else f"_{alt}"
+        return f"LC{class_number}_B_{variable}{suffix}"
 
     def _build_membership_model(self, lx, P, LX, choice_ds):
         """Construct the class-membership model with a class-alternative graph.
@@ -776,7 +897,7 @@ class LarchLatentClass(_LarchBase):
         in each membership covariate.
         """
         K = self.num_classes
-        member_vars = list(self.member_params_spec)
+        member_vars = list(self.member_params_spec_safe)
         dt_class = None
         try:
             # Minimal (case x class) skeleton -> K-elemental membership graph.
@@ -843,20 +964,34 @@ class LarchLatentClass(_LarchBase):
             )
             ds = lx.Dataset.construct.from_idca(frame)
             choice_models = {}
-            for class_number, variables in enumerate(self.class_params_spec):
+            isvars_safe = {self._orig_to_safe.get(str(v), str(v))
+                           for v in self.isvars}
+            for class_number, variables in enumerate(
+                    self.class_params_spec_safe):
                 cm = lx.Model(ds, compute_engine="jax",
                               float_dtype=self.float_dtype)
                 _set_choice_columns(cm)
                 expr = 0
                 for variable in variables:
+                    if variable in isvars_safe:
+                        continue
                     expr = expr + P(self._class_parameter_name(
                         class_number, variable)) * LX(variable)
                 cm.utility_ca = expr
-                if self.fit_intercept:
-                    for alt in self.alt_codes:
-                        if int(alt) != int(self.base_alt):
-                            cm.utility_co[int(alt)] = P(
-                                f"LC{class_number}_ASC_{alt}")
+                for alt in self.alt_codes:
+                    if int(alt) == int(self.base_alt):
+                        continue
+                    term = None
+                    for variable in variables:
+                        if variable in isvars_safe:
+                            piece = P(self._class_parameter_name(
+                                class_number, variable, alt)) * LX(variable)
+                            term = piece if term is None else term + piece
+                    if self.fit_intercept:
+                        asc = P(f"LC{class_number}_ASC_{alt}")
+                        term = asc if term is None else term + asc
+                    if term is not None:
+                        cm.utility_co[int(alt)] = term
                 choice_models[class_number] = cm
 
             # Class-membership model.  A larch LatentClass membership model
@@ -882,8 +1017,17 @@ class LarchLatentClass(_LarchBase):
                 num_classes=self.num_classes,
                 symmetry_break=_do_symmetry,
                 class_param_names={
-                    k: [self._class_parameter_name(k, v)
-                        for v in self.class_params_spec[k]]
+                    k: [
+                        name
+                        for v in self.class_params_spec_safe[k]
+                        for name in (
+                            [self._class_parameter_name(k, v, alt)
+                             for alt in self.alt_codes
+                             if int(alt) != int(self.base_alt)]
+                            if v in isvars_safe
+                            else [self._class_parameter_name(k, v)]
+                        )
+                    ]
                     for k in range(self.num_classes)},
                 membership_intercepts={
                     k: f"LCM{k}_intercept" for k in range(self.num_classes)},

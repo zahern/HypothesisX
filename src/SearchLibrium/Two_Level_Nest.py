@@ -1,4 +1,12 @@
-def setup(self, X, X_nest, y, varnames=None, isvars=None, alts=None, ids=None,
+"""Draft two-level nested-logit mixin (not imported by the package).
+
+Kept as a class so the module is importable and the package compiles.
+"""
+import numpy as np
+
+
+class TwoLevelNestMixin:
+    def setup(self, X, X_nest, y, varnames=None, isvars=None, alts=None, ids=None,
               nests=None, lambdas=None, fit_intercept=False, **kwargs):
         """
         Setup the Nested Logit model.

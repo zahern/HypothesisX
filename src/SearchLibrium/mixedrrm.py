@@ -27,8 +27,8 @@ Notes
   inherited from :class:`RandomRegret` for fixed-coefficient use.
 * ``randvars`` maps attribute name -> distribution code.  Supported codes:
   ``'n'`` (normal), ``'ln'`` (log-normal), ``'tn'`` (truncated normal,
-  folded at zero), ``'u'`` (uniform).  Anything else is mapped to ``'n'``
-  with a warning.
+  folded at zero), ``'u'`` (uniform), ``'t'`` (triangular).  Anything else is
+  mapped to ``'n'`` with a warning.
 * Panels/weights are treated as independent choice situations, consistent
   with the fixed-coefficient RRM estimator in this package.
 * Box-Cox ``transvars`` overlapping random attributes are not supported and
@@ -52,7 +52,7 @@ _PRIMES = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47,
            113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173]
 
 # distribution code -> transform id used by the JAX likelihood
-_DIST_IDS = {'n': 0, 'ln': 1, 'tn': 2, 'u': 3}
+_DIST_IDS = {'n': 0, 'ln': 1, 'tn': 2, 'u': 3, 't': 4}
 
 
 class MixedRandomRegret(RandomRegret, MixedLogit):
@@ -263,9 +263,16 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
             b_ln = jnp.exp(b_n)
             b_tn = jnp.abs(b_n)
             b_u = mus[:, k, :] + sds[:, k, :] * (2.0 * u[:, k, :] - 1.0)
+            tri = jnp.where(
+                u[:, k, :] <= 0.5,
+                jnp.sqrt(2.0 * u[:, k, :]) - 1.0,
+                1.0 - jnp.sqrt(2.0 * (1.0 - u[:, k, :])),
+            )
+            b_t = mus[:, k, :] + sds[:, k, :] * tri
             bk = jnp.where(d == 0, b_n,
                    jnp.where(d == 1, b_ln,
-                   jnp.where(d == 2, b_tn, b_u)))
+                   jnp.where(d == 2, b_tn,
+                   jnp.where(d == 3, b_u, b_t))))
             draws = draws.at[:, k, :].set(bk)
         B = B.at[:, rand_idx, :].set(draws)
 
@@ -437,7 +444,15 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
             res = self._fit_scipy(self.n_draws)
         self.result = res
         self.beta = np.asarray(res.x, dtype=float)
-        self.converged = bool(getattr(res, 'success', False))
+        # Raw ``success`` is often False at a stationary point when BFGS
+        # stops on precision loss; use the same evidence-based verdict as the
+        # fixed-RRM estimator.
+        try:
+            from rrm import assess_convergence
+        except ImportError:
+            from .rrm import assess_convergence
+        self.converged = bool(
+            assess_convergence(res, n_obs=self._n())[0])
         self._post_process_mixed()
 
     def _post_process_mixed(self):
@@ -493,8 +508,17 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
                 B[:, self.rand_idx[k], :] = np.exp(mu[:, k, :] + sd[:, k, :] * eta[:, k, :])
             elif d == 2:
                 B[:, self.rand_idx[k], :] = np.abs(mu[:, k, :] + sd[:, k, :] * eta[:, k, :])
-            else:
-                B[:, self.rand_idx[k], :] = mu[:, k, :] + sd[:, k, :] * (2 * uni[:, k, :] - 1)
+            elif d == 3:
+                B[:, self.rand_idx[k], :] = (
+                    mu[:, k, :] + sd[:, k, :] * (2 * uni[:, k, :] - 1))
+            else:  # triangular on [-1, 1], inverse CDF of the uniform draw
+                u = uni[:, k, :]
+                tri = np.where(
+                    u <= 0.5,
+                    np.sqrt(2 * np.clip(u, 0.0, 1.0)) - 1,
+                    1 - np.sqrt(2 * np.clip(1.0 - u, 0.0, 1.0)),
+                )
+                B[:, self.rand_idx[k], :] = mu[:, k, :] + sd[:, k, :] * tri
         return B
 
     def _sim_probs_numpy(self, theta):

@@ -514,10 +514,14 @@ params = Parameters(
 | Code | Name | Use case |
 | ---- | ---- | --------- |
 | `'n'` | Normal | Symmetric preferences (can be positive or negative) |
-| `'ln'` | Log-normal | Positive-valued attributes (cost, time) — enforces non-negative parameters |
-| `'u'` | Uniform | Bounded heterogeneity (min/max well-defined) |
+| `'ln'` | Log-normal (or negative log-normal) | One-sided preferences; the sign follows the estimated mean |
+| `'u'` | Uniform | Bounded heterogeneity on `[mean - sd, mean + sd]` |
 | `'t'` | Triangular | Peak heterogeneity at central values |
-| `'tn'` | Truncated normal | Bounded normal distribution |
+| `'tn'` | Folded normal | One-sided positive preferences: `abs(mean + sd * z)` |
+
+The `mean` is the latent-normal location for `'ln'`/`'tn'`; `E[beta]` is not
+the mean parameter. Mixed models predict by integrating over draws, not by
+substituting the mean coefficient into a single logit.
 
 ### Real-world example: Transportation mode choice with latent segments
 
@@ -716,10 +720,14 @@ best = call_siman(params, init_sol=None, id_num=1)
 | Code | Distribution |
 | ---- | ------------ |
 | `"n"` | Normal |
-| `"ln"` | Log-normal |
+| `"ln"` | Log-normal (negative log-normal when the mean is negative) |
 | `"t"` | Triangular |
-| `"tn"` | Truncated normal |
-| `"u"` | Uniform |
+| `"tn"` | Folded normal (`abs` of a normal; one-sided at zero) |
+| `"u"` | Uniform on `[mean - sd, mean + sd]` |
+
+Random-coefficient prediction integrates the choice probability over these
+distributions. The reported mean is a latent mean for the one-sided cases, so
+a plug-in prediction at that mean is not the fitted model's prediction.
 
 ### SA control parameters
 

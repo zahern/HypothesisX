@@ -98,6 +98,22 @@ class DestinationPredictor:
             # hours instead of seconds for a few thousand trips) rather than
             # erroring, so convert once here up front.
             prob = np.asarray(prob)
+            # ``ind_pred_prob`` is the model's IN-SAMPLE prediction.  For a
+            # random-parameter model it is also per person/panel, not per
+            # trip, and the integral depends on that person's draws.  Returning
+            # it for a different frame silently predicts the training rows (or
+            # slices a panel matrix row-by-row).  Only accept it when the
+            # supplied frame has exactly the shape it describes.
+            if prob.shape != (self.n_trips, self.n_dests):
+                raise ValueError(
+                    f"{type(self.model).__name__} exposes in-sample predictions "
+                    f"with shape {prob.shape}, but this frame has "
+                    f"({self.n_trips}, {self.n_dests}). Out-of-sample prediction "
+                    "for a random-parameter model needs fresh draws for the "
+                    "new data; refit on the prediction frame, or score fixed "
+                    "coefficients with the model/environment that owns the "
+                    "draws."
+                )
             self._probs = prob
             return prob
 
@@ -124,6 +140,19 @@ class DestinationPredictor:
                 "simulation inputs). Use a MultinomialLogit model, or rely on the "
                 "model's own ind_pred_prob attribute."
             )
+        # ``compute_probabilities`` reshapes with the model's training N/J.
+        # If the prediction frame differs, the cells are regrouped silently
+        # (or the reshape crashes).
+        model_n = getattr(self.model, 'N', None)
+        model_j = getattr(self.model, 'J', None)
+        if (model_n is not None and model_j is not None
+                and (self.n_trips, self.n_dests) != (int(model_n), int(model_j))):
+            raise ValueError(
+                f"the prediction frame has shape "
+                f"({self.n_trips}, {self.n_dests}), but "
+                f"{type(self.model).__name__} was fitted on "
+                f"({model_n}, {model_j}); refit or score with a model whose "
+                "design matches the new frame.")
 
         probs, logsums = self.model.compute_probabilities(
             getattr(self.model, 'coeff_est', getattr(self.model, 'coeff', None)),
@@ -253,7 +282,27 @@ class DestinationPredictor:
         if self._logsums is not None:
             return self._logsums
         self.compute_probabilities()
-        return self._logsums
+        if self._logsums is not None:
+            return self._logsums
+        # The in-sample ``ind_pred_prob`` branch leaves logsums unset.  Only
+        # the simple (betas, X, avail) models can reconstruct them here.
+        try:
+            X = self.idca[self.varnames].fillna(0.0).values.astype(np.float64)
+            avail = self.idca.get(
+                '_avail_', pd.Series(1.0, index=self.idca.index)
+            ).fillna(0).values.astype(np.float64)
+            _, logsums = self.model.compute_probabilities(
+                getattr(self.model, 'coeff_est', getattr(self.model, 'coeff', None)),
+                X.reshape(self.n_trips, self.n_dests, len(self.varnames)),
+                avail.reshape(self.n_trips, self.n_dests),
+                return_logsum=True,
+            )
+            self._logsums = np.asarray(logsums)
+            return self._logsums
+        except Exception as exc:
+            raise NotImplementedError(
+                f"{type(self.model).__name__} does not expose logsums for "
+                "this prediction path.") from exc
 
     # ------------------------------------------------------------------
     # Simulation-based prediction for Mixed Logit
@@ -261,14 +310,19 @@ class DestinationPredictor:
 
     def simulate_predictions(self, n_draws: int = 500, seed: int = 42) -> np.ndarray:
         """
-        Simulation-based choice probabilities for mixed/rr models.
+        In-sample simulated choice probabilities for mixed/rr models.
+
+        The fitted model already carries the draw bank used for its
+        likelihood, so its probabilities are the simulated integral at those
+        draws -- not a plug-in at the mean coefficient.  ``n_draws`` and
+        ``seed`` are accepted for API compatibility but cannot replace the
+        fitted model's draws; to predict new data, refit or score it with the
+        estimator that owns the draws (e.g. ``SpecEnvironment.loglik_at``).
 
         Returns
         -------
         np.ndarray of shape (n_trips, n_dests)
         """
-        if isinstance(self.model, (MixedLogit, MixedRandomRegret)):
-            pass  # Use model's integral simulator
         self.compute_probabilities()
         return self._probs
 

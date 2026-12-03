@@ -900,13 +900,18 @@ class OrderedLogitLong(OrderedLogit):
         # Dimensions
         self.N_obs = self.X.shape[0]  # Total number of observations
         self.N = len(self.np.unique(self.ids))  # Number of unique panels
-        self.K = self.X.shape[1]  # Number of predictors (1 for long format)
+        self.fit_intercept = bool(kwargs.get('fit_intercept', False))
+        raw_K = self.X.shape[1]  # Number of predictors in the design matrix
         self.J = kwargs.get('J')  # Number of ordinal categories
         try:
-            self.X = kwargs.get('X').reshape(self.N, self.J, self.K)
+            self.X = kwargs.get('X').reshape(self.N, self.J, raw_K)
         except:
             # true division produces a float, which .reshape() rejects
-            self.X = kwargs.get('X').reshape(self.N_obs // self.J, self.J, self.K)
+            self.X = kwargs.get('X').reshape(
+                self.N_obs // self.J, self.J, raw_K)
+        # ``K`` counts the intercept as a coefficient (get_beta slices it);
+        # the design matrix still has ``raw_K`` columns.
+        self.K = raw_K + int(self.fit_intercept)
         self.y = kwargs.get('y').reshape(self.N, self.J)
         # Validate inputs
         if self.J <= 1:
@@ -948,7 +953,6 @@ class OrderedLogitLong(OrderedLogit):
             raise ValueError("Unsupported distribution: choose 'logit' or 'probit'.")
 
         # Intercept
-        self.fit_intercept = kwargs.get('fit_intercept')
         self.define_labels()
 
 
@@ -985,7 +989,7 @@ class OrderedLogitLong(OrderedLogit):
         Define labels for coefficients and thresholds in the model.
         """
         self.labels = ["constant"] if self.fit_intercept else []
-        self.labels += [f"{self.varnames[i]}" for i in range(0, self.K)]
+        self.labels += [str(v) for v in self.varnames]
         self.labels += [f"threshold_{i}/{i+1}" for i in range(1, self.J)]
 
     ''' ---------------------------------------------------------- '''
@@ -1000,7 +1004,15 @@ class OrderedLogitLong(OrderedLogit):
         #get the last J - 1
         delta = params[-(self.J-1):]
         if self.delta_transform:
-            delta[1:] = self.np.clip(delta[1:], a_min=0, a_max=None)
+            # JAX's clip() does not accept a_min/a_max, and JAX arrays are
+            # immutable.  Use a functional update when the backend exposes
+            # ``.at``.
+            lowered = self.np.maximum(delta[1:], 0.0)
+            if hasattr(delta, 'at'):
+                delta = delta.at[1:].set(lowered)
+            else:
+                delta = self.np.array(delta)
+                delta[1:] = lowered
             #delta[0] = delta[0]-1
         return self.np.cumsum(delta)
         #return OrderedLogit.get_thresholds(self,params)

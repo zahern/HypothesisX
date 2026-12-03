@@ -187,12 +187,20 @@ turn on for latent-class or heavily random-parameter problems.
 
 | Code | Distribution |
 | ---- | ------------ |
-| `"n"` | Normal |
-| `"ln"` | Log-normal |
+| `"n"` | Normal: `mean + sd * z` |
+| `"ln"` | Log-normal: `exp(mean + sd * z)`; `E[beta] = exp(mean + sd²/2)` |
 | `"t"` | Triangular |
-| `"tn"` | Truncated normal |
-| `"u"` | Uniform |
+| `"tn"` | Folded normal: `abs(mean + sd * z)` (one-sided at zero) |
+| `"u"` | Uniform on `[mean - sd, mean + sd]` |
 | `"f"` | Fixed (no randomness — used to pin pre-specified parameters) |
+
+The reported random-coefficient `mean` is the mean of the *latent* normal, not
+`E[beta]`, for the one-sided distributions. Predictions must integrate the
+choice probability over the random coefficient (the mixed-logit estimators do
+this by averaging over draws); plugging the mean coefficient into a single
+logit is not the same model. A negative log-normal is represented internally
+as `"nln"` (`-exp(mean + sd * z)`) and is swapped automatically when the
+coefficient's sign requires it.
 
 ---
 

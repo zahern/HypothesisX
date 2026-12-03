@@ -423,8 +423,10 @@ class MixedLogit(DiscreteChoiceModel):
         self.rvidx, self.rvtransidx = np.array(self.rvidx), np.array(self.rvtransidx)
         self.fxidx, self.fxtransidx = np.array(self.fxidx), np.array(self.fxtransidx)
 
-        # Build heterogeneity covariate matrices
-        self._build_heterogeneity_matrices()
+        # Heterogeneity tracking is built after the design matrix exists
+        # (``_build_heterogeneity_tracking`` below); the old call here named a
+        # method that does not exist and made every legacy MixedLogit setup
+        # fail.
 
         # ~~~~~~~~~~~~~~~~~~~~~
         # SETUP DESIGN MATRIX
