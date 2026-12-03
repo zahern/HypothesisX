@@ -4,7 +4,7 @@ name: Auto version bump
 # Uses bumpver (already configured in pyproject.toml) to increment the patch
 # version, writes the new version to pyproject.toml and
 # src/SearchLibrium/version.txt, commits "[skip ci] Bump version X → Y",
-# pushes the commit + a vX.Y.Z tag.
+# pushes the commit + a vX.Y.Z tag, then dispatches publish.yml for that tag.
 #
 # Guard: if the HEAD commit message already starts with "[skip ci]"
 # (i.e. this workflow triggered itself) the job exits immediately to prevent
@@ -13,12 +13,13 @@ name: Auto version bump
 on:
   push:
     branches: [main]
-    # Do NOT trigger on tag pushes — those are handled by publish.yml
+    # Do NOT create version bumps for tag pushes.
     tags-ignore:
       - "**"
 
 permissions:
   contents: write    # needed to push the version-bump commit and tag
+  actions: write     # needed to dispatch publish.yml for the new tag
 
 jobs:
   bump:
@@ -34,9 +35,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          # Use a PAT so that the pushed tag fires publish.yml.
-          # Add a repository secret called GH_PAT with a fine-grained token
-          # that has "Contents: Read and write" permission.
+          # GH_PAT is optional and only needed if branch protection blocks
+          # github.token. Publishing is dispatched separately below, so it
+          # does not depend on the tag push triggering publish.yml.
           token: ${{ secrets.GH_PAT || github.token }}
 
       # ── 2. Set up Python ───────────────────────────────────────────────────
@@ -102,3 +103,14 @@ jobs:
           git push origin main
           # --force so a stale remote tag from a failed previous run is replaced
           git push origin "v${NEW}" --force
+
+      # A tag pushed with the repository GITHUB_TOKEN does not start another
+      # workflow. Dispatch publish.yml explicitly so a version bump always
+      # publishes, even when GH_PAT is not configured.
+      - name: Dispatch PyPI publish for the new tag
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
+        run: |
+          NEW="${{ steps.bump.outputs.new_version }}"
+          gh workflow run publish.yml --ref "v${NEW}" --repo "${{ github.repository }}"
+          echo "Dispatched publish.yml for v${NEW}"

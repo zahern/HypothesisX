@@ -2,11 +2,11 @@ name: Publish to PyPI
 
 # Triggers
 # ─────────────────────────────────────────────────────────────────────────────
-# 1. Automatically when a version tag (v*.*.*) is pushed to main
-# 2. Manually via the GitHub Actions UI (workflow_dispatch)
+# 1. Dispatched by version-bump.yml after it creates a vX.Y.Z tag
+# 2. Manually via the GitHub Actions UI (workflow_dispatch), selecting the tag
+#    or branch to publish
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Permissions
@@ -111,7 +111,7 @@ jobs:
           retention-days: 5
 
   # ───────────────────────────────────────────────────────────────────────────
-  # Job 2: Publish to PyPI (skipped on dry runs)
+  # Job 2: Publish to PyPI
   # Uses PyPI Trusted Publishing — no API token stored in secrets.
   # Set up once at https://pypi.org/manage/project/SearchLibrium/settings/publishing/
   # ───────────────────────────────────────────────────────────────────────────
@@ -119,9 +119,6 @@ jobs:
     name: Publish to PyPI
     needs: build
     runs-on: ubuntu-latest
-    if: |
-      github.event_name == 'push' ||
-      (github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'false')
 
     environment:
       name: pypi
