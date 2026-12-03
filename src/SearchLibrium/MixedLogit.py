@@ -2443,8 +2443,10 @@ class MixedLogit(DiscreteChoiceModel):
 
         # _, gr_b, gr_w, pch = np.zeros((N, self.Kf)), np.zeros((N, self.Kr)), np.zeros((N, self.Kr)), []  # Batch data
 
-        # Weights arrive long-format and are reshaped to (N, P, J); a choice
-        # situation's weight is the same across its alternatives.
+        # Weights arrive long-format and are reshaped to (N, P, J). The panel
+        # likelihood is weighted once per person, so a person's weight is
+        # constant across periods and alternatives and the first period's
+        # value is used here.
         w_obs = None
         if weights is not None:
             w_obs = (weights[:, 0, 0] if weights.ndim == 3
@@ -3276,7 +3278,7 @@ class MixedLogit(DiscreteChoiceModel):
     # }
 
     ''' ---------------------------------------------------------- '''
-    ''' Function. Reshaping approach (mirrors mixed_logit.MixedLogit) '''
+    ''' Function. Reshaping approach: long-format rows -> (N, P, J) '''
     ''' ---------------------------------------------------------- '''
     def reshape(self, arr, panels):
         N, P, J = self.N, self.P, self.J
@@ -3299,7 +3301,8 @@ class MixedLogit(DiscreteChoiceModel):
     ''' Function. Logic to reshape weights according to panels     '''
     ''' ---------------------------------------------------------- '''
     def reshape_weights(self, weights, panels):
-        scale = self.N / np.sum(weights)  # Normalize weights to sum to N
+        # Normalize the long-format weights so their total is N.
+        scale = self.N / np.sum(weights)
         weights = weights * scale
         return self.reshape(weights, panels)
 

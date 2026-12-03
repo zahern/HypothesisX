@@ -65,7 +65,11 @@ def test_gradient_matches_finite_differences_with_weights():
 
 
 def _panel_model(seed=2):
-    """Same model on a balanced panel, with one weight per choice situation."""
+    """Same model on a balanced panel, with one weight per person.
+
+    The panel likelihood is weighted once per person, so each person's weight
+    is constant across periods and alternatives.
+    """
     rng = np.random.default_rng(seed)
     n_people, periods, j = 40, 3, 3
     n_sit = n_people * periods
@@ -79,7 +83,8 @@ def _panel_model(seed=2):
             randvars={"cost": "n"},
             ids=np.repeat(np.arange(n_sit), j),
             panels=np.repeat(np.arange(n_people), periods * j),
-            weights=np.repeat(rng.uniform(0.5, 2.0, size=n_sit), j),
+            weights=np.repeat(rng.uniform(0.5, 2.0, size=n_people),
+                              periods * j),
             n_draws=64, maxiter=50,
             reg_penalty=0.0, l1_penalty=0.0, sd_penalty=0.0)
     m.draws, m.drawstrans = m.generate_draws(m.N, m.n_draws, m.halton)
