@@ -142,7 +142,13 @@ class MixedLogit(DiscreteChoiceModel):
 
     def generate_draws(self, sample_size, n_draws, halton=True, chol_mat=None,
                        offset=0):
-        """Generate random or Halton draws via fn_generate_draws, apply distributions, return tuple."""
+        """Generate draws already transformed to each variable's distribution.
+
+        The returned arrays are not raw U(0, 1) draws: 'u' columns are mapped
+        to U(-1, 1), normal-type columns to standard normal, etc. Likelihood
+        kernels must consume them as-is; in particular, uniform coefficients
+        keep the full Cholesky combination with no recentering.
+        """
         args = (sample_size, n_draws, offset)
         draws, drawstrans = self.fn_generate_draws(*args)
 
@@ -263,6 +269,19 @@ class MixedLogit(DiscreteChoiceModel):
               de_polish=False, l1_penalty=0.0, reg_penalty=0.001, sd_penalty=0.0,
               engine=None, asc_share_init=True, random_sd_start=0.1,
               random_sd_floor=0.05, align_random_distributions=True):
+        """Set up the model.
+
+        Notes
+        -----
+        ``correlated_vars`` is resolved on the expanded design columns.
+        ``True`` correlates every random coefficient; a base random-variable
+        name such as ``'alone'`` correlates every column generated for it
+        (``'alone.bike'``, ``'alone.micro'``); an expanded column name may be
+        listed directly to correlate only that coefficient. Models that mix
+        correlated random coefficients with Box-Cox/transformed random
+        coefficients are not supported; that combination raises
+        ``ValueError`` at setup.
+        """
         # {
         self.fit_intercept = fit_intercept
         # L2 ridge regularisation strength (default ON). Keeps the Hessian
@@ -553,17 +572,9 @@ class MixedLogit(DiscreteChoiceModel):
 
         rv_names_ordered = [str(v) for v in (_isvar_block + _asvar_block)
                             if _is_random(v)]
-        _corr = getattr(self, 'correlated_vars', None)
-        if _corr is True:
-            _corr_set = set(rv_names_ordered)
-        elif isinstance(_corr, (list, tuple, set)):
-            _corr_set = set(str(x) for x in _corr)
-        else:
-            _corr_set = set()
-        self.rv_corr_local = [i for i, v in enumerate(rv_names_ordered)
-                              if v in _corr_set]
-        self.rv_indep_local = [i for i in range(len(rv_names_ordered))
-                               if i not in self.rv_corr_local]
+        _corr_flags = self._corr_membership(rv_names_ordered)
+        self.rv_corr_local = [i for i, flag in enumerate(_corr_flags) if flag]
+        self.rv_indep_local = [i for i, flag in enumerate(_corr_flags) if not flag]
         
         # For non-transformed random variables
         self.het_mean_rv_names = []
@@ -1402,15 +1413,25 @@ class MixedLogit(DiscreteChoiceModel):
         het_offset = kwargs.get('het_offset', Kf + Kr + Kchol + Kbw)
 
         # ---- build cholesky matrix ----
+        # Correlation membership is positional: a base-name key on an
+        # individual-specific variable expands to several columns, and a
+        # partial set need not start at column 0. Mirrors construct_chol_mat.
+        corr_local = kwargs.get('corr_local')
+        indep_local = kwargs.get('indep_local')
+        if corr_local is None or indep_local is None:
+            corr_local = list(range(correlationLength))
+            indep_local = list(range(correlationLength, Kr))
+        else:
+            corr_local = [int(i) for i in corr_local]
+            indep_local = [int(i) for i in indep_local]
         chol_mat = jnp.zeros((Kr, Kr))
         idx = 0
-        for r in range(correlationLength):
-            for c in range(r + 1):
-                chol_mat = chol_mat.at[r, c].set(chol_v[idx])
+        for i, rv in enumerate(corr_local):
+            for c in range(i + 1):
+                chol_mat = chol_mat.at[rv, corr_local[c]].set(chol_v[idx])
                 idx += 1
-        for k in range(Kbw):
-            diag_pos = correlationLength + k
-            chol_mat = chol_mat.at[diag_pos, diag_pos].set(jnp.abs(Br_w[k]))
+        for k, rv in enumerate(indep_local):
+            chol_mat = chol_mat.at[rv, rv].set(jnp.abs(Br_w[k]))
 
         # ---- sample random coefficients: (N, Kr, R) ----
         N = X_jax.shape[0]
@@ -1452,7 +1473,9 @@ class MixedLogit(DiscreteChoiceModel):
             # For now, we add a placeholder that doesn't modify Br
             pass
 
-        # apply distribution transforms
+        # Distribution transforms. Uniform ('u') is intentionally absent:
+        # generate_draws() already maps it to U(-1, 1) and NumPy keeps the
+        # full Cholesky combination for it.
         for k, dist in enumerate(rvdist_names):
             if dist == 'ln':
                 Br = Br.at[:, k, :].set(jnp.exp(
@@ -1462,15 +1485,6 @@ class MixedLogit(DiscreteChoiceModel):
                     jnp.clip(Br[:, k, :], -50.0, 50.0)))
             elif dist == 'tn':
                 Br = Br.at[:, k, :].set(jnp.abs(Br[:, k, :]))
-            elif dist == 'u':
-                # Marginal sd = Cholesky row norm: exact for correlated vars
-                # and identical to Br_w[k] when uncorrelated (single-nonzero
-                # row, symmetric uniform so the abs() is distribution-neutral).
-                # Direct Br_w[k] indexing breaks with IndexError whenever
-                # correlated vars exist (Kbw < Kr) or Kbw == 0.
-                _sd_k = jnp.linalg.norm(chol_mat[k, :])
-                Br = Br.at[:, k, :].set(
-                    Br_b[k] + _sd_k * (draws_jax[:, k, :] - 0.5))
 
         # ---- utility ----
         P = X_jax.shape[1]
@@ -1533,15 +1547,23 @@ class MixedLogit(DiscreteChoiceModel):
         chol_v = betas[Kf + Kr:Kf + Kr + Kchol]
         Br_w = betas[Kf + Kr + Kchol:Kf + Kr + Kchol + Kbw]
 
+        # Positional correlation layout (see _jax_mxl_negloglik).
+        corr_local = kwargs.get('corr_local')
+        indep_local = kwargs.get('indep_local')
+        if corr_local is None or indep_local is None:
+            corr_local = list(range(correlationLength))
+            indep_local = list(range(correlationLength, Kr))
+        else:
+            corr_local = [int(i) for i in corr_local]
+            indep_local = [int(i) for i in indep_local]
         chol_mat = jnp.zeros((Kr, Kr))
         idx = 0
-        for r in range(correlationLength):
-            for c in range(r + 1):
-                chol_mat = chol_mat.at[r, c].set(chol_v[idx])
+        for i, rv in enumerate(corr_local):
+            for c in range(i + 1):
+                chol_mat = chol_mat.at[rv, corr_local[c]].set(chol_v[idx])
                 idx += 1
-        for k in range(Kbw):
-            diag_pos = correlationLength + k
-            chol_mat = chol_mat.at[diag_pos, diag_pos].set(jnp.abs(Br_w[k]))
+        for k, rv in enumerate(indep_local):
+            chol_mat = chol_mat.at[rv, rv].set(jnp.abs(Br_w[k]))
 
         het_offset = kwargs.get('het_offset', Kf + Kr + Kchol + Kbw)
         K_het_mean_rv = int(kwargs.get('K_het_mean_rv', 0))
@@ -1598,10 +1620,6 @@ class MixedLogit(DiscreteChoiceModel):
                         jnp.clip(Br[:, k, :], -50.0, 50.0)))
                 elif dist == 'tn':
                     Br = Br.at[:, k, :].set(jnp.abs(Br[:, k, :]))
-                elif dist == 'u':
-                    sd = jnp.linalg.norm(chol_mat[k, :])
-                    Br = Br.at[:, k, :].set(
-                        Br_b[k] + sd * (draws_batch[:, k, :] - 0.5))
 
             utility = UB[:, :, :, None] + jnp.einsum(
                 'npjk,nkr->npjr', Xr, Br)
@@ -1674,8 +1692,8 @@ class MixedLogit(DiscreteChoiceModel):
         Br = jnp.where(codes == 1, jnp.exp(safe_base), Br)                   # ln
         Br = jnp.where(codes == 2, -jnp.exp(safe_base), Br)                  # nln
         Br = jnp.where(codes == 3, jnp.abs(base), Br)                        # tn
-        Br = jnp.where(codes == 4,
-                       Br_b[None, :, None] + Br_w[None, :, None] * (d - 0.5), Br)  # u
+        # 'u' needs no further transform: d is already U(-1, 1), so `base`
+        # above is the same mean + sd * draw combination as NumPy.
         Br = Br * mask_r[None, :, None]                  # inactive random -> 0
 
         Xf = X_jax[:, :, :, :KF]                         # (N, P, J, KF)
@@ -2905,178 +2923,38 @@ class MixedLogit(DiscreteChoiceModel):
     ''' -------------------------------------------------------------------- '''
 
     def construct_chol_mat(self, chol, Br_w, Brtrans_w):
-        # {
+        """Assemble the lower-triangular Cholesky matrix.
 
-        # Note: All random variables not included in correlation will only
-        # have their standard deviation computed
-        # NOTE: fairly poorly written function, made to patch bugs
-
-        chol_mat = np.zeros((self.correlationLength, self.correlationLength))
-        indices = np.tril_indices(self.correlationLength)
-
-        # '''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''
+        The beta layout is ``[chol (Kchol) | sd (Kbw)]`` for the untransformed
+        random coefficients, then a separate diagonal block for the transformed
+        ones. Fill by POSITION: a base-name random key on an individual-specific
+        variable expands into one design column per alternative, so matching
+        compact variable names would mis-assign the entries.
+        """
         if dev.using_gpu:
-            chol = dev.to_cpu(chol)
-        # '''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''
+            chol, Br_w, Brtrans_w = (dev.to_cpu(chol), dev.to_cpu(Br_w),
+                                     dev.to_cpu(Brtrans_w))
 
-        chol_mat[indices] = chol
         Kr_all = self.Kr + self.Krtrans
-        chol_mat_temp = np.zeros((Kr_all, Kr_all))
+        chol_mat = np.zeros((Kr_all, Kr_all))
 
-        # TODO: Structure ... Kr first, Krtrans last, fill in for correlations
-        # TODO: could do better
-        rv_count, rv_count_all, rv_trans_count, rv_trans_count_all, chol_count = 0, 0, 0, 0, 0
-        corr_indices = []
+        corr_local = [int(i) for i in (getattr(self, 'rv_corr_local', None) or [])]
+        indep_local = [int(i) for i in (getattr(self, 'rv_indep_local', None) or [])]
+        if sorted(corr_local + indep_local) != list(range(self.Kr)):
+            # Legacy specs (e.g. Box-Cox random variables) place the
+            # correlated coefficients first.
+            corr_local = list(range(self.correlationLength))
+            indep_local = list(range(self.correlationLength, self.Kr))
 
-        # TODO: another bugfix
-
-        # Assumption: Order rvtrans correctly beforehand
-        num_corr_rvtrans = 0  # Correlated
-
-        for ii, var in enumerate(self.varnames):
-            if self.rvtransidx[ii]:
-                if hasattr(self, 'correlated_vars') and self.correlated_vars:
-                    if hasattr(self.correlated_vars, 'append'):
-                        if var in self.correlated_vars:
-                            num_corr_rvtrans += 1
-                    else:
-                        num_corr_rvtrans += 1
-
-        num_rvtrans_total = self.Krtrans + num_corr_rvtrans
-        offset_varnames = getattr(self, 'Xnames', self.varnames)  # Set as self.Xnames or self.varnames
-        ordered_varnames = getattr(self, 'ordered_varnames', self.varnames)
-
-        inter_offset = 0
-        if not hasattr(self, 'class_params_spec'):
-            inter_offset = len([x for x in offset_varnames if 'inter' in x]) - 1
-            inter_offset = 0
-        if inter_offset < 0:
-            inter_offset = 0
-
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # ZEKES ERROR HANDLING. DO NOT ADD ANOTHER INTER_OFFSET
-        # if 'intercept' in self.varnames and inter_offset > 1:
-        #    inter_offset -= 1
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-        for ii, var in enumerate(ordered_varnames):  # TODO: BUGFIX
-            # {
-
-            if str(var) == 'intercept': continue  # ERROR HANDLING. SKIP REMAINING STEPS
-
-            ii_offset = ii + inter_offset
-            is_correlated = False
-
-            if hasattr(self, 'correlated_vars') and self.correlated_vars:
-                if hasattr(self.correlated_vars, 'append'):
-                    if var in self.correlated_vars:
-                        is_correlated = True
-                else:
-                    is_correlated = True
-
-            if self.rvidx[ii_offset]:  # {
-                if is_correlated:
-                    rv_val = chol[chol_count]
-                else:
-                    if rv_count >= len(Br_w):
-                        raise IndexError(
-                            f"construct_chol_mat: rv_count={rv_count} out of bounds "
-                            f"for Br_w (size {len(Br_w)}). "
-                            f"var={var}, Kr={self.Kr}, Kbw={self.Kbw}, "
-                            f"correlated_vars={getattr(self, 'correlated_vars', None)}"
-                        )
-                    rv_val = Br_w[rv_count]
-                chol_mat_temp[rv_count_all, rv_count_all] = rv_val
-                rv_count_all += 1
-                if is_correlated:
-                    chol_count += 1
-                else:
-                    rv_count += 1
-            # }
-
-            if self.rvtransidx[ii_offset]:  # {
-                is_correlated = False
-                if hasattr(self, 'correlated_vars') and self.correlated_vars:
-                    if hasattr(self.correlated_vars, 'append'):
-                        if var in self.correlated_vars:
-                            is_correlated = True
-                    else:
-                        is_correlated = True
-                if is_correlated:
-                    rv_val = chol[chol_count]
-                else:
-                    if rv_trans_count >= len(Brtrans_w):
-                        raise IndexError(
-                            f"construct_chol_mat: rv_trans_count={rv_trans_count} out of bounds "
-                            f"for Brtrans_w (size {len(Brtrans_w)}). "
-                            f"var={var}, Krtrans={self.Krtrans}"
-                        )
-                    rv_val = Brtrans_w[rv_trans_count]
-                chol_mat_temp[-num_rvtrans_total + rv_trans_count_all, -num_rvtrans_total + rv_trans_count_all] = rv_val
-                rv_trans_count_all += 1
-
-                if is_correlated:
-                    chol_count += 1
-                else:
-                    rv_trans_count += 1
-            # }
-
-            if hasattr(self, 'correlated_vars') and hasattr(self.correlated_vars, 'append') \
-                    and var in self.correlated_vars:  # {
-                tot = rv_count_all - 1 if self.rvidx[ii_offset] else Kr_all - num_rvtrans_total + rv_trans_count_all - 1
-                corr_indices.append(tot)
-            # }
-
-        # }
-
-        # Create pairs of indices representing correlations between different features.
-        if hasattr(self, 'correlated_vars') and isinstance(self.correlated_vars, bool) and self.correlated_vars:
-            # {
-            feature_indices = np.arange(self.Kr)
-
-            # Generate all combinations of feature indices (excluding correlations)
-            corr_pairs = list(itertools.combinations(feature_indices, 2))
-
-            # Add correlations (pairs with the same index)
-            corr_pairs += [(i, i) for i in feature_indices]
-        # }
-        else:
-            # {
-            # Generate all combinations of feature indices
-            corr_pairs = list(itertools.combinations(corr_indices, 2))
-
-            # Add correlations (pairs with the same index)
-            corr_pairs += [(idx, idx) for ii, idx in enumerate(corr_indices)]
-        # }
-
-        reversed_corr_pairs = [tuple(reversed(pair)) for ii, pair in enumerate(corr_pairs)]
-        reversed_corr_pairs.sort(key=lambda x: x[0])
-
-        chol_count = 0
-
-        for _, corr_pair in enumerate(reversed_corr_pairs):
-            # {
-            # lower cholesky matrix
-            chol_mat_temp[corr_pair] = chol[chol_count]
-            chol_count += 1
-        # }
-
-        #####################################################################
-        # UNUSED CODE:
-        # # add non-correlated random variables to cholesky matrix
-        # num_rand_noncorr = sel f.Kr - self.correlationLength
-        # for i in range(num_rand_noncorr):
-        #     chol_mat_temp[i, i] = Br_w[i]
-        # # add non-correlated transformed random variables to cholesky matrix
-        # for i in range(self.Krtrans):
-        #     chol_mat_temp[i + num_rand_noncorr, i + num_rand_noncorr] = Brtrans_w[i]
-
-        # if self.correlationLength > 0:
-        #     chol_mat_temp[-self.correlationLength:, -self.correlationLength:] = \
-        #         chol_mat
-        ######################################################################
-
-        chol_mat = chol_mat_temp
+        pos = 0
+        for i, rv in enumerate(corr_local):
+            for c in range(i + 1):
+                chol_mat[rv, corr_local[c]] = chol[pos]
+                pos += 1
+        for k, rv in enumerate(indep_local):
+            chol_mat[rv, rv] = Br_w[k]
+        for t in range(self.Krtrans):
+            chol_mat[self.Kr + t, self.Kr + t] = Brtrans_w[t]
         return chol_mat
     # }
 
@@ -3459,13 +3337,20 @@ class MixedLogit(DiscreteChoiceModel):
                 'K_het_corr_cov': getattr(self, 'K_het_corr_cov', 0),
                 'het_corr_groups': getattr(self, 'het_corr_groups', []),
                 'het_corr_group_id': getattr(self, 'het_corr_group_id', []),
-                'het_corr_group_params': getattr(self, 'het_corr_group_params', [])}
+                'het_corr_group_params': getattr(self, 'het_corr_group_params', []),
+                # Correlation positions (expanded design columns). Lists are
+                # closure constants, so they stay static under jit; they are
+                # also part of _closure_key, keeping compiled functions apart.
+                'corr_local': list(getattr(self, 'rv_corr_local', []) or []),
+                'indep_local': list(getattr(self, 'rv_indep_local', []) or [])}
 
     def _jax_cache_key_extra(self):
         """Extra tuple elements for the JAX compilation cache key."""
         return (getattr(self, 'K_het_mean_rv', 0), getattr(self, 'K_het_var_rv', 0),
                 getattr(self, 'K_het_mean_rvtrans', 0), getattr(self, 'K_het_var_rvtrans', 0),
-                getattr(self, 'K_het_corr_cov', 0))
+                getattr(self, 'K_het_corr_cov', 0),
+                tuple(getattr(self, 'rv_corr_local', []) or []),
+                tuple(getattr(self, 'rv_indep_local', []) or []))
 
     def _refresh_corr_from_varlist(self):
         """Recompute chol/covariance/corr/stdevs from the FITTED var_list.
@@ -3485,17 +3370,23 @@ class MixedLogit(DiscreteChoiceModel):
             L = int(getattr(self, 'correlationLength', 0) or 0)
             if Kr <= 0 or chol.size == 0:
                 return
+            # Fill by expanded-column position; fall back to the legacy
+            # first-L layout only when the positions do not cover Kr.
+            corr_local = [int(i) for i in (getattr(self, 'rv_corr_local', None) or [])]
+            indep_local = [int(i) for i in (getattr(self, 'rv_indep_local', None) or [])]
+            if sorted(corr_local + indep_local) != list(range(Kr)):
+                corr_local = list(range(min(L, Kr)))
+                indep_local = list(range(min(L, Kr), Kr))
             mat = np.zeros((Kr, Kr))
             idx = 0
-            for r in range(min(L, Kr)):
-                for c in range(r + 1):
+            for i, rv in enumerate(corr_local):
+                for c in range(i + 1):
                     if idx < chol.size:
-                        mat[r, c] = chol[idx]
+                        mat[rv, corr_local[c]] = chol[idx]
                         idx += 1
-            for k in range(min(L, Kr), Kr):
-                j = k - min(L, Kr)
-                if j < brw.size:
-                    mat[k, k] = abs(brw[j])
+            for k, rv in enumerate(indep_local):
+                if k < brw.size:
+                    mat[rv, rv] = abs(brw[k])
             cov = mat @ mat.T
             sd = np.sqrt(np.maximum(np.diag(cov), 1e-300))
             corr = np.eye(Kr)

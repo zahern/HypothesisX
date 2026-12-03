@@ -183,7 +183,8 @@ class MixedLogitGSE(MixedLogit):
                 gamma_rnd = gamma_mu[None, :]
             Br = Br + gamma_rnd[:, :, None] * gradient_scores[:, :, None]
 
-        # Distribution transforms
+        # Distribution transforms. Uniform ('u') is intentionally absent:
+        # draws are already U(-1, 1) and keep the Cholesky combination.
         for k, dist in enumerate(rvdist_names):
             if dist == "ln":
                 Br = Br.at[:, k, :].set(jnp.exp(Br[:, k, :]))
@@ -191,12 +192,6 @@ class MixedLogitGSE(MixedLogit):
                 Br = Br.at[:, k, :].set(-jnp.exp(Br[:, k, :]))
             elif dist == "tn":
                 Br = Br.at[:, k, :].set(jnp.abs(Br[:, k, :]))
-            elif dist == "u":
-                # Marginal sd = Cholesky row norm (see MixedLogit: direct
-                # Br_w[k] indexing breaks with IndexError when Kbw < Kr).
-                _sd_k = jnp.linalg.norm(chol_mat[k, :])
-                Br = Br.at[:, k, :].set(
-                    Br_b[k] + _sd_k * (draws_jax[:, k, :] - 0.5))
 
         # Utility
         Xr = X_jax[:, :, :, rvidx]
