@@ -269,7 +269,7 @@ Pass any subset to `models=[...]`. All are estimated by JAX-accelerated MLE.
 | `"random_regret"` | Random Regret Minimisation (RRM) | Regret-based behavioural model. |
 | `"mixed_random_regret"` | Mixed RRM | RRM with random parameters. |
 | `"nested_logit"` | Nested Logit | Requires `nests={...}` and `lambdas={...}` kwargs. |
-| `"mixed_nested"` | Mixed Nested Logit | Nested structure + random parameters. |
+| `"mixed_nested"` | Mixed Nested Logit | Nested structure + random parameters. Not yet usable: setup and estimation are incomplete. |
 | `"ordered_logit"` | Ordered Logit | For ordinal responses. |
 
 Example — nested logit search:
