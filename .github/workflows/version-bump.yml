@@ -109,7 +109,10 @@ jobs:
       # publishes, even when GH_PAT is not configured.
       - name: Dispatch PyPI publish for the new tag
         env:
-          GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
+          # Use github.token here, not GH_PAT: the workflow-level actions:
+          # write permission authorizes workflow_dispatch, while a future
+          # Contents-only PAT may not have Actions write.
+          GH_TOKEN: ${{ github.token }}
         run: |
           NEW="${{ steps.bump.outputs.new_version }}"
           gh workflow run publish.yml --ref "v${NEW}" --repo "${{ github.repository }}"

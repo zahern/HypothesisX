@@ -7,10 +7,12 @@ Safely sync this SearchLibrium checkout with origin/main.
 The script only fast-forwards main. It refuses to run on another branch, on a
 detached HEAD, while a merge/rebase/cherry-pick is in progress, or when main
 has local commits that are not on origin/main. Local tracked changes are saved
-in a named stash and restored after the fast-forward.
+in a named stash and restored after the fast-forward. The staged/unstaged split
+is not preserved: a clean restore returns staged content as unstaged.
 
 If restoring the stash conflicts, the stash is left in place for you to resolve;
-nothing is reset, cleaned, rebased, or force-pushed.
+nothing is reset, cleaned, rebased, or force-pushed. Run the script from the
+SearchLibrium checkout (any subdirectory works); it never switches branches.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File .\scripts\sync-main.ps1
