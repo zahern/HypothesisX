@@ -542,8 +542,17 @@ class MixedLogit(DiscreteChoiceModel):
         # the variance start must not assume the correlated variables are the
         # first correlationLength coefficients (partial/arbitrary correlated
         # sets are allowed).
-        rv_names_ordered = [str(v) for v in self.varnames
-                            if str(v) in set(str(x) for x in (self.randvars or []))]
+        # A random key may be a base name (random on every non-base
+        # alternative) or a single "var.alt" column, so match against the
+        # expanded design column names rather than the raw varnames.
+        _rand_bases = {str(x) for x in (self.randvars or [])}
+
+        def _is_random(name):
+            name = str(name)
+            return name in _rand_bases or name.rsplit(".", 1)[0] in _rand_bases
+
+        rv_names_ordered = [str(v) for v in (_isvar_block + _asvar_block)
+                            if _is_random(v)]
         _corr = getattr(self, 'correlated_vars', None)
         if _corr is True:
             _corr_set = set(rv_names_ordered)
@@ -2434,6 +2443,13 @@ class MixedLogit(DiscreteChoiceModel):
 
         # _, gr_b, gr_w, pch = np.zeros((N, self.Kf)), np.zeros((N, self.Kr)), np.zeros((N, self.Kr)), []  # Batch data
 
+        # Weights arrive long-format and are reshaped to (N, P, J); a choice
+        # situation's weight is the same across its alternatives.
+        w_obs = None
+        if weights is not None:
+            w_obs = (weights[:, 0, 0] if weights.ndim == 3
+                     else weights[:, 0] if weights.ndim == 2 else weights)
+
         gr_b = np.zeros((N, self.Kr))
         gr_w = np.zeros((N, self.Kr))
         g_all = np.zeros((N, len(betas)))
@@ -2709,7 +2725,7 @@ class MixedLogit(DiscreteChoiceModel):
         lik = lik_sum / float(self.n_draws)  # (N,)
         lik = np.clip(lik, min_comp_val, max_comp_val)
         loglik = np.log(lik)
-        if weights is not None: loglik = loglik * weights
+        if w_obs is not None: loglik = loglik * w_obs
         loglik = loglik.sum()
 
         penalty = self.regularize_loglik(betas)
@@ -2728,14 +2744,12 @@ class MixedLogit(DiscreteChoiceModel):
         # Update gradient
         # Note: The use of [:, None] creates a new axis to ensure proper broadcasting.
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        if weights is not None:  # {
-            if weights.ndim == 1:
-                g *= weights[:, None]  # Convert 1D weights to column vector
-            elif weights.ndim >= 2:
-                g *= weights[:, 0][:, None]  # Use only the first column and convert to column vector
-        # }
+        if w_obs is not None:
+            g *= w_obs[:, None]
 
-        g = np.sum(g_all, axis=0) / float(self.n_draws)  # (K, )
+        # Sum the per-observation gradient AFTER dividing by `lik` (and
+        # applying weights) above; summing g_all here would drop both.
+        g = np.sum(g, axis=0) / float(self.n_draws)  # (K, )
         g = g - self.regularize_l1_grad(betas)
         # L2 ridge penalty gradient: the objective subtracts
         # reg_penalty * sum(betas^2) from the log-likelihood, so its
