@@ -3290,7 +3290,8 @@ class MixedLogit(DiscreteChoiceModel):
             cum_p = 0
             for n, p in enumerate(p_obs):
                 _temp[n, 0:p, :] = arr[cum_p: cum_p + (p * J)].reshape((1, p, J))
-                cum_p += p
+                # `arr` is long format, so each period contributes J rows.
+                cum_p += p * J
             arr = _temp.reshape((N, P, J))
         return arr
 
