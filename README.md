@@ -271,7 +271,6 @@ Pass any subset to `models=[...]`. All are estimated by JAX-accelerated MLE.
 | `"nested_logit"` | Nested Logit | Requires `nests={...}` and `lambdas={...}` kwargs. |
 | `"mixed_nested"` | Mixed Nested Logit | Nested structure + random parameters. |
 | `"ordered_logit"` | Ordered Logit | For ordinal responses. |
-| `"ordered_probit"` | Ordered Probit | For ordinal responses. |
 
 Example — nested logit search:
 

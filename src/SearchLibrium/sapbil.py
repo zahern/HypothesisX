@@ -32,7 +32,7 @@ of variables currently inside the set (candidates for removal).
 
 Works with all model types registered in ModelRegistry:
     multinomial, mixed_logit, random_regret, mixed_random_regret,
-    ordered_logit, ordered_probit, nested_logit, and any future additions.
+    ordered_logit, nested_logit, and any future additions.
 
 Pre-specified (analyst-forced) variables are tracked by the matrix but their
 probabilities are NOT updated — their membership is controlled entirely by

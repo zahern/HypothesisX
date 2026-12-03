@@ -785,7 +785,8 @@ def infer_data_roles(
         raise ValueError(
             "This assistant currently builds the long-format choice workflow. "
             "For count/ordinal responses use SearchLibrium's ordered_logit / "
-            "ordered_probit or MDCEV modules directly, or provide a long-format "
+            "zero_inflated_ordered_probit or MDCEV modules directly, or provide "
+            "a long-format "
             "choice frame.")
 
     if alt is None:
