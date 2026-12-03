@@ -42,3 +42,9 @@ jobs:
 
       - name: Smoke-test search on bundled data
         run: pytest tests/test_smoke_search.py -q
+
+      # The full suite runs in ~75s; gate on it for the newest supported
+      # interpreter so regressions beyond the smoke path cannot ship.
+      - name: Run the test suite
+        if: matrix.python-version == '3.12'
+        run: pytest tests/ -q

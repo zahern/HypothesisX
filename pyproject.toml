@@ -131,6 +131,11 @@ Documentation = "https://pypi.org/project/SearchLibrium/"
 [project.scripts]
 realpython = "SearchLibrium.__main__:main"
 
+[tool.pytest.ini_options]
+# src/ holds the package plus standalone verification scripts, so bare
+# ``pytest`` must not collect them; tests/ is the suite.
+testpaths = ["tests"]
+
 [tool.bumpver]
 current_version = "0.0.276"
 version_pattern = "MAJOR.MINOR.PATCH"
