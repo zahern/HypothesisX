@@ -38,13 +38,13 @@ except Exception as _e:  # pragma: no cover - numba simply absent
     _NUMBA_OK = False
     _NUMBA_ERR = _e
 
-    def njit(*a, **k):
-        def _deco(f):
-            return f
-        return _deco if a and callable(a[0]) is False else a[0]
+    def njit(*args, **kwargs):
+        """No-op stand-in for ``@njit`` and ``@njit(...)`` both."""
+        if args and callable(args[0]):
+            return args[0]
+        return lambda func: func
 
-    def prange(*a):
-        return range(*a)
+    prange = range
 
 
 # Distribution codes (mirror the JAX transform block; anything else behaves
@@ -68,7 +68,7 @@ def encode_distributions(rvdist_names):
 @njit(cache=True)
 def _negloglik_nb(betas, X, y, panel, draws,
                   fx_cols, rv_cols, Kf, Kr, Kchol, Kbw,
-                  dcodes, corr_len, reg, sd_pen):
+                  dcodes, corr_len, corr_local, indep_local, reg, sd_pen):
     """Simulated panel negative log-likelihood. Mirrors _jax_mxl_negloglik."""
     N = X.shape[0]
     P = X.shape[1]
@@ -76,16 +76,19 @@ def _negloglik_nb(betas, X, y, panel, draws,
     R = draws.shape[2]
 
     # ---- build cholesky matrix (Kr, Kr) ----
+    # Positional correlation layout: correlated columns need not be first
+    # (base-name keys expand to several design columns; partial sets move).
     chol = np.zeros((Kr, Kr))
     idx = 0
-    for r in range(corr_len):
-        for c in range(r + 1):
-            chol[r, c] = betas[Kf + Kr + idx]
+    for i in range(corr_local.shape[0]):
+        rv = int(corr_local[i])
+        for c in range(i + 1):
+            chol[rv, int(corr_local[c])] = betas[Kf + Kr + idx]
             idx += 1
-    for k in range(Kbw):
-        dp = corr_len + k
+    for k in range(indep_local.shape[0]):
+        rv = int(indep_local[k])
         w = betas[Kf + Kr + Kchol + k]
-        chol[dp, dp] = w if w >= 0.0 else -w
+        chol[rv, rv] = w if w >= 0.0 else -w
 
     Br = np.empty((Kr, R))
     U = np.empty(J)
@@ -95,6 +98,8 @@ def _negloglik_nb(betas, X, y, panel, draws,
         for k in range(Kr):
             mb = betas[Kf + k]
             dc = dcodes[k]
+            # Uniform ('u', dc == 4) needs no extra transform: draws are
+            # already U(-1, 1) and NumPy keeps the full Cholesky combination.
             for r in range(R):
                 v = mb
                 for q in range(Kr):
@@ -162,12 +167,13 @@ def _negloglik_nb(betas, X, y, panel, draws,
 @njit(cache=True, parallel=True)
 def _negloglik_and_grad_nb(betas, X, y, panel, draws,
                            fx_cols, rv_cols, Kf, Kr, Kchol, Kbw,
-                           dcodes, corr_len, reg, sd_pen, grad_out):
+                           dcodes, corr_len, corr_local, indep_local,
+                           reg, sd_pen, grad_out):
     """Value + central-difference gradient. ``prange`` over parameters."""
     K = betas.shape[0]
     f0 = _negloglik_nb(betas, X, y, panel, draws,
                        fx_cols, rv_cols, Kf, Kr, Kchol, Kbw,
-                       dcodes, corr_len, reg, sd_pen)
+                       dcodes, corr_len, corr_local, indep_local, reg, sd_pen)
     for k in prange(K):
         h = 1e-6 * (1.0 + (betas[k] if betas[k] >= 0.0 else -betas[k]))
         bp = betas.copy()
@@ -176,10 +182,10 @@ def _negloglik_and_grad_nb(betas, X, y, panel, draws,
         bm[k] -= h
         fp = _negloglik_nb(bp, X, y, panel, draws,
                            fx_cols, rv_cols, Kf, Kr, Kchol, Kbw,
-                           dcodes, corr_len, reg, sd_pen)
+                           dcodes, corr_len, corr_local, indep_local, reg, sd_pen)
         fm = _negloglik_nb(bm, X, y, panel, draws,
                            fx_cols, rv_cols, Kf, Kr, Kchol, Kbw,
-                           dcodes, corr_len, reg, sd_pen)
+                           dcodes, corr_len, corr_local, indep_local, reg, sd_pen)
         grad_out[k] = (fp - fm) / (2.0 * h)
     return f0
 
@@ -227,6 +233,14 @@ def make_numba_minimiser(model):
         Kchol = int(model.Kchol)
         Kbw = int(model.Kbw)
         corr_len = int(model.correlationLength)
+        corr_local = np.ascontiguousarray(
+            np.asarray(getattr(model, 'rv_corr_local', []) or [], dtype=np.int64))
+        indep_local = np.ascontiguousarray(
+            np.asarray(getattr(model, 'rv_indep_local', []) or [], dtype=np.int64))
+        if (corr_local.size != corr_len or indep_local.size != Kbw
+                or sorted(corr_local.tolist() + indep_local.tolist())
+                != list(range(Kr))):
+            return None
         if Kr <= 0:
             return None  # plain MNL: numpy path is already fast
         if int(getattr(model, 'Kftrans', 0) or 0) > 0:
@@ -316,7 +330,8 @@ def make_numba_minimiser(model):
             b = np.ascontiguousarray(np.asarray(b, dtype=np.float64))
             f = _negloglik_and_grad_nb(
                 b, X, y, panel, draws, fx_cols, rv_cols,
-                Kf, Kr, Kchol, Kbw, dcodes, corr_len, reg, sdp, grad)
+                Kf, Kr, Kchol, Kbw, dcodes, corr_len,
+                corr_local, indep_local, reg, sdp, grad)
             return float(f), grad.copy()
 
         # Mirror the JAX path's optimizer dynamics: use the incoming method

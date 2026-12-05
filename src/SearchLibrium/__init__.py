@@ -129,10 +129,10 @@ def _import_relative(module_name, names, fallback_globals=None):
     cause, because that name can never resolve once installed as a package.
     """
     last_err = None
-    candidates = []
-    if __package__:
-        candidates.append(f"{__package__}.{module_name}")
-    candidates.append(module_name)
+    # Only one candidate: a bare name can only resolve when this file runs as a
+    # loose script, and trying it after a failed package-relative import would
+    # report "No module named '<module>'" instead of the real error.
+    candidates = [f"{__package__}.{module_name}"] if __package__ else [module_name]
     for target in candidates:
         try:
             mod = _importlib.import_module(target)

@@ -26,13 +26,13 @@ try:
 except Exception:  # pragma: no cover - numba simply absent
     _NUMBA_OK = False
 
-    def njit(*a, **k):
-        def _deco(f):
-            return f
-        return _deco if a and callable(a[0]) is False else a[0]
+    def njit(*args, **kwargs):
+        """No-op stand-in for ``@njit`` and ``@njit(...)`` both."""
+        if args and callable(args[0]):
+            return args[0]
+        return lambda func: func
 
-    def prange(*a):
-        return range(*a)
+    prange = range
 
 
 def _softplus_py(z):

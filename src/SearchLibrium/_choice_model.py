@@ -77,7 +77,7 @@ preferences (e.g., brand reputation).
 ''' LIBRARIES                                                  '''
 ''' ---------------------------------------------------------- '''
 import warnings
-from abc import ABC #, abstractmethod
+from abc import ABC, abstractmethod
 from time import time
 import numpy as np
 import pandas as pd
@@ -320,9 +320,13 @@ class DiscreteChoiceModel(ABC):
     ''' ---------------------------------------------------------- '''
     ''' Function. Virtual                                          '''
     ''' ---------------------------------------------------------- '''
-    #@abstractmethod
-    def fit(self): # {
-        pass
+    @abstractmethod
+    def fit(self, *args, **kwargs): # {
+        """Estimate the model. Every concrete subclass must implement this."""
+        raise NotImplementedError(
+            f"{type(self).__name__}.fit() is not implemented; concrete "
+            "DiscreteChoiceModel subclasses must override fit()."
+        )
     # }
 
     @staticmethod
@@ -386,6 +390,28 @@ class DiscreteChoiceModel(ABC):
     ''' ---------------------------------------------------------- '''
     ''' Function. Initialise member variables                      '''
     ''' ---------------------------------------------------------- '''
+    def _validate_correlated_vars(self, randvars, transvars):
+        """Refuse correlated Box-Cox/transformed random coefficients.
+
+        Correlation across the transformed random block is not implemented;
+        estimating it as if independent would silently change the model.
+        ``randvars`` may be the raw randvars mapping/list or a set of random
+        names; ``transvars`` is any iterable of transformed variable names.
+        """
+        if not getattr(self, 'correlated_vars', False):
+            return
+        rand_keys = set(() if randvars is None else randvars)
+        rand_trans = sorted(str(v) for v in (() if transvars is None else transvars)
+                            if v in rand_keys)
+        if rand_trans:
+            raise ValueError(
+                "correlated_vars cannot be combined with Box-Cox/"
+                "transformed random coefficients ({}); models that mix "
+                "correlated random coefficients with transformed random "
+                "coefficients are not supported. Remove them from transvars "
+                "or disable correlated_vars."
+                .format(", ".join(rand_trans)))
+
     def pre_process(self, alts, varnames, isvars, transvars, base_alt, fit_intercept, transformation,
                 maxiter = 2000, panels=None, correlated_vars=None, randvars=None):
     # {
@@ -416,7 +442,15 @@ class DiscreteChoiceModel(ABC):
 
         self.transformation = transformation
         self.base_alt = self.alts[0] if base_alt is None else base_alt
+        # Correlation membership is by design column: a base random-variable
+        # name expands to every column it generates (e.g. isvar 'alone' ->
+        # 'alone.bike'/'alone.micro'), resolved in setup_design_matrix. Accept
+        # tuple/set consistently with list so the layout cannot half-apply.
+        if isinstance(correlated_vars, (tuple, set)):
+            correlated_vars = list(correlated_vars)
         self.correlated_vars = False if correlated_vars is None else correlated_vars
+
+        self._validate_correlated_vars(randvars, transvars)
         self.maxiter = maxiter
 
         # Assign panels to self.panels if self.panels attribute does not exist
@@ -773,7 +807,7 @@ class DiscreteChoiceModel(ABC):
         self.varnames = np.array(varnames, dtype="<U64")
         lst = self.varnames.tolist()
         #print(lst)
-        ispos = [lst.index(str) for str in self.isvars if str in lst]  # Position of IS vars
+        ispos = [lst.index(nm) for nm in self.isvars if nm in lst]  # Position of IS vars
         #print('is pos is ', ispos)
         #print('and X is', X)
         ispos_old = [self.varnames.tolist().index(i) for i in self.isvars]  # Position of IS va
@@ -828,20 +862,20 @@ class DiscreteChoiceModel(ABC):
         self.S = S
 
         lst = self.varnames.tolist()
-        self.ispos = [lst.index(str) for str in self.isvars if str in lst]  # Position of isvars in varnames
-        self.aspos = [lst.index(str) for str in asvars_construct_matrix if str in lst]  # Position of asvars in varnames
-        randpos = [lst.index(str) for str in randvars if str in lst]  # Position of randvars
-        randtranspos = [lst.index(str) for str in randtransvars if str in lst]  # bc transformed variables with random coeffs
-        fixedtranspos = [lst.index(str) for str in fixedtransvars if str in lst]  # bc transformed variables with fixed coeffs
+        self.ispos = [lst.index(nm) for nm in self.isvars if nm in lst]  # Position of isvars in varnames
+        self.aspos = [lst.index(nm) for nm in asvars_construct_matrix if nm in lst]  # Position of asvars in varnames
+        randpos = [lst.index(nm) for nm in randvars if nm in lst]  # Position of randvars
+        randtranspos = [lst.index(nm) for nm in randtransvars if nm in lst]  # bc transformed variables with random coeffs
+        fixedtranspos = [lst.index(nm) for nm in fixedtransvars if nm in lst]  # bc transformed variables with fixed coeffs
 
         self.correlationpos = []
         if randvars:
-            self.correlationpos = [lst.index(str) for str in self.varnames if str in self.randvars]  # Position of correlated variables within randvars
+            self.correlationpos = [lst.index(nm) for nm in self.varnames if nm in self.randvars]  # Position of correlated variables within randvars
 
         if (isinstance(self.correlated_vars, list)):
         #{
-            self.correlationpos = [lst.index(str) for str in self.varnames if str in self.correlated_vars]
-            self.uncorrelatedpos = [lst.index(str) for str in self.varnames if str not in self.correlated_vars]
+            self.correlationpos = [lst.index(nm) for nm in self.varnames if nm in self.correlated_vars]
+            self.uncorrelatedpos = [lst.index(nm) for nm in self.varnames if nm not in self.correlated_vars]
         #}
 
         self.Kf = sum(self.fxidx)           # Set number of fixed coeffs from idx
@@ -977,8 +1011,8 @@ class DiscreteChoiceModel(ABC):
 
         if (isinstance(self.correlated_vars, list)):  # if not all r.v.s correlated
         # {
-            sd_uncorrelated_pos = [lst.index(str) for str in self.varnames
-                    if str not in self.correlated_vars and str in randvars]
+            sd_uncorrelated_pos = [lst.index(nm) for nm in self.varnames
+                    if nm not in self.correlated_vars and nm in randvars]
             br_w_names = np.char.add("sd.", self.varnames[sd_uncorrelated_pos])
         # }
 
@@ -1035,6 +1069,24 @@ class DiscreteChoiceModel(ABC):
                
 
 
+    def _corr_membership(self, names):
+        """Flags marking which design columns are in ``correlated_vars``.
+
+        Membership follows the expanded design columns: a base random-variable
+        name such as ``'alone'`` covers every column generated for it
+        (``'alone.bike'``, ``'alone.micro'``), and an expanded column name can
+        be listed directly. This is the single membership rule used by the
+        setup bookkeeping and the heterogeneity tracker.
+        """
+        corr = getattr(self, 'correlated_vars', False)
+        if corr is True:
+            return [True] * len(names)
+        if isinstance(corr, (list, tuple, set)):
+            keys = {str(x) for x in corr}
+            return [str(n) in keys or str(n).rsplit('.', 1)[0] in keys
+                    for n in names]
+        return [False] * len(names)
+
     def setup_design_matrix(self, X):
         """Setups and reshapes input data after adding isvars and intercept.
 
@@ -1042,6 +1094,14 @@ class DiscreteChoiceModel(ABC):
         converting the isvars to a dummy representation that removes the base
         alternative.
         """
+        # Lower-level entry point: enforce the same policy when called without
+        # pre_process (the public setup() already validated).
+        _rv = getattr(self, 'randvars', None)
+        _rvt = getattr(self, 'randtransvars', None)
+        _tv = getattr(self, 'transvars', None)
+        self._validate_correlated_vars(
+            set(() if _rv is None else _rv) | set(() if _rvt is None else _rvt),
+            set(() if _rvt is None else _rvt) | set(() if _tv is None else _tv))
 
         J = getattr(self, 'J', len(self.alts))
         #print(X)
@@ -1074,7 +1134,7 @@ class DiscreteChoiceModel(ABC):
 
         lst = lst.tolist()
 
-        ispos = [lst.index(str) for str in self.isvars if str in lst]  # Position of IS vars
+        ispos = [lst.index(nm) for nm in self.isvars if nm in lst]  # Position of IS vars
         #print(ispos)
         #ispos = [self.varnames.tolist().index(i) for i in self.isvars]  # Position of IS vars
 
@@ -1186,13 +1246,13 @@ class DiscreteChoiceModel(ABC):
         self.correlationpos = []
         self.uncorrelatedpos = []
         if randvars:
-            self.correlationpos = [lst.index(str) for str in self.varnames if
-                                   str in self.randvars]  # Position of correlated variables within randvars
+            self.correlationpos = [lst.index(nm) for nm in self.varnames if
+                                   nm in self.randvars]  # Position of correlated variables within randvars
 
         if (isinstance(self.correlated_vars, list)):
             # {
-            self.correlationpos = [lst.index(str) for str in self.varnames if str in self.correlated_vars]
-            self.uncorrelatedpos = [lst.index(str) for str in self.varnames if str not in self.correlated_vars and str in randvars]
+            self.correlationpos = [lst.index(nm) for nm in self.varnames if nm in self.correlated_vars]
+            self.uncorrelatedpos = [lst.index(nm) for nm in self.varnames if nm not in self.correlated_vars and nm in randvars]
         # }
 
         self.Kf = sum(self.fxidx)  # set number of fixed coeffs from idx
@@ -1208,9 +1268,42 @@ class DiscreteChoiceModel(ABC):
         self.Kbw = self.Kr
 
         # set up length of betas required to estimate correlation and/or
-        # random variable standard deviations, useful for cholesky matrix
-        if (self.correlated_vars):
-            if (isinstance(self.correlated_vars, list)):
+        # random variable standard deviations, useful for cholesky matrix.
+        # Random coefficients are counted on the EXPANDED design columns
+        # (rvidx), so the correlation set must be resolved against those same
+        # columns. A base-name key such as randvars={"alone": "n"} on an
+        # individual-specific variable expands into alone.<alt> columns, and
+        # every expanded column belongs to the same correlation set.
+        _nonbase_alts = [j for j in self.alts if j != self.base_alt]
+        _isvar_cols = ["{}.{}".format(iv, j) for iv in isvars
+                       for j in _nonbase_alts]
+        _asvar_cols = [str(v) for v in asvars_construct_matrix]
+        if len(self.isvars) and _asvar_cols:
+            _design_names = _isvar_cols + _asvar_cols
+        elif _asvar_cols:
+            _design_names = _asvar_cols
+        elif len(self.isvars):
+            _design_names = _isvar_cols
+        else:
+            _design_names = [str(v) for v in self.varnames]
+
+        self.rv_corr_local = []
+        self.rv_indep_local = list(range(self.Kr))
+        self.corr_varnames = None
+        _rmask = np.asarray(getattr(self, 'rvidx', []), dtype=bool)
+        if self.correlated_vars and _rmask.size == len(_design_names):
+            _rand_names = [n for n, m in zip(_design_names, _rmask) if m]
+            _flags = self._corr_membership(_rand_names)
+            self.correlationLength = int(sum(_flags))
+            self.Kchol = self.correlationLength * (self.correlationLength + 1) // 2
+            self.Kbw = len(_rand_names) - self.correlationLength
+            self.rv_corr_local = [i for i, f in enumerate(_flags) if f]
+            self.rv_indep_local = [i for i, f in enumerate(_flags) if not f]
+            self.corr_varnames = [n for n, f in zip(_rand_names, _flags) if f]
+        elif self.correlated_vars:
+            # Legacy fallback for specs whose design columns do not line up
+            # with rvidx (e.g. transformed random variables).
+            if isinstance(self.correlated_vars, list):
                 nb_corvars = len([v for v in self.correlated_vars if v in randvars])
                 self.correlationLength = nb_corvars
                 self.Kbw = self.Kr - nb_corvars
@@ -1220,6 +1313,8 @@ class DiscreteChoiceModel(ABC):
                 self.Kbw = 0
                 nb_randvars = len(self.randvars)
                 self.Kchol = int((nb_randvars * (nb_randvars + 1)) / 2)
+            self.rv_corr_local = list(range(self.correlationLength))
+            self.rv_indep_local = list(range(self.correlationLength, self.Kr))
 
 
         # Create design matrix
@@ -1293,9 +1388,17 @@ class DiscreteChoiceModel(ABC):
                         (x not in fixedtransvars) and (x not in randtransvars)]
 
 
-        chol = ["chol." + self.varnames[self.correlationpos[i]] + "." +
-                self.varnames[self.correlationpos[j]] for i
-                in range(self.correlationLength) for j in range(i + 1)]
+        # Correlated design-column names: an expanded random isvar has no
+        # compact varname, so prefer the names captured during setup.
+        _corr_pos = list(getattr(self, 'correlationpos', []) or [])
+        if self.correlationLength and len(_corr_pos) >= self.correlationLength:
+            _chol_names = [str(self.varnames[p])
+                           for p in _corr_pos[:self.correlationLength]]
+        else:
+            _chol_names = [str(n) for n in
+                           (getattr(self, 'corr_varnames', None) or [])]
+        chol = ["chol.{}.{}".format(_chol_names[i], _chol_names[j])
+                for i in range(len(_chol_names)) for j in range(i + 1)]
 
         br_w_names = []
 
@@ -1309,8 +1412,8 @@ class DiscreteChoiceModel(ABC):
 
 
             names_for_p = self.varnames
-            sd_uncorrelated_pos = [lst.index(str) for str in names_for_p
-                                   if str not in self.correlated_vars and str in randvars]
+            sd_uncorrelated_pos = [lst.index(nm) for nm in names_for_p
+                                   if nm not in self.correlated_vars and nm in randvars]
             br_w_names = np.char.add("sd.", names_for_p[sd_uncorrelated_pos])
         # }
 
@@ -1339,16 +1442,15 @@ class DiscreteChoiceModel(ABC):
         # When any isvar is random, its (J-1) alternative-specific columns move
         # from the fixed block (Bf) to the random-mean block (Br_b), so the
         # coefficient-name vector must follow the beta layout
-        # [fixed | random-mean | sd] in expanded design-column order rather than
-        # the compact isvar-name order used by the legacy path below. This branch
-        # covers the uncorrelated, untransformed case; correlated/Box-Cox models
-        # keep the original construction.
+        # [fixed | random-mean | chol | sd] in expanded design-column order
+        # rather than the compact isvar-name order used by the legacy path.
+        # Correlated sets are resolved against the same expanded columns.
         _rk_simple = set(str(k) for k in self.randvars)
         has_rand_isvar = any(
             (str(iv) in _rk_simple) or any(k.startswith(str(iv) + ".") for k in _rk_simple)
             for iv in isvars)
-        simple_case = (has_rand_isvar and not self.correlated_vars
-                       and len(fixedtransvars) == 0 and len(randtransvars) == 0)
+        simple_case = (has_rand_isvar and len(fixedtransvars) == 0
+                       and len(randtransvars) == 0)
         if simple_case:
             isvar_block_names = ["{}.{}".format(isvar, j)
                                  for isvar in isvars for j in self.alts
@@ -1359,8 +1461,27 @@ class DiscreteChoiceModel(ABC):
             rvidx = np.asarray(self.rvidx, dtype=bool)
             fixed_names = [col_names[i] for i in range(len(col_names)) if fxidx[i]]
             rand_mean_names = [col_names[i] for i in range(len(col_names)) if rvidx[i]]
-            sd_names = ["sd." + col_names[i] for i in range(len(col_names)) if rvidx[i]]
-            names = np.array(fixed_names + rand_mean_names + sd_names, dtype="<U64")
+            # A base-name random key expands to several design columns; all of
+            # them belong to the correlation set. Resolve the set against the
+            # expanded names and lay the names out in beta order:
+            # [fixed | random means | chol | sd].
+            _corr_flags = self._corr_membership(rand_mean_names)
+            corr_names = [str(n) for n, flag in zip(rand_mean_names, _corr_flags)
+                          if flag]
+            indep_names = [str(n) for n, flag in zip(rand_mean_names, _corr_flags)
+                           if not flag]
+            self.correlationLength = len(corr_names)
+            self.Kchol = self.correlationLength * (self.correlationLength + 1) // 2
+            self.Kbw = len(indep_names)
+            self.rv_corr_local = [i for i, flag in enumerate(_corr_flags) if flag]
+            self.rv_indep_local = [i for i, flag in enumerate(_corr_flags)
+                                   if not flag]
+            self.corr_varnames = corr_names or None
+            chol_names = ["chol.{}.{}".format(corr_names[i], corr_names[j])
+                          for i in range(len(corr_names)) for j in range(i + 1)]
+            sd_names = ["sd." + n for n in indep_names]
+            names = np.array(fixed_names + rand_mean_names + chol_names + sd_names,
+                             dtype="<U64")
             # Align the random-coefficient distribution list with the expanded
             # random columns (one entry per random column, in design order) so
             # that each alternative-specific random coefficient's Halton draws
@@ -1981,17 +2102,23 @@ class DiscreteChoiceModel(ABC):
 
         # ── Correlation Matrix ───────────────────────────────────────────────
         corr_mat = getattr(self, 'corr_mat', None)
-        corr_pos = getattr(self, 'correlationpos', [])
+        corr_names = getattr(self, 'corr_varnames', None)
+        if not corr_names:
+            corr_names = [str(self.varnames[p_])
+                          for p_ in getattr(self, 'correlationpos', [])]
+        corr_names = [str(n) for n in corr_names]
+        corr_idx = [int(i) for i in (getattr(self, 'rv_corr_local', None) or [])]
+        if len(corr_idx) != len(corr_names):
+            corr_idx = list(range(len(corr_names)))
         has_correlation = (
             corr_mat is not None and
-            len(corr_pos) >= 2 and
+            len(corr_names) >= 2 and
             getattr(self, 'Kchol', 0) > 0 and
             getattr(self, 'correlationLength', 0) >= 2 )
         
         if has_correlation:
             section("CORRELATION MATRIX")
             p(LINE)
-            corr_names = [str(self.varnames[p_]) for p_ in corr_pos]
             K = len(corr_names)
 
             sig_map_corr = {0.001: " (***)", 0.01: " (**)", 0.05: " (*)", 0.1: " (.)", 1.01: " (-)"}
@@ -2009,7 +2136,7 @@ class DiscreteChoiceModel(ABC):
                 row_str = f"  {corr_names[i]:<14}"
                 for j in range(K):
                     if j < i:
-                        val = corr_mat[i, j]
+                        val = corr_mat[corr_idx[i], corr_idx[j]]
                         pv  = chol_pval.get((i, j), 1.0)
                         sigc = next(s for thr, s in sig_map_corr.items() if pv < thr)
                         row_str += f"{val:>8.3f}{sigc:<6}"

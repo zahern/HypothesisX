@@ -110,7 +110,6 @@ class model(Enum):
     mixed_logit = 'mixed_logit'
     random_regret = 'random_regret'
     ordered_logit = 'ordered_logit'
-    ordered_probit = 'ordered_probit'
     nested_logit = 'nested_logit'
 
 # }
@@ -126,7 +125,6 @@ class ModelRegistry:
             'random_regret',
             'mixed_random_regret',
             'ordered_logit',
-            'ordered_probit',
             'exploded_logit',
             'mixed_exploded_logit',
             'nested_logit',
@@ -169,7 +167,6 @@ class Model(Enum):
     random_regret = 'random_regret'
     mixed_random_regret = 'mixed_random_regret'
     ordered_logit = 'ordered_logit'
-    ordered_probit = 'ordered_probit'
     nested_logit = 'nested_logit'
 
 
@@ -813,11 +810,24 @@ class Parameters:
         align_random_distributions=True, *args, **kwargs):
 
         
+        potential = ModelRegistry().get_models()
         if models is None:
-            self.models_avail = ModelRegistry().get_models()
+            self.models_avail = potential
         else:
-            potential = ModelRegistry().get_models()
-            self.models_avail =  [model for model in models if model in potential]
+            requested = [models] if isinstance(models, str) else list(models)
+            requested = [getattr(name, 'value', name) for name in requested]
+            unsupported = [name for name in requested if name not in potential]
+            if unsupported:
+                raise ValueError(
+                    f"Unsupported model(s) requested: {unsupported}. "
+                    f"Supported models are: {potential}."
+                )
+            if not requested:
+                raise ValueError(
+                    "models must name at least one supported model; "
+                    f"supported models are: {potential}"
+                )
+            self.models_avail = requested
 
         logging.info('Gradient and Hessian, Inspection, TODO Appy options for all models')
         self.grad = grad
@@ -2324,7 +2334,7 @@ class Search():
             candidate_models = [m for m in candidate_models if m != "larch_nested"]
 
         if not self.param.choice_set or len(self.param.choice_set) <= 2:
-            candidate_models = [m for m in candidate_models if m not in {"ordered_logit", "ordered_probit"}]
+            candidate_models = [m for m in candidate_models if m not in {"ordered_logit"}]
 
         return candidate_models or list(self.param.avail_models)
 
@@ -6967,6 +6977,16 @@ class Search():
             return self.evaluate_lc(sol)
 
         model_n = sol.get('model_n', '')
+
+        if model_n == 'ordered_probit':
+            # Not in the registry, but a warm start or hand-built Solution can
+            # still carry the name; refuse instead of falling through to MNL.
+            raise NotImplementedError(
+                "ordered_probit has no estimator in this package; fitting it "
+                "would silently return an MNL. Use 'ordered_logit' for ordinal "
+                "outcomes, or fit ZeroInflatedOrderedProbit / "
+                "MultinomialProbit directly."
+            )
 
         # ── Pre-fit collinearity / prerequisite check ────────────────
         as_vars  = sol.get('asvars',   [])

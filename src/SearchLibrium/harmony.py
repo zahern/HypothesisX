@@ -34,7 +34,17 @@ met (e.g., a satisfactory solution is found).
 ''' LIBRARIES                                                  '''
 ''' ---------------------------------------------------------- '''
 #from search import*
-import matplotlib.pyplot as plt
+try:
+    import matplotlib.pyplot as plt
+except ImportError:  # plotting is optional; only the harmony plot helpers need it
+    class _MissingPyplot:
+        def __getattr__(self, name):
+            raise ImportError(
+                "matplotlib is required for Harmony Search plots; "
+                "install it with `pip install matplotlib`."
+            )
+
+    plt = _MissingPyplot()
 import datetime
 import math
 import pandas as pd

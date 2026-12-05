@@ -785,7 +785,8 @@ def infer_data_roles(
         raise ValueError(
             "This assistant currently builds the long-format choice workflow. "
             "For count/ordinal responses use SearchLibrium's ordered_logit / "
-            "ordered_probit or MDCEV modules directly, or provide a long-format "
+            "zero_inflated_ordered_probit or MDCEV modules directly, or provide "
+            "a long-format "
             "choice frame.")
 
     if alt is None:
@@ -970,8 +971,7 @@ class Issue:
 _SUPPORTED_MODELS = [
     "multinomial", "mixed_logit", "mixed_logit_gse", "random_regret",
     "mixed_random_regret", "nested_logit", "mixed_nested", "ordered_logit",
-    "ordered_probit", "larch_mnl", "larch_nested", "larch_mixed",
-    "larch_latent_class",
+    "larch_mnl", "larch_nested", "larch_mixed", "larch_latent_class",
 ]
 
 

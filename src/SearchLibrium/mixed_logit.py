@@ -290,6 +290,14 @@ class MixedLogit(DiscreteChoiceModel):
               gtol=1e-6, return_hess=True, return_grad=True, method="slsqp",
               save_fitted_params=True, mnl_init=True, fixed_thetas=None,
               l1_penalty=0.1, l2_penalty=0.5):
+        """Set up the legacy mixed logit model.
+
+        Notes
+        -----
+        Models that mix correlated random coefficients with Box-Cox/
+        transformed random coefficients are not supported and raise
+        ``ValueError`` at setup.
+        """
     # {
         
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -183,7 +183,8 @@ class MixedLogitGSE(MixedLogit):
                 gamma_rnd = gamma_mu[None, :]
             Br = Br + gamma_rnd[:, :, None] * gradient_scores[:, :, None]
 
-        # Distribution transforms
+        # Distribution transforms. Uniform ('u') is intentionally absent:
+        # draws are already U(-1, 1) and keep the Cholesky combination.
         for k, dist in enumerate(rvdist_names):
             if dist == "ln":
                 Br = Br.at[:, k, :].set(jnp.exp(Br[:, k, :]))

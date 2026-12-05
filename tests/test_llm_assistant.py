@@ -99,7 +99,9 @@ def test_run_and_diagnose(csv_path, tmp_path):
     exp = ExperimentAssistant(
         data=csv_path, response="chosen",
         config=LLMConfig(provider="offline"))
-    plan = exp.plan(answers={"p_val": 0.25, "models": ["multinomial"]})
+    # allow_random=False keeps the SA's 20 warm-up fits on MNL (~7s, not 20min).
+    plan = exp.plan(answers={"p_val": 0.25, "models": ["multinomial"],
+                             "allow_random": False})
     sol = exp.run(plan, ctrl=(30, 0.1, 3, 2),
                   output_dir=tmp_path / "runs")
     assert sol is not None
