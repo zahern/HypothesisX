@@ -64,10 +64,10 @@ These could become first-class Parameters options (e.g.
 Push `main` and re-run jobs to pick these up
 (`job_mode_choice_search.pbs` force-reinstalls from git at start).
 
-## 4. MNL availability path returns zero standard errors — fixed, awaiting merge
+## 4. MNL availability path returns zero standard errors — fixed and merged
 
 **Status:** fixed in PR #9 (`copilot/fix-mnl-covariance-estimation`), merged
-up to `main` and CI-green on 3.10/3.11/3.12 on 2026-12-07.  The JAX path now
+to `main` as `7db50f9` on 2026-12-07 after CI went green on 3.10/3.11/3.12.  The JAX path now
 builds the observed-information inverse at the optimum with a central
 finite-difference fallback and reports `covariance_status` /
 `covariance_message` separately from convergence; probabilities normalise
@@ -135,9 +135,9 @@ Done 2026-12-07:
   `scripts/debug/Mode_Activity_Nested.py` (a QUT OneDrive path on a former
   machine) to `<repo>/data/DATA_SYNTHE_ASC.csv`.
 
+- the moved `scripts/debug/test_*.py` files are now `check_*.py`, so a pytest
+  run pointed at that directory collects nothing.
+
 Still open:
 
-- The moved `scripts/debug/test_*.py` files would be collected as tests if
-  that directory is ever added to a pytest run; rename them (e.g. `check_*`)
-  when they are next touched.
 - `benchmarks/` and root-level `data/` were left untouched (out of scope).

@@ -1,5 +1,5 @@
 """
-test_mario_searches.py
+check_mario_searches.py
 ======================
 SA-family searches on the Berlin cycling and Electricity plan-choice datasets,
 replicating the intent of the mario_test_scrips/BERLIN.py and ELECTRICITY.py
@@ -8,17 +8,17 @@ reference scripts.
 Usage examples
 --------------
 # Full production run (both datasets, SA, 1000-step schedule):
-python test_mario_searches.py
+python check_mario_searches.py
 
 # Fast smoke-test (SA+PBIL, Electricity only, tiny schedule):
-python test_mario_searches.py --dataset electricity --algo sapbil \
+python check_mario_searches.py --dataset electricity --algo sapbil \
     --max_temp_steps 2 --max_iter 3 --n_draws 50 --de_maxiter 3
 
 # BanditSA on Berlin with 5 replications:
-python test_mario_searches.py --dataset berlin --algo banditsa --runs 5
+python check_mario_searches.py --dataset berlin --algo banditsa --runs 5
 
 # Run both datasets sequentially with default SA:
-python test_mario_searches.py --dataset both
+python check_mario_searches.py --dataset both
 """
 
 import argparse
@@ -36,7 +36,7 @@ except ImportError:
     from SearchLibrium.call_meta import call_siman, call_banditsa, call_sapbil
 
 # ── Data directory ─────────────────────────────────────────────────────────
-# Script lives at:  src/SearchLibrium/test_mario_searches.py
+# Script lives at:  scripts/debug/check_mario_searches.py
 # Data lives at:    src/../data/  →  three levels up then into data/
 _DATA_DIR = Path(__file__).parent.parent.parent / "data"
 

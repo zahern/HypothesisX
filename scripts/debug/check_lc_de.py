@@ -1,5 +1,5 @@
 """
-test_lc_de.py
+check_lc_de.py
 =============
 Standalone test for LatentClassMixedLogit with continuous Differential
 Evolution (DE) warm-start of initial coefficients.
@@ -12,11 +12,11 @@ Usage
 -----
 Run from the SearchLibrium/ package directory:
 
-    python test_lc_de.py                    # all scenarios, Swiss Metro data
-    python test_lc_de.py --synthetic        # use a small synthetic dataset
-    python test_lc_de.py --max_classes 3    # search up to 3 classes
-    python test_lc_de.py --de_maxiter 5     # fast testing
-    python test_lc_de.py --no_de            # compare EM-only vs DE+EM
+    python check_lc_de.py                    # all scenarios, Swiss Metro data
+    python check_lc_de.py --synthetic        # use a small synthetic dataset
+    python check_lc_de.py --max_classes 3    # search up to 3 classes
+    python check_lc_de.py --de_maxiter 5     # fast testing
+    python check_lc_de.py --no_de            # compare EM-only vs DE+EM
 
 Arguments
 ---------

@@ -5,10 +5,10 @@ Both algorithms run on the Swiss Metro dataset (MNL, BIC objective).
 Results are printed side-by-side at the end.
 
 Usage (from the SearchLibrium/ package directory):
-    python test_sapbil_vs_banditsa.py
+    python check_sapbil_vs_banditsa.py
 
 Or with an explicit run count:
-    python test_sapbil_vs_banditsa.py --runs 3
+    python check_sapbil_vs_banditsa.py --runs 3
 """
 
 import argparse
