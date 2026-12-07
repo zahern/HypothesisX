@@ -1,0 +1,134 @@
+"""Masked MNL numerical checks against an independent SciPy likelihood.
+
+Float64 gradients use central differences (step 1e-5, atol 2e-6);
+fit comparisons allow 2e-4 for optimizer stopping differences.
+"""
+import logging
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from scipy.optimize import minimize
+from scipy.special import logsumexp
+
+from SearchLibrium.multinomial_logit import MultinomialLogit
+
+jax.config.update("jax_enable_x64", True)
+
+
+def _data(pattern, weighted=False):
+    rng = np.random.default_rng(42)
+    n, j = 400, 3
+    X = rng.normal(size=(n, j, 2))
+    avail = np.ones((n, j))
+    if pattern == "alternating":
+        avail[np.arange(n), np.arange(n) % j] = 0
+    elif pattern == "mixed":
+        avail[np.arange(0, n, 2), 2] = 0
+        avail[np.arange(1, n, 4), 0] = 0
+        avail[::7] = [1, 0, 0]
+    utility = X @ np.array([-0.8, 0.6])
+    chosen = np.argmax(np.where(avail, utility + rng.gumbel(size=(n, j)), -np.inf), axis=1)
+    y = np.eye(j)[chosen]
+    weights = np.repeat(rng.uniform(0.5, 1.5, n)[:, None], j, axis=1) if weighted else None
+    return X, y, avail, weights
+
+
+def _model(X, y, avail, weights=None, **kwargs):
+    n, j, k = X.shape
+    model = MultinomialLogit(_jax=True)
+    model.setup(X=X.reshape(-1, k), y=y.ravel(), varnames=["x1", "x2"],
+                alts=np.tile(np.arange(j), n), ids=np.repeat(np.arange(n), j),
+                avail=avail.ravel(), weights=None if weights is None else weights.ravel(),
+                isvars=[], transvars=[], fit_intercept=False,
+                l1_penalty=0, l2_penalty=0, ftol=1e-11, gtol=1e-8, **kwargs)
+    return model
+
+
+def _reference(b, X, y, avail, weights):
+    u = X @ b
+    logp = u - logsumexp(np.where(avail, u, -np.inf), axis=1)[:, None]
+    p = np.where(avail, np.exp(logp), 0)
+    w = np.ones(len(y)) if weights is None else weights[:, 0]
+    value = -np.sum(w * np.sum(y * logp, axis=1))
+    grad = np.einsum("n,nj,njk->k", w, p - y, X)
+    centered = X - np.einsum("nj,njk->nk", p, X)[:, None, :]
+    hess = np.einsum("n,nj,njk,njl->kl", w, p, centered, centered)
+    return value, grad, hess, p
+
+
+@pytest.mark.parametrize("pattern", ["all", "alternating", "mixed"])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_masked_mnl_against_scipy(pattern, weighted):
+    X, y, avail, weights = _data(pattern, weighted)
+    model = _model(X, y, avail, weights)
+    b = np.array([0.3, -0.2])
+    args = (jnp.asarray(model.X), jnp.asarray(model.y), jnp.asarray(model.avail),
+            jnp.asarray(model.fxidx), jnp.asarray(model.fxtransidx), model.Kf, model.Kftrans,
+            None if weights is None else jnp.asarray(model.weights))
+    objective = lambda beta: MultinomialLogit._jax_mnl_negloglik(beta, *args)
+    value, grad = jax.value_and_grad(objective)(jnp.asarray(b))
+    ref, ref_grad, _, _ = _reference(b, X, y, avail, weights)
+    finite_grad = np.array([(float(objective(b + np.eye(2)[i] * 1e-5))
+                             - float(objective(b - np.eye(2)[i] * 1e-5))) / 2e-5
+                            for i in range(2)])
+    np.testing.assert_allclose(value, ref, atol=1e-9)
+    np.testing.assert_allclose(grad, ref_grad, atol=1e-9)
+    np.testing.assert_allclose(grad, finite_grad, atol=2e-6)
+
+    reference = minimize(lambda beta: _reference(beta, X, y, avail, weights)[:2],
+                         np.zeros(2), jac=True, method="BFGS", tol=1e-10)
+    model.fit()
+    ll, _, hess, probabilities = _reference(model.coeff_est, X, y, avail, weights)
+    np.testing.assert_allclose(model.coeff_est, reference.x, atol=2e-4)
+    np.testing.assert_allclose(model.loglik, -ll, atol=1e-8)
+    np.testing.assert_allclose(model.Hinv, np.linalg.inv(hess), rtol=1e-8, atol=1e-10)
+    np.testing.assert_allclose(model.stderr, np.sqrt(np.diag(np.linalg.inv(hess))), rtol=1e-8)
+    np.testing.assert_allclose(model.cov_params(), model.Hinv)
+    np.testing.assert_allclose(model.ind_pred_prob, probabilities, atol=1e-12)
+    assert np.all(model.ind_pred_prob[avail == 0] == 0)
+    np.testing.assert_allclose(model.ind_pred_prob.sum(axis=1), 1, atol=1e-12)
+    assert model.covariance_status == "observed"
+    assert model.bic == pytest.approx(2 * ll + 2 * np.log(len(y)))
+
+
+def test_fallback_and_covariance_failure_leave_fit_and_bic_unchanged(monkeypatch, caplog):
+    X, y, avail, _ = _data("mixed")
+    normal = _model(X, y, avail)
+    normal.fit()
+    monkeypatch.setattr(jax, "hessian", lambda *args: (_ for _ in ()).throw(ValueError("forced")))
+    fallback = _model(X, y, avail)
+    fallback.fit()
+    assert fallback.covariance_status == "finite_difference"
+    np.testing.assert_allclose(fallback.Hinv, normal.Hinv, rtol=1e-7, atol=1e-9)
+    assert fallback.bic == pytest.approx(normal.bic)
+
+    X[:, :, 1] = X[:, :, 0]
+    singular = _model(X, y, avail)
+    with caplog.at_level(logging.WARNING):
+        singular.fit()
+    assert singular.covariance_status == "failed"
+    assert singular.converged
+    assert "covariance estimation failed" in caplog.text
+    assert singular.Hinv is None
+    assert singular.bic == pytest.approx(-2 * singular.loglik + 2 * np.log(len(y)))
+    assert np.all(singular.pvalues == 1)
+
+
+def test_return_hess_false_skips_covariance(monkeypatch):
+    X, y, avail, _ = _data("alternating")
+    monkeypatch.setattr(jax, "hessian", lambda *args: pytest.fail("Hessian should not be requested"))
+    model = _model(X, y, avail, return_hess=False)
+    model.fit()
+    assert model.covariance_status == "not_requested"
+    assert model.Hinv is None
+    with pytest.raises(ValueError, match="no covariance"):
+        model.cov_params()
+
+
+def test_invalid_availability_is_rejected():
+    X, y, avail, _ = _data("all")
+    avail[0] = 0
+    with pytest.raises(ValueError, match="Availability"):
+        _model(X, y, avail)

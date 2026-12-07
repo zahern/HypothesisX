@@ -85,6 +85,7 @@ to allow for more flexible choice behavior.
 
 
 import numpy as np
+import logging
 from scipy.optimize import minimize
 from typing import Callable, Tuple
 from scipy.optimize import OptimizeResult
@@ -199,6 +200,7 @@ class MultinomialLogit(DiscreteChoiceModel):
     def __init__(self, _jax = None): # {
         super(MultinomialLogit, self).__init__(_jax)  # Base class initialisations
         self.descr = "MNL"
+        self._pure_mnl_information_criteria = type(self) is MultinomialLogit
     # }
 
     ''' ---------------------------------------------------------- '''
@@ -209,15 +211,13 @@ class MultinomialLogit(DiscreteChoiceModel):
 
     def compute_hessian_inverse(self, grad):
     # {
-        H = np.dot(grad.T, grad)  # Compute dot product
-
-        # Remove zero values and handle NaNs:
-        H[np.logical_or(H == 0, np.isnan(H))] = min_val
-
-        # Scale elements if too big or small:
-        H = truncate(H, -max_val, max_val)
-
-        Hinv = np.linalg.pinv(H)
+        H = np.dot(grad.T, grad)  # Outer product of per-observation scores
+        if not np.all(np.isfinite(H)) or np.linalg.matrix_rank(H) < H.shape[0]:
+            return None
+        try:
+            Hinv = np.linalg.inv(H)
+        except np.linalg.LinAlgError:
+            return None
 
         ''' QUERY. IS THIS NECESSARY? WHY NOT CHOOSE ONE APPROACH? '''
         '''try:
@@ -372,6 +372,11 @@ class MultinomialLogit(DiscreteChoiceModel):
 
 
         self.y = self.y.reshape(-1, self.J)
+        if self.avail is not None:
+            if (not np.all(np.isin(self.avail, [0, 1]))
+                    or np.any(np.sum(self.avail, axis=1) == 0)
+                    or np.any((self.y > 0) & (self.avail == 0))):
+                raise ValueError("Availability must be binary, with a nonempty choice set and chosen alternatives available")
 
 
         self.obs_prob = np.mean(self.y, axis=0)  # Compute: obs_prob[j] = average(y[:,j])
@@ -569,11 +574,30 @@ class MultinomialLogit(DiscreteChoiceModel):
     ''' -------------------------------------------------------------------- '''
     def fit(self, **kwargs):
     # {
+        self.Hinv = None
         #this is grabbing the wrong X, I am going to try and supply this as an argument, it will only do this if kwargs is degined
         args = (kwargs.get('betas',self.betas), kwargs.get('X',self.X), self.y, self.weights, self.avail,
                 self.maxiter, self.ftol, self.gtol, self.jac)
         result = self.optimizer(*args)  # Unpack the tuple and apply the optimizer
         self._accept_stationary_point(result)
+        if self._pure_mnl_information_criteria:
+            if self.return_hess and not self._jax:
+                self.get_loglik_and_gradient(result['x'], self.X, self.y, self.weights, self.avail)
+                result['hess_inv'] = self.Hinv
+                result['covariance_status'] = 'opg' if self.Hinv is not None else 'failed'
+                result['covariance_message'] = 'Score outer product is singular or non-finite' if self.Hinv is None else ''
+            self.Hinv = result.get('hess_inv') if self.return_hess else None
+            result['hess_inv'] = self.Hinv
+            self.covariance_status = result.get('covariance_status', 'failed' if self.return_hess else 'not_requested')
+            self.covariance_message = result.get('covariance_message', '')
+            if self.covariance_status == 'failed':
+                logging.warning("MNL covariance estimation failed: %s", self.covariance_message)
+            p_fit = self.compute_probabilities(result['x'], self.X, self.avail)
+            chosen = np.sum(self.y * p_fit, axis=1)
+            logp = np.log(np.maximum(chosen, min_val))
+            if self.weights is not None:
+                logp = logp * self.weights[:, 0]
+            result['fun'] = -float(np.sum(logp))
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # Save predicted and observed probabilities to display in summary
@@ -652,9 +676,10 @@ class MultinomialLogit(DiscreteChoiceModel):
 
 
         XB = XB.reshape(self.N, self.J)
-        max_XB = np.max(XB, axis=1, keepdims=True)  # Max value per row
+        max_XB = np.max(np.where(avail > 0, XB, -np.inf) if avail is not None else XB, axis=1, keepdims=True)
+        max_XB = np.where(np.isfinite(max_XB), max_XB, 0)
         XB = XB - max_XB  # Subtract max value from each row
-        eXB = np.exp(XB)
+        eXB = np.exp(np.where(avail > 0, XB, -np.inf) if avail is not None else XB)
         if avail is not None:
             eXB = eXB*avail
 
@@ -1022,7 +1047,7 @@ class MultinomialLogit(DiscreteChoiceModel):
     # JAX-based MLE optimisation
     # ----------------------------------------------------------------
     @staticmethod
-    def _jax_mnl_negloglik(betas, X_jax, y_jax, avail_jax, fxidx, fxtransidx, Kf, Kftrans):
+    def _jax_mnl_negloglik(betas, X_jax, y_jax, avail_jax, fxidx, fxtransidx, Kf, Kftrans, weights_jax=None):
         """Pure-JAX negative log-likelihood for the MNL/conditional logit model.
 
         Parameters
@@ -1051,23 +1076,22 @@ class MultinomialLogit(DiscreteChoiceModel):
             B_t     = betas[Kf:Kf + Kftrans]
             lambdas = betas[Kf + Kftrans:]              # (Kftrans,)
             Xt_safe = jnp.clip(Xt, 1e-7, None)
+            safe_lambda = jnp.where(jnp.abs(lambdas) < 1e-7, 1.0, lambdas)
             Xt_bc   = jnp.where(
                 jnp.abs(lambdas) < 1e-7,
                 jnp.log(Xt_safe),
-                (jnp.power(Xt_safe, lambdas) - 1.0) / lambdas
+                jnp.expm1(safe_lambda * jnp.log(Xt_safe)) / safe_lambda
             )
             XB = XB + jnp.einsum('njk,k->nj', Xt_bc, B_t)
 
         # Numerical stability: subtract row-max before softmax
-        XB  = XB - jnp.max(XB, axis=1, keepdims=True)
-        eXB = jnp.exp(XB)
-        if avail_jax is not None:
-            eXB = eXB * avail_jax
-
-        p       = eXB / jnp.sum(eXB, axis=1, keepdims=True)
-        p       = jnp.clip(p, 1e-300, 1.0)
-        loglik  = jnp.sum(y_jax * jnp.log(p))
-        return -loglik
+        from jax.scipy.special import logsumexp
+        masked = jnp.where(avail_jax > 0, XB, -jnp.inf) if avail_jax is not None else XB
+        log_denom = logsumexp(masked, axis=1)
+        loglik = jnp.sum(y_jax * XB, axis=1) - log_denom
+        if weights_jax is not None:
+            loglik = loglik * weights_jax[:, 0]
+        return -jnp.sum(loglik)
 
     # ------------------------------------------------------------------
     # Per-shape JIT cache: avoids recompilation when the same (n_rows,
@@ -1120,7 +1144,7 @@ class MultinomialLogit(DiscreteChoiceModel):
         gc.collect()
 
     def optimize(self, betas, X, y, weights=None, avail=None):
-        """JAX-accelerated optimisation using value_and_grad + scipy BFGS.
+        """JAX-accelerated optimisation using value_and_grad and scipy.
 
         The exact Hessian of the negative log-likelihood is evaluated at the
         optimum with ``jax.hessian`` (autodiff) and attached to the returned
@@ -1128,66 +1152,91 @@ class MultinomialLogit(DiscreteChoiceModel):
         errors from the exact inverse-Hessian rather than the quasi-Newton
         (BFGS) approximation.
 
-        Falls back to the standard scipy path on import failure.
+        If the observed information cannot be inverted, a central finite
+        difference of the likelihood gradient is attempted. Singular or
+        non-positive information is reported as a covariance failure.
+        L1/L2 penalties affect fitting but are excluded from the covariance.
         """
         try:
             import jax
             import jax.numpy as jnp
             from scipy.optimize import minimize as sp_min
 
+            jax.config.update("jax_enable_x64", True)
             X_jax     = jnp.array(X,    dtype=jnp.float64)
             y_jax     = jnp.array(y,    dtype=jnp.float64)
             avail_jax = jnp.array(avail, dtype=jnp.float64) if avail is not None else None
+            weights_jax = jnp.array(weights, dtype=jnp.float64) if weights is not None else None
 
             fxidx       = jnp.array(self.fxidx,      dtype=bool)
             fxtransidx  = jnp.array(self.fxtransidx, dtype=bool)
             Kf, Kftrans = int(self.Kf), int(self.Kftrans)
-            _sref = weakref.ref(self)
-
-            def _fn(b, _X, _y, _av):
-                _self = _sref()
-                if _self is None:
-                    raise RuntimeError(
-                        "MultinomialLogit instance was garbage-collected "
-                        "while its compiled objective was still in use")
-                return _self._jax_mnl_negloglik(
-                    b, _X, _y, _av, fxidx, fxtransidx, Kf, Kftrans)
+            def _fn(b, _X, _y, _av, _weights):
+                return MultinomialLogit._jax_mnl_negloglik(
+                    b, _X, _y, _av, fxidx, fxtransidx, Kf, Kftrans, _weights)
 
             # ── per-shape JIT cache ────────────────────────────────
             # The data is passed as explicit arguments so JAX traces once per
             # shape and accepts any concrete array of matching shape at call
             # time.
-            _cache_key = (X.shape[0], Kf, Kftrans)
+            _cache_key = (X.shape, tuple(self.fxidx), tuple(self.fxtransidx), Kf, Kftrans)
             _compiled = self._jit_cache_get(_cache_key)
             if _compiled is None:
                 _compiled = jax.jit(jax.value_and_grad(_fn))
-                self._jit_cache_put(_cache_key, _compiled, self)
+                self._jit_cache_put(_cache_key, _compiled, None)
             # ────────────────────────────────────────────────────────
 
             def _obj(betas_np):
                 b     = jnp.array(betas_np, dtype=jnp.float64)
-                v, g  = _compiled(b, X_jax, y_jax, avail_jax)
+                v, g  = _compiled(b, X_jax, y_jax, avail_jax, weights_jax)
                 l1_pen  = self.l1_penalty * np.sum(np.abs(betas_np))
                 l1_grad = self.l1_penalty * np.sign(betas_np)
-                return float(v) + l1_pen, np.array(g, dtype=np.float64) + l1_grad
+                l2_pen = 0.5 * self.l2_penalty * np.dot(betas_np, betas_np)
+                return (float(v) + l1_pen + l2_pen,
+                        np.array(g, dtype=np.float64) + l1_grad + self.l2_penalty * betas_np)
 
+            options = {'maxiter': self.maxiter, 'disp': False}
+            if str(self.method).lower() == 'bfgs':
+                options['gtol'] = self.gtol
             result = sp_min(
-                _obj, betas, jac=True, method='BFGS',
-                options={'maxiter': self.maxiter, 'gtol': self.gtol, 'disp': False})
+                _obj, betas, jac=True, method=self.method, tol=self.ftol,
+                options=options)
 
-            # ── exact Hessian at the optimum (autodiff) ────────────
-            # post_process uses result['hess_inv'] when present, so the
-            # exact inverse replaces the BFGS quasi-Newton approximation.
-            _hess  = jax.jit(jax.hessian(_fn))
-            b_opt  = jnp.array(result.x, dtype=jnp.float64)
-            H      = np.array(_hess(b_opt, X_jax, y_jax, avail_jax), dtype=np.float64)
-            H      = (H + H.T) / 2.0                      # symmetrise
-            # l1 penalty is piecewise-linear -> zero curvature off-kink
+            result['hess_inv'] = None
+            result['covariance_status'] = 'not_requested'
+            if not self.return_hess:
+                return result
+
+            def invert_information(H):
+                H = (H + H.T) / 2.0
+                if not np.all(np.isfinite(H)):
+                    raise ValueError("non-finite information matrix")
+                eig = np.linalg.eigvalsh(H)
+                if eig[0] <= max(eig[-1] * 1e-10, 0.0):
+                    raise ValueError("singular or non-positive information matrix")
+                return np.linalg.inv(H)
+
+            args = (X_jax, y_jax, avail_jax, weights_jax)
             try:
-                H_inv = np.linalg.inv(H + 1e-10 * np.eye(H.shape[0]))
-            except np.linalg.LinAlgError:
-                H_inv = np.linalg.pinv(H)
-            result['hess_inv'] = H_inv
+                H = np.asarray(jax.hessian(_fn)(jnp.asarray(result.x), *args), dtype=float)
+                result['hess_inv'] = invert_information(H)
+                result['covariance_status'] = 'observed'
+            except Exception as exc:
+                try:
+                    columns = []
+                    for i in range(len(result.x)):
+                        step = 1e-4 * max(1.0, abs(result.x[i]))
+                        delta = np.zeros_like(result.x)
+                        delta[i] = step
+                        gp = np.asarray(_compiled(jnp.asarray(result.x + delta), *args)[1])
+                        gm = np.asarray(_compiled(jnp.asarray(result.x - delta), *args)[1])
+                        columns.append((gp - gm) / (2 * step))
+                    result['hess_inv'] = invert_information(np.column_stack(columns))
+                    result['covariance_status'] = 'finite_difference'
+                    result['covariance_message'] = f"Autodiff information failed: {exc}"
+                except Exception as fallback_exc:
+                    result['covariance_status'] = 'failed'
+                    result['covariance_message'] = f"Autodiff: {exc}; finite difference: {fallback_exc}"
             return result
 
         except Exception as e:

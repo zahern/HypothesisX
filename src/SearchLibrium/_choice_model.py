@@ -538,7 +538,9 @@ class DiscreteChoiceModel(ABC):
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # Compute stderr
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        Hinv_exists = (hasattr(self,'Hinv') and not self.Hinv is None)
+        Hinv_exists = (hasattr(self,'Hinv') and self.Hinv is not None
+                       and (not getattr(self, '_pure_mnl_information_criteria', False)
+                            or _result_get(result, 'hess_inv') is not None))
         if Hinv_exists:
         # {
             if dev.using_gpu:
@@ -648,7 +650,8 @@ class DiscreteChoiceModel(ABC):
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         non_sigs = self.num_of_exceeding_pvalues(self.pvalues, getattr(self, 'pval_threshold', 0.05))
         #print('log like is before', self.loglik)
-        self.loglik -= non_sigs*self.pval_penalty # penalise the non-sigs
+        if not getattr(self, '_pure_mnl_information_criteria', False):
+            self.loglik -= non_sigs*self.pval_penalty # penalise the non-sigs
         logging.info('applying pval')
         #print('log like is', self.loglik)
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -672,7 +675,8 @@ class DiscreteChoiceModel(ABC):
         # variables), standard errors collapse to ~zero.  Penalise
         # proportionally to BIC so the search can still rank these models
         # against each other rather than rejecting them outright.
-        if not std_err_estimated or np.all(np.abs(self.stderr) < 1e-8):
+        if (not getattr(self, '_pure_mnl_information_criteria', False)
+                and (not std_err_estimated or np.all(np.abs(self.stderr) < 1e-8))):
             sv_penalty = max(200.0, min(0.05 * abs(self.bic), 2000.0))
             self.aic += sv_penalty
             self.bic += sv_penalty
