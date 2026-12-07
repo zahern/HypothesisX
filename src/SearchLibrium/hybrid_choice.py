@@ -1,0 +1,709 @@
+"""Hybrid choice model (ICLV) for SearchLibrium.
+
+A hybrid choice model — also called an integrated choice and latent variable
+(ICLV) model — couples a discrete-choice model to a *structural equation
+model* of one or more latent variables::
+
+    structural:   eta_l = z_i' gamma_l + zeta_l,        zeta_l ~ N(0, 1)
+    measurement:  I_im = alpha_lm + lambda_lm * eta_l + nu_im,
+                  nu_im ~ N(0, sigma_lm^2)          (m indexes indicators)
+    utility:      U_ij = x_ij' theta + beta_lj * eta_il + ASC_j + e_ij
+
+so attitudes/perceptions that are only observed through a battery of
+indicators enter the choice model as explanatory variables, and the
+structural equation says which observables move them.
+
+Estimation is full-information maximum simulated likelihood: for every case
+the latent variables are drawn from their structural distribution, the
+measurement densities and the logit choice probability are multiplied, and
+the product is averaged over draws.
+
+Identification follows the usual ICLV normalisation:
+
+* ``Var(zeta_l) = 1`` fixes the scale of each latent variable;
+* the structural equation has **no free intercept** (the mean of ``eta_l``
+  is ``z_i' gamma_l``), because a constant shift of ``eta`` would be
+  absorbed by the alternative-specific constants;
+* each latent variable enters the utility with a loading per non-base
+  alternative (``beta_lj``).  A single generic loading would shift every
+  alternative equally and cancel in the logit.
+
+The class implements the standard :class:`DiscreteChoiceModel`
+``setup()`` / ``fit()`` contract, so :class:`SearchLibrium.search.Search`
+can fit it exactly like the native logit estimators and score it with
+AIC/BIC/log-likelihood/MAE.  ``model.loglik`` (and therefore AIC/BIC) is the
+**choice-part** likelihood with the latent variables integrated out, so a
+hybrid model is comparable with a plain logit on the same choices;
+``model.joint_loglik`` keeps the full-information value that identified the
+parameters.
+"""
+from __future__ import annotations
+
+import logging
+import math
+from time import time
+from types import SimpleNamespace
+
+import numpy as np
+
+try:  # package import
+    from ._choice_model import DiscreteChoiceModel
+except ImportError:  # pragma: no cover - flat import
+    from _choice_model import DiscreteChoiceModel
+
+logger = logging.getLogger(__name__)
+
+_LOG_2PI = math.log(2.0 * math.pi)
+
+
+# ----------------------------------------------------------------------
+# likelihood kernel (shared by the NumPy and JAX paths)
+# ----------------------------------------------------------------------
+def _lse(a, axis, xp):
+    """logsumexp that behaves identically under numpy and jax."""
+    amax = xp.max(a, axis=axis, keepdims=True)
+    amax = xp.where(xp.isfinite(amax), amax, 0.0)
+    return xp.log(xp.sum(xp.exp(a - amax), axis=axis, keepdims=True)) + amax
+
+
+def _hybrid_components(params, blocks, layout, xp):
+    """Return (log measurement density, log choice probabilities).
+
+    ``log_meas`` has shape (n_cases, n_draws); ``logp`` has shape
+    (n_cases, n_alts, n_draws).
+    """
+    theta = params[layout['theta']].reshape(layout['K'])
+    V = xp.dot(blocks['util'], theta)                    # (n, j)
+    n, j = V.shape
+    r = blocks['zeta'].shape[0]
+    log_meas = xp.zeros((n, r))
+    etas = []
+    for li, lv in enumerate(layout['lvs']):
+        zcols = lv['z']
+        if zcols:
+            z = blocks['Z'][:, list(zcols)]
+            gamma = xp.sum(z * params[lv['gamma']][None, :], axis=1)
+        else:
+            gamma = xp.zeros((n,))
+        eta = gamma[:, None] + blocks['zeta'][None, :, li]   # (n, r)
+        etas.append(eta)
+        for mi, col in enumerate(lv['indicators']):
+            mu = params[lv['alpha']][mi] + params[lv['lambda']][mi] * eta
+            sd = xp.exp(params[lv['logsigma']][mi])
+            resid = (blocks['ind'][:, col][:, None] - mu) / sd
+            log_meas = (log_meas - 0.5 * resid * resid
+                        - xp.log(sd) - 0.5 * _LOG_2PI)
+
+    V3 = V[:, :, None] * xp.ones((1, 1, r))
+    terms = layout['beta_terms']
+    if terms:
+        E = xp.stack([etas[li] for li, _ in terms], axis=1)          # (n, P, r)
+        M = blocks['beta_mask']                                     # (j, P)
+        V3 = V3 + xp.einsum(
+            'jp,npr->njr', M,
+            E * params[layout['beta']][None, :, None])
+    V3 = xp.where(blocks['avail'][:, :, None] > 0, V3, -1e10)
+    logp = V3 - _lse(V3, 1, xp)
+    return log_meas, logp
+
+
+def _hybrid_negloglik(params, blocks, layout, xp):
+    log_meas, logp = _hybrid_components(params, blocks, layout, xp)
+    logp_chosen = xp.sum(blocks['onehot'][:, :, None] * logp, axis=1)
+    joint = log_meas + logp_chosen                        # (n, r)
+    ll_n = _lse(joint, 1, xp)[:, 0] - math.log(log_meas.shape[1])
+    return -xp.sum(blocks['weights'] * ll_n)
+
+
+# ----------------------------------------------------------------------
+class HybridChoiceModel(DiscreteChoiceModel):
+    """Integrated choice and latent variable (hybrid choice) model."""
+
+    def __init__(self, _jax=None):
+        super().__init__(jax=_jax)
+        self.descr = "Hybrid Choice Model (ICLV)"
+        self.method = "l-bfgs-b"
+        self.latent_spec = {}
+        self.choice_lvs = []
+        self.n_cases = 0
+        self._layout = None
+        self._blocks = None
+        self._jax_ok = False
+
+    # -- setup ---------------------------------------------------------
+    def setup(self, X=None, y=None, varnames=None, alts=None, ids=None,
+              isvars=None, avail=None, weights=None, base_alt=None,
+              fit_intercept=True, latent_spec=None, choice_lvs=None,
+              case_ids=None, case_frame=None, n_draws=32, draw_seed=0,
+              maxiter=2000, ftol=1e-6, gtol=1e-6, init_coeff=None,
+              **kwargs):
+        """Prepare the hybrid choice model.
+
+        Parameters
+        ----------
+        X, y, varnames, alts, ids
+            Usual long-format choice data: one row per case x alternative,
+            ``y`` a binary chosen indicator.
+        isvars
+            Subset of ``varnames`` that are individual-specific; they enter
+            the utility through one coefficient per non-base alternative.
+        latent_spec
+            ``{lv_name: {"indicators": [...], "structural": [...]}}``.  The
+            indicator and structural columns are read from ``case_frame``.
+        choice_lvs
+            Latent variables that enter the utility (default: all of them).
+        case_ids, case_frame
+            One row per choice situation.  ``case_ids`` gives the ids (in any
+            order); ``case_frame`` is a DataFrame or ``{column: values}``
+            mapping aligned with ``case_ids`` holding indicator and
+            structural covariates: the structural/measurement *data*.
+        """
+        self.reset_attributes()
+        self.fit_start_time = time()
+
+        latent_spec = dict(latent_spec or {})
+        if not latent_spec:
+            raise ValueError("hybrid choice needs at least one latent variable")
+
+        X = np.asarray(X, dtype=float)
+        y = np.asarray(y, dtype=float).ravel()
+        varnames = [str(v) for v in (varnames or [])]
+        if X.shape[0] != y.size:
+            raise ValueError(f"X rows ({X.shape[0]}) != y size ({y.size})")
+        if X.shape[1] != len(varnames):
+            raise ValueError(f"X cols ({X.shape[1]}) != varnames ({len(varnames)})")
+
+        ids = np.asarray(ids).ravel()
+        if ids.size != y.size:
+            raise ValueError("ids must have one entry per long-format row")
+        alt_raw = (np.asarray(alts).ravel() if alts is not None
+                   else np.zeros(y.size, dtype=int))
+
+        # --- case / alternative indexing ------------------------------
+        case_codes, case_inv = np.unique(ids, return_inverse=True)
+        # keep first-appearance order so ids line up with the caller's frame
+        _, first_pos = np.unique(case_inv, return_index=True)
+        order = case_inv[first_pos]
+        case_codes = case_codes[order]
+        remap = np.empty(case_codes.size, dtype=int)
+        remap[order] = np.arange(case_codes.size)
+        case_idx = remap[case_inv]
+
+        alt_labels, alt_inv = np.unique(alt_raw, return_inverse=True)
+        alt_labels = [str(a) for a in alt_labels]
+        J = len(alt_labels)
+        if base_alt is None:
+            base = 0
+        else:
+            if str(base_alt) in alt_labels:
+                base = alt_labels.index(str(base_alt))
+            else:
+                try:
+                    base = int(base_alt)
+                except (TypeError, ValueError):
+                    raise ValueError(
+                        f"base_alt {base_alt!r} is not one of {alt_labels}")
+                if not 0 <= base < J:
+                    raise ValueError(f"base_alt index {base} out of range")
+
+        self.alts = alt_labels
+        self.base_alt = alt_labels[base]
+        self.alt_codes = list(range(J))
+        self.base_alt_code = base
+        self.varnames = list(varnames)
+        self.isvars = [str(v) for v in (isvars or []) if str(v) in varnames]
+        self.fit_intercept = bool(fit_intercept)
+        self.sample_size = int(case_codes.size)
+        self.n_cases = int(case_codes.size)
+        self.maxiter = int(maxiter)
+        self.ftol = float(ftol)
+        self.gtol = float(gtol)
+        self.n_draws = int(n_draws)
+        self.draw_seed = int(draw_seed)
+
+        # --- case-level data (indicators + structural covariates) -----
+        ind_names = sorted({str(i) for spec in latent_spec.values()
+                            for i in (spec.get("indicators") or [])})
+        z_names = sorted({str(z) for spec in latent_spec.values()
+                          for z in (spec.get("structural") or [])})
+        if not ind_names:
+            raise ValueError("every hybrid choice model needs at least one "
+                             "indicator")
+        case_values = self._case_columns(case_frame, case_ids,
+                                         ind_names + z_names, case_codes)
+        self.indicator_names = ind_names
+        self.structural_names = z_names
+        self.latent_spec = {
+            str(lv): {
+                "indicators": [str(i) for i in (spec.get("indicators") or [])],
+                "structural": [str(z) for z in (spec.get("structural") or [])],
+            }
+            for lv, spec in latent_spec.items()
+        }
+        for lv, spec in self.latent_spec.items():
+            if not spec["indicators"]:
+                raise ValueError(f"latent variable {lv!r} has no indicator")
+
+        lv_names = list(self.latent_spec)
+        if choice_lvs is None:
+            choice_lvs = list(lv_names)
+        choice_lvs = [str(lv) for lv in choice_lvs]
+        unknown = [lv for lv in choice_lvs if lv not in self.latent_spec]
+        if unknown:
+            raise ValueError(f"choice_lvs {unknown} are not in latent_spec")
+        if not choice_lvs:
+            raise ValueError("at least one latent variable must enter utility")
+        self.choice_lvs = choice_lvs
+
+        N = self.sample_size
+        self.ind = np.column_stack(
+            [case_values[name] for name in ind_names]).astype(float)
+        if z_names:
+            self.Z = np.column_stack(
+                [case_values[name] for name in z_names]).astype(float)
+        else:
+            self.Z = np.zeros((N, 0))
+
+        # --- utility design ------------------------------------------
+        util, design_names = self._utility_design(X, varnames, case_idx,
+                                                  alt_inv, N, J)
+        self.X = X
+        self.Xnames = design_names
+
+        onehot = np.zeros((N, J))
+        onehot[case_idx, alt_inv] = y
+        keep = onehot.sum(axis=1) > 0
+        if not keep.all():
+            logger.warning("hybrid choice: dropping %d case(s) with no chosen "
+                           "alternative", int((~keep).sum()))
+        if not keep.any():
+            raise ValueError("no choice situation has a chosen alternative")
+
+        avail_arr = np.ones((N, J), dtype=bool)
+        if avail is not None:
+            a = np.asarray(avail).ravel()
+            if a.size != y.size:
+                raise ValueError("avail must have one entry per row")
+            avail_arr = np.zeros((N, J), dtype=bool)
+            avail_arr[case_idx, alt_inv] = a > 0
+        else:
+            avail_arr = np.ones((N, J), dtype=bool)
+        avail_arr &= np.ones((N, J), dtype=bool)
+        # rows that are absent from the long format are unavailable
+        present = np.zeros((N, J), dtype=bool)
+        present[case_idx, alt_inv] = True
+        avail_arr &= present
+
+        w = np.ones(N)
+        if weights is not None:
+            wraw = np.asarray(weights, dtype=float).ravel()
+            if wraw.size != y.size:
+                raise ValueError("weights must have one entry per row")
+            w = np.zeros(N)
+            np.add.at(w, case_idx, wraw)
+            counts = np.bincount(case_idx, minlength=N).astype(float)
+            w = np.divide(w, np.where(counts > 0, counts, 1.0))
+
+        self._blocks = {
+            "util": util[keep],
+            "onehot": onehot[keep],
+            "avail": avail_arr[keep],
+            "ind": self.ind[keep],
+            "Z": self.Z[keep],
+            "weights": w[keep],
+        }
+        self._blocks["zeta"] = self._make_draws(len(lv_names))
+        self._keep = keep
+
+        # observed shares for MAE / plots
+        shares = self._blocks["onehot"].mean(axis=0)
+        self.obs_prob = np.asarray(shares, dtype=float)
+
+        # --- parameter layout + starting values ----------------------
+        layout, names, x0, bounds = self._build_layout(lv_names, ind_names,
+                                                       z_names)
+        self._layout = layout
+        self._blocks["beta_mask"] = np.asarray(layout["beta_mask"], dtype=float)
+        self.coeff_names = names
+        self._x0 = x0
+        self._bounds = bounds
+        if init_coeff is not None:
+            init = np.asarray(init_coeff, dtype=float).ravel()
+            if init.size == len(x0):
+                x0 = init.copy()
+            else:
+                x0[:init.size] = init[:x0.size]
+            self._x0 = x0
+        return self
+
+    # -- helpers -------------------------------------------------------
+    @staticmethod
+    def _case_columns(case_frame, case_ids, names, case_codes):
+        """Extract ``names`` per case, aligned to ``case_codes``."""
+        if case_frame is None:
+            raise ValueError("hybrid choice needs case_frame with the "
+                             "indicator and structural columns")
+        if hasattr(case_frame, "columns"):
+            frame = case_frame
+            missing = [n for n in names if n not in frame.columns]
+            if missing:
+                raise ValueError(f"case_frame is missing {missing}")
+            if case_ids is not None:
+                frame = frame.copy()
+                frame.index = np.asarray(case_ids).ravel()
+                frame = frame.reindex(case_codes)
+                if frame.isnull().all(axis=1).any():
+                    raise ValueError("case_ids do not match the case_frame index")
+            else:
+                frame = frame.iloc[:len(case_codes)]
+            return {n: np.asarray(frame[n].values, dtype=float) for n in names}
+        values = dict(case_frame)
+        return {n: np.asarray(values[n], dtype=float).ravel() for n in names}
+
+    def _utility_design(self, X, varnames, case_idx, alt_inv, N, J):
+        """Build (n_cases, n_alts, K) utility design plus column names."""
+        isvars = set(self.isvars)
+        cols = []
+        names = []
+        for k, name in enumerate(varnames):
+            if name in isvars:
+                for a in range(J):
+                    if a == self.base_alt_code:
+                        continue
+                    cols.append(X[:, k] * (alt_inv == a))
+                    names.append(f"{name}_{self.alts[a]}")
+            else:
+                cols.append(X[:, k])
+                names.append(name)
+        if self.fit_intercept:
+            for a in range(J):
+                if a == self.base_alt_code:
+                    continue
+                cols.append((alt_inv == a).astype(float))
+                names.append(f"ASC_{self.alts[a]}")
+        if not cols:
+            raise ValueError("the utility has no variables")
+        design = np.column_stack(cols).astype(float)
+        util = np.zeros((N, J, design.shape[1]))
+        util[case_idx, alt_inv, :] = design
+        return util, names
+
+    def _make_draws(self, n_lv):
+        """Antithetic standard-normal draws, shape (n_draws, n_lv)."""
+        r = max(4, int(self.n_draws))
+        if r % 2:
+            r += 1
+        rng = np.random.default_rng(self.draw_seed)
+        half = rng.standard_normal((r // 2, n_lv))
+        return np.vstack([half, -half])
+
+    def _build_layout(self, lv_names, ind_names, z_names):
+        """Parameter vector layout, coefficient names, start, bounds."""
+        layout = {"lvs": []}
+        names, x0, bounds = [], [], []
+        ind_pos = {n: i for i, n in enumerate(ind_names)}
+
+        def push(name, value, bound=(None, None)):
+            names.append(name)
+            x0.append(float(value))
+            bounds.append(bound)
+            return len(names) - 1
+
+        for lv in lv_names:
+            spec = self.latent_spec[lv]
+            zcols = [z_names.index(z) for z in spec["structural"]]
+            entry = {"name": lv, "z": tuple(zcols)}
+            start, stop = len(names), len(names) + len(zcols)
+            for z in spec["structural"]:
+                push(f"gamma_{lv}_{z}", 0.0)
+            entry["gamma"] = slice(start, stop)
+
+            start = len(names)
+            for ind in spec["indicators"]:
+                col = ind_pos[ind]
+                vals = self.ind[:, col]
+                push(f"alpha_{lv}_{ind}", float(np.mean(vals)))
+            entry["alpha"] = slice(start, len(names))
+
+            start = len(names)
+            for ind in spec["indicators"]:
+                push(f"lambda_{lv}_{ind}", 1.0)
+            entry["lambda"] = slice(start, len(names))
+
+            start = len(names)
+            for ind in spec["indicators"]:
+                col = ind_pos[ind]
+                sd = float(np.std(self.ind[:, col]))
+                if not np.isfinite(sd) or sd <= 0:
+                    sd = 1.0
+                push(f"sigma_{lv}_{ind}", math.log(max(0.5 * sd, 1e-3)),
+                     (-6.0, 6.0))
+            entry["logsigma"] = slice(start, len(names))
+            entry["indicators"] = tuple(ind_pos[i] for i in spec["indicators"])
+            layout["lvs"].append(entry)
+
+        beta_terms = []
+        for lv in self.choice_lvs:
+            li = lv_names.index(lv)
+            for a in range(len(self.alts)):
+                if a == self.base_alt_code:
+                    continue
+                beta_terms.append((li, a))
+        start = len(names)
+        for lv, a in [(self.choice_lvs[li], a) for li, a in beta_terms]:
+            push(f"beta_{lv}_{self.alts[a]}", 0.1)
+        layout["beta"] = slice(start, len(names))
+        layout["beta_terms"] = tuple(beta_terms)
+        layout["beta_mask"] = np.zeros((len(self.alts), len(beta_terms)))
+        for p, (_, a) in enumerate(beta_terms):
+            layout["beta_mask"][a, p] = 1.0
+
+        layout["K"] = self._blocks["util"].shape[2]
+        layout["theta"] = slice(len(names), len(names) + layout["K"])
+        for name in self.Xnames:
+            push(f"B_{name}" if not str(name).startswith("ASC_") else name, 0.0)
+
+        return layout, names, np.asarray(x0, dtype=float), bounds
+
+    # -- objective -----------------------------------------------------
+    def _numpy_objective(self):
+        layout, blocks = self._layout, self._blocks
+
+        def f(params):
+            return float(_hybrid_negloglik(np.asarray(params, dtype=float),
+                                           blocks, layout, np))
+        return f
+
+    def _jax_objective(self):
+        layout, blocks = self._layout, self._blocks
+        try:
+            from .jax_utils import ensure_jax_environment
+            ensure_jax_environment()
+        except Exception:
+            pass
+        import jax
+        import jax.numpy as jnp
+
+        jblocks = {k: jnp.asarray(v) for k, v in blocks.items()}
+
+        def f(params):
+            return _hybrid_negloglik(params, jblocks, layout, jnp)
+
+        value_and_grad = jax.jit(jax.value_and_grad(f))
+        hessian = jax.jit(jax.hessian(f))
+
+        def obj(x):
+            v, g = value_and_grad(jnp.asarray(x, dtype=jnp.float64
+                                              if jax.config.jax_enable_x64
+                                              else jnp.float32))
+        def fun(x):
+            v, _ = value_and_grad(jnp.asarray(x))
+            return float(v)
+
+        def jac(x):
+            _, g = value_and_grad(jnp.asarray(x))
+            return np.asarray(g, dtype=float)
+
+        def hess(x):
+            return np.asarray(hessian(jnp.asarray(x)), dtype=float)
+
+        return fun, jac, hess
+
+    @staticmethod
+    def _numeric_hessian(f, x, step=1e-4):
+        n = x.size
+        H = np.zeros((n, n))
+        f0 = f(x)
+        step_i = step * np.maximum(1.0, np.abs(x))
+        for i in range(n):
+            xp_ = x.copy()
+            xp_[i] += step_i[i]
+            fp = f(xp_)
+            for j in range(i, n):
+                xpp = x.copy()
+                xpp[i] += step_i[i]
+                xpp[j] += step_i[j]
+                fpp = f(xpp)
+                xj = x.copy()
+                xj[j] += step_i[j]
+                fj = f(xj)
+                H[i, j] = H[j, i] = (fpp - fp - fj + f0) / (step_i[i] * step_i[j])
+        return 0.5 * (H + H.T)
+
+    # -- fit -----------------------------------------------------------
+    def fit(self, **kwargs):
+        self.fit_start_time = time()
+        if self._layout is None or self._blocks is None:
+            raise RuntimeError("call setup() before fit()")
+        names = list(self.coeff_names)
+        x0 = np.asarray(self._x0, dtype=float)
+
+        from scipy.optimize import minimize
+
+        f_np = self._numpy_objective()
+        f_obj, jac_fn, hess_fn = f_np, None, None
+        self._jax_ok = False
+        if bool(getattr(self, "_jax", False)):
+            try:
+                fun_jax, jac_jax, hess_jax = self._jax_objective()
+                # smoke test before committing to the JAX path
+                v0, g0 = fun_jax(x0), jac_jax(x0)
+                if not (np.isfinite(v0) and np.all(np.isfinite(g0))):
+                    raise ValueError("non-finite JAX objective at the start")
+                f_obj, jac_fn, hess_fn = fun_jax, jac_jax, hess_jax
+                self._jax_ok = True
+            except Exception:  # pragma: no cover - depends on install
+                logger.debug("hybrid choice: JAX path unavailable",
+                             exc_info=True)
+                self._jax_ok = False
+
+        res = minimize(
+            f_obj, x0, jac=jac_fn, method="L-BFGS-B", bounds=self._bounds,
+            options={"maxiter": int(self.maxiter), "ftol": float(self.ftol),
+                     "gtol": float(self.gtol), "maxfun": 200000},
+        )
+        x = self._orient_latent_signs(np.asarray(res.x, dtype=float))
+        fun = float(f_obj(x))
+        if res.fun is not None and np.isfinite(res.fun):
+            fun = min(fun, float(res.fun))
+
+        # Hessian at the optimum -> standard errors
+        Hinv = None
+        try:
+            H = hess_fn(x) if hess_fn is not None else None
+            if H is None or not np.all(np.isfinite(H)):
+                H = self._numeric_hessian(f_np, x)
+            if np.all(np.isfinite(H)):
+                H = 0.5 * (H + H.T)
+                Hinv = np.linalg.pinv(H)
+                if not np.all(np.isfinite(Hinv)):
+                    Hinv = None
+        except Exception:  # pragma: no cover
+            logger.debug("hybrid choice: Hessian failed", exc_info=True)
+            Hinv = None
+        self.Hinv = Hinv
+
+        # gradient norm for the search's near-convergence test
+        try:
+            if jac_fn is not None:
+                g = np.asarray(jac_fn(x), dtype=float)
+            else:
+                step = 1e-5
+                g = np.array([
+                    (f_obj(x + step * np.eye(x.size)[i])
+                     - f_obj(x - step * np.eye(x.size)[i])) / (2 * step)
+                    for i in range(x.size)])
+            self.gtol_res = float(np.max(np.abs(g))) if g.size else np.inf
+        except Exception:  # pragma: no cover
+            self.gtol_res = np.inf
+        self.ftol_res = abs(fun - float(f_obj(x))) if np.isfinite(fun) else np.inf
+        self.total_fun_eval = int(getattr(res, "nfev", 0) or 0)
+
+        ok = bool(np.isfinite(fun))
+        if ok and not bool(getattr(res, "success", False)):
+            ok = self.gtol_res < 1e-3
+        self._x_fit = x
+        # The joint MSL likelihood also contains the indicator densities, so
+        # it is not comparable with a plain logit's likelihood.  Rank on the
+        # choice part (the latent variables integrated out); the joint value is
+        # the full-information likelihood that identified the parameters.
+        self.joint_loglik = -fun
+        try:
+            choice_ll = self._choice_loglik(x)
+        except Exception:  # pragma: no cover
+            logger.debug("hybrid choice: choice-only likelihood failed",
+                         exc_info=True)
+            choice_ll = -fun
+        self.choice_loglik = float(choice_ll)
+        self.Kf, self.Kr = len(names), 0
+        self.Kftrans = self.Krtrans = self.Kchol = self.Kbw = 0
+        result = SimpleNamespace(success=ok, x=x, fun=-float(choice_ll),
+                                 nit=int(getattr(res, "nit", 0) or 0),
+                                 stderr=None)
+        self.post_process(result, names, self.n_cases)
+        self.betas = np.asarray(self.coeff_est, dtype=float)
+        try:
+            self.pred_prob = self._predict_probs()
+        except Exception:  # pragma: no cover
+            self.pred_prob = self.obs_prob
+        self.latent_scores = self._latent_scores()
+        return self
+
+    # -- identification ------------------------------------------------
+    def _orient_latent_signs(self, x):
+        """Report each latent variable in its positive-loading orientation.
+
+        ``(eta, lambda, beta, gamma)`` and ``(-eta, -lambda, -beta, -gamma)``
+        give exactly the same likelihood, so the optimiser may return either
+        orientation.  Flipping the sign of one loading, of that variable's
+        structural coefficients and of its utility loadings leaves the
+        measurement intercepts, log-likelihood and standard errors unchanged
+        and makes the estimates interpretable.
+        """
+        x = np.array(x, dtype=float, copy=True)
+        beta_start = self._layout["beta"].start
+        terms = self._layout["beta_terms"]
+        for li, lv in enumerate(self._layout["lvs"]):
+            lam = x[lv["lambda"]]
+            if lam.size == 0 or lam[0] >= 0:
+                continue
+            x[lv["lambda"]] *= -1.0
+            if lv["z"]:
+                x[lv["gamma"]] *= -1.0
+            for p, (lv_pos, _) in enumerate(terms):
+                if lv_pos == li:
+                    x[beta_start + p] *= -1.0
+        return x
+
+    def _choice_loglik(self, params):
+        """Log-likelihood of the choices alone, latent variables integrated out.
+
+        ``log (1/R) sum_r P(choice | eta_r)`` summed over choice situations.
+        Drops the indicator densities so the number is on the same scale as a
+        conventional logit likelihood and AIC/BIC can rank the two.
+        """
+        log_meas, logp = _hybrid_components(params, self._blocks,
+                                            self._layout, np)
+        chosen = np.sum(self._blocks['onehot'][:, :, None] * logp, axis=1)
+        r = log_meas.shape[1]
+        ll_n = _lse(chosen, 1, np)[:, 0] - math.log(r)
+        return float(np.sum(self._blocks['weights'] * ll_n))
+
+    # -- prediction ----------------------------------------------------
+    def _predict_probs(self):
+        """Aggregate predicted shares implied by the fitted parameters."""
+        layout, blocks = self._layout, self._blocks
+        params = np.asarray(self._x_fit, dtype=float)
+        log_meas, logp = _hybrid_components(params, blocks, layout, np)
+        p = np.exp(logp)                                 # (n, j, r)
+        p = p.mean(axis=2)                               # (n, j)
+        p = p * blocks["avail"]
+        total = p.sum(axis=1, keepdims=True)
+        p = np.divide(p, np.where(total > 0, total, 1.0))
+        return p.mean(axis=0)
+
+    def _latent_scores(self):
+        """Posterior mean latent variable per kept case (structural E[eta|z])."""
+        layout, blocks = self._layout, self._blocks
+        params = np.asarray(self._x_fit, dtype=float)
+        out = {}
+        for li, lv in enumerate(layout["lvs"]):
+            if lv["z"]:
+                g = blocks["Z"][:, list(lv["z"])] @ params[lv["gamma"]]
+            else:
+                g = np.zeros(blocks["Z"].shape[0])
+            out[lv["name"]] = np.asarray(g)
+        return out
+
+    def predict_proba(self, case_frame=None, X=None, varnames=None,
+                      alts=None, ids=None, isvars=None, avail=None):
+        """Choice probabilities for new data, using the fitted parameters.
+
+        Falls back to the in-sample probabilities when the extra data are not
+        supplied, so callers can treat ``pred_prob`` as the general answer.
+        """
+        if case_frame is None or X is None:
+            return np.asarray(self.pred_prob, dtype=float)
+        raise NotImplementedError(
+            "out-of-sample prediction is available by re-running setup()/fit() "
+            "with init_coeff set to the fitted coefficients (maxiter=0)")

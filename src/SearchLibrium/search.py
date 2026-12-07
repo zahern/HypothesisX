@@ -133,6 +133,7 @@ class ModelRegistry:
             'larch_nested',
             'larch_mixed',
             'larch_latent_class',
+            'hybrid_choice',
         ]
         if model_dict is not None:
             self.reset_models(model_dict)
@@ -570,7 +571,8 @@ def spec_key(sol):
         return tuple((k, _norm(_get(k))) for k in (
             'model_n', 'asvars', 'isvars', 'randvars', 'corvars',
             'bcvars', 'transvars', 'trans_asvars', 'asc_ind',
-            'class_params_spec', 'member_params_spec'))
+            'class_params_spec', 'member_params_spec',
+            'latent_spec', 'hybrid_lvs'))
     except Exception:
         try:
             return ('__tuple__', tuple(sol.values()))
@@ -810,9 +812,13 @@ class Parameters:
         align_random_distributions=True, *args, **kwargs):
 
         
+        _hybrid_spec_raw = kwargs.get('hybrid_spec', None)
         potential = ModelRegistry().get_models()
         if models is None:
-            self.models_avail = potential
+            # hybrid choice needs a latent-variable design, so it is only on
+            # the menu when the modeller supplied one.
+            self.models_avail = [m for m in potential
+                                 if m != 'hybrid_choice' or _hybrid_spec_raw]
         else:
             requested = [models] if isinstance(models, str) else list(models)
             requested = [getattr(name, 'value', name) for name in requested]
@@ -828,6 +834,22 @@ class Parameters:
                     f"supported models are: {potential}"
                 )
             self.models_avail = requested
+
+        # ── Hybrid choice (ICLV) structural-equation specification ──────
+        # ``hybrid_spec`` is the searchable latent-variable design:
+        #   {lv_name: {'indicators': [...], 'structural': [...]}}
+        # Indicators measure the latent variable; structural covariates drive
+        # it.  The search mutates both pools (and whether the latent variable
+        # enters utility) per candidate.
+        self.hybrid_spec = self._clean_hybrid_spec(_hybrid_spec_raw)
+        self.hybrid_draws = int(kwargs.get('hybrid_draws', 32))
+        self.hybrid_draw_seed = int(kwargs.get('hybrid_draw_seed', 0))
+        if 'hybrid_choice' in self.models_avail and not self.hybrid_spec:
+            raise ValueError(
+                "models includes 'hybrid_choice' but no hybrid_spec was "
+                "given.  Supply hybrid_spec={latent: {'indicators': [...], "
+                "'structural': [...]}} describing the measurement and "
+                "structural equations the search may explore.")
 
         logging.info('Gradient and Hessian, Inspection, TODO Appy options for all models')
         self.grad = grad
@@ -1120,8 +1142,8 @@ class Parameters:
             'optimise_membership', 'class_params_spec', 'member_params_spec',
             'mem_vars',
             # Read explicitly above but were still warned about here:
-            'auto_as_is', 'report_auto_as_is', 'l1_penalty', 'l2_penalty',
-            'pval_penalty',
+            'auto_as_is', 'report_auto_as_is',             'l1_penalty', 'l2_penalty',
+            'pval_penalty', 'hybrid_spec', 'hybrid_draws', 'hybrid_draw_seed',
             'verbose_convergence', 'allow_het_mean', 'allow_het_var',
             'het_mean_covariates', 'het_var_covariates', 'larch_opts',
             'lc_n_init', 'lc_smart_init', 'lc_smart_jitter', 'lc_min_share',
@@ -1240,6 +1262,16 @@ class Parameters:
         #Available_models
         self.avail_models = [var for var in self.models_avail]
 
+        # Hybrid choice (ICLV) mutation pools
+        _hs = getattr(self, 'hybrid_spec', None) or {}
+        self.avail_hybrid_lvs = [str(lv) for lv in _hs]
+        self.avail_hybrid_indicators = {
+            str(lv): [str(i) for i in (cfg.get('indicators') or [])]
+            for lv, cfg in _hs.items()}
+        self.avail_hybrid_structural = {
+            str(lv): [str(z) for z in (cfg.get('structural') or [])]
+            for lv, cfg in _hs.items()}
+
         self.revise_available_features()
     # }
 
@@ -1257,6 +1289,36 @@ class Parameters:
 
 
     # }
+
+    ''' ---------------------------------------------------------- '''
+    ''' Function. Validate the hybrid-choice latent-variable design. '''
+    ''' ---------------------------------------------------------- '''
+    @staticmethod
+    def _clean_hybrid_spec(spec):
+        """Normalise ``hybrid_spec`` = {lv: {indicators, structural}}.
+
+        Every latent variable needs at least one indicator (otherwise its
+        scale is not identified), and the pools name existing data columns.
+        """
+        if not spec:
+            return None
+        if not isinstance(spec, dict):
+            raise ValueError(
+                "hybrid_spec must be a mapping "
+                "{latent: {'indicators': [...], 'structural': [...]}}")
+        cleaned = {}
+        for lv, cfg in spec.items():
+            if not isinstance(cfg, dict):
+                raise ValueError(
+                    f"hybrid_spec[{lv!r}] must be a mapping with 'indicators' "
+                    "and 'structural' entries")
+            inds = [str(i) for i in (cfg.get('indicators') or [])]
+            if not inds:
+                raise ValueError(
+                    f"hybrid_spec[{lv!r}] needs at least one indicator")
+            zs = [str(z) for z in (cfg.get('structural') or [])]
+            cleaned[str(lv)] = {'indicators': inds, 'structural': zs}
+        return cleaned
 # }
 
 
@@ -1302,6 +1364,10 @@ class Solution(UserDict):
         self.data.setdefault('class_posterior', None)
         self.data.setdefault('coeff_names', [])
         self.data.setdefault('pvalues', None)
+        # Hybrid choice (ICLV): latent variables, their measurement equations
+        # and the structural equations that drive them.
+        self.data.setdefault('latent_spec', None)
+        self.data.setdefault('hybrid_lvs', [])
 
 
         self.data.setdefault('model_n', [])
@@ -1474,8 +1540,15 @@ class Solution(UserDict):
         randvars = tuple(sorted(sol.get('randvars', {}).items()))  # Sort dict items to ensure consistent order
         model_n = sol.get('model_n', '')
 
+        latent_spec = tuple(sorted(
+            (str(lv), tuple(sorted(c.get('indicators') or [])),
+             tuple(sorted(c.get('structural') or [])))
+            for lv, c in (sol.get('latent_spec') or {}).items()))
+        hybrid_lvs = tuple(sorted(sol.get('hybrid_lvs', []) or []))
+
         # Combine into a tuple
-        sol_tuple = (asvars, isvars, bcvars, corvars, bctrans, cor, randvars, model_n)
+        sol_tuple = (asvars, isvars, bcvars, corvars, bctrans, cor, randvars,
+                     model_n, latent_spec, hybrid_lvs)
         sol['hash'] = hash(sol_tuple)
         # Return a hash of the tuple
         return sol
@@ -2297,6 +2370,10 @@ class Search():
     def random_uniform(self):
         return float(self.param.generator.rand())
 
+    def random_index(self, n):
+        """Uniform index in ``[0, n)`` (works for any numpy generator)."""
+        return int(self.param.generator.choice(int(n)))
+
     def random_coin_flip(self, probability=0.5):
         return self.random_uniform() < probability
 
@@ -2326,6 +2403,12 @@ class Search():
                              "larch_mixed"}
             ]
 
+        # Hybrid choice (ICLV) needs a latent-variable design to search over;
+        # a random-coefficient genome has no meaning for it.
+        if active_randvars or not getattr(self.param, 'hybrid_spec', None):
+            candidate_models = [m for m in candidate_models
+                                if m != "hybrid_choice"]
+
         # nested_logit only valid when nests are configured
         if not has_nests and "nested_logit" in candidate_models:
             candidate_models = [m for m in candidate_models if m != "nested_logit"]
@@ -2341,6 +2424,33 @@ class Search():
     def select_model_for_randvars(self, randvars=None):
         return self.random_choice(self.valid_model_names(randvars))
 
+    def _select_hybrid_spec(self):
+        """Seed the latent-variable half of a hybrid-choice genome.
+
+        The pools come from ``Parameters(hybrid_spec=...)``.  Each latent
+        variable keeps at least one indicator (its scale is otherwise not
+        identified) and at least one latent variable enters the utility, so
+        the candidate is a valid ICLV model the estimator can fit.
+        """
+        pools = getattr(self.param, 'hybrid_spec', None) or {}
+        spec = {}
+        for lv, cfg in pools.items():
+            inds = [str(i) for i in (cfg.get('indicators') or [])]
+            zs = [str(z) for z in (cfg.get('structural') or [])]
+            if not inds:
+                continue
+            pick = [i for i in inds if self.random_coin_flip()] or [
+                self.random_choice(inds)]
+            spec[str(lv)] = {
+                'indicators': pick,
+                'structural': [z for z in zs if self.random_coin_flip()],
+            }
+        if not spec:
+            return None, []
+        lvs = [lv for lv in spec if self.random_coin_flip()] or [
+            self.random_choice(list(spec))]
+        return spec, sorted(lvs)
+
     def align_model_with_solution(self, solution):
         compatible_models = self.valid_model_names(solution.get('randvars'))
         # Latent-class Larch rejects random coefficients; do not hand it a
@@ -2352,6 +2462,11 @@ class Search():
                 compatible_models = filtered
         if solution.get('model_n') not in compatible_models:
             solution['model_n'] = self.random_choice(compatible_models)
+        # A hybrid-choice genome needs its latent-variable half.  Seeds come
+        # from Parameters.hybrid_spec the first time the search visits it.
+        if solution.get('model_n') == 'hybrid_choice' and not solution.get('latent_spec'):
+            spec, lvs = self._select_hybrid_spec()
+            solution['latent_spec'], solution['hybrid_lvs'] = spec, lvs
         return solution
 
     def normalize_randvars(self, asvars, randvars, isvars=None):
@@ -2612,10 +2727,16 @@ class Search():
                         [list(mem_pool) for _ in range(n_classes - 1)],
                         dtype=object)
 
+        # ── Hybrid choice: seed the latent-variable half of the genome ──
+        latent_spec, hybrid_lvs = None, []
+        if model_n == 'hybrid_choice':
+            latent_spec, hybrid_lvs = self._select_hybrid_spec()
+
         solution = Solution(self.nb_crit, asvars=asvars, isvars=isvars, bcvars=bcvars, corvars=corvars,
             bctrans=bctrans, cor=cor, randvars=randvars, model_n = model_n, state = state,
              asc_ind=asc_ind, class_params_spec=class_params_spec,
-             member_params_spec=member_params_spec)
+             member_params_spec=member_params_spec,
+             latent_spec=latent_spec, hybrid_lvs=hybrid_lvs)
         solution = self.align_model_with_solution(solution)
         self._enforce_mutual_exclusion(solution)
         self._enforce_min_behavioral(solution)
@@ -3200,8 +3321,15 @@ class Search():
         model_n = tuple(sol.get('model_n', ''))
 
 
+        latent_spec = tuple(sorted(
+            (str(lv), tuple(sorted(c.get('indicators') or [])),
+             tuple(sorted(c.get('structural') or [])))
+            for lv, c in (sol.get('latent_spec') or {}).items()))
+        hybrid_lvs = tuple(sorted(sol.get('hybrid_lvs', []) or []))
+
         # Combine into a tuple
-        sol_tuple = (asvars, isvars, bcvars, corvars, bctrans, cor, randvars, model_n)
+        sol_tuple = (asvars, isvars, bcvars, corvars, bctrans, cor, randvars,
+                     model_n, latent_spec, hybrid_lvs)
 
         a_hashable = tuple(
             tuple(item) if isinstance(item, list) else item
@@ -3519,6 +3647,81 @@ class Search():
     def perturb_model_t(self, solution):
 
         solution['model_n'] = self.select_model_for_randvars(solution.get('randvars'))
+        # A switch into/out of hybrid_choice must leave a usable genome:
+        # entering needs a latent-variable design, leaving keeps it dormant.
+        return self.align_model_with_solution(solution)
+
+    ''' ---------------------------------------------------------- '''
+    ''' Hybrid choice (ICLV) mutations.  The search explores the     '''
+    ''' measurement model (which indicators load on which latent     '''
+    ''' variable), the structural equations (which observables drive  '''
+    ''' the latent variable) and whether the latent variable enters   '''
+    ''' utility at all.                                              '''
+    ''' ---------------------------------------------------------- '''
+    def perturb_hybrid_indicator(self, solution):
+        """Add or drop one indicator of one latent variable."""
+        spec = solution.get('latent_spec') or {}
+        if not spec:
+            return solution
+        pools = getattr(self.param, 'avail_hybrid_indicators', {}) or {}
+        add, drop = [], []
+        for lv, cfg in spec.items():
+            used = list(cfg.get('indicators') or [])
+            add += [(lv, str(i)) for i in (pools.get(lv) or [])
+                    if str(i) not in used]
+            if len(used) > 1:
+                drop += [(lv, str(i)) for i in used]
+        actions = (['add'] if add else []) + (['drop'] if drop else [])
+        if not actions:
+            return solution
+        if self.random_choice(actions) == 'add':
+            lv, ind = add[self.random_index(len(add))]
+            spec[lv]['indicators'] = sorted(
+                set(list(spec[lv].get('indicators') or []) + [ind]))
+        else:
+            lv, ind = drop[self.random_index(len(drop))]
+            spec[lv]['indicators'] = [i for i in spec[lv]['indicators']
+                                      if str(i) != ind]
+        return solution
+
+    def perturb_hybrid_structural(self, solution):
+        """Add or drop one structural covariate of one latent variable."""
+        spec = solution.get('latent_spec') or {}
+        if not spec:
+            return solution
+        pools = getattr(self.param, 'avail_hybrid_structural', {}) or {}
+        add, drop = [], []
+        for lv, cfg in spec.items():
+            used = [str(z) for z in (cfg.get('structural') or [])]
+            add += [(lv, str(z)) for z in (pools.get(lv) or [])
+                    if str(z) not in used]
+            drop += [(lv, z) for z in used]
+        actions = (['add'] if add else []) + (['drop'] if drop else [])
+        if not actions:
+            return solution
+        if self.random_choice(actions) == 'add':
+            lv, cov = add[self.random_index(len(add))]
+            spec[lv]['structural'] = sorted(
+                set([str(z) for z in (spec[lv].get('structural') or [])] + [cov]))
+        else:
+            lv, cov = drop[self.random_index(len(drop))]
+            spec[lv]['structural'] = [str(z) for z in spec[lv]['structural']
+                                      if str(z) != cov]
+        return solution
+
+    def perturb_hybrid_lv(self, solution):
+        """Toggle whether one latent variable enters the utility."""
+        spec = solution.get('latent_spec') or {}
+        if not spec:
+            return solution
+        in_use = [lv for lv in (solution.get('hybrid_lvs') or []) if lv in spec]
+        idle = [lv for lv in spec if lv not in in_use]
+        if idle and (not in_use or self.random_coin_flip()):
+            in_use = in_use + [self.random_choice(idle)]
+        elif len(in_use) > 1:
+            drop = self.random_choice(in_use)
+            in_use = [lv for lv in in_use if lv != drop]
+        solution['hybrid_lvs'] = sorted(set(in_use))
         return solution
 
 
@@ -5441,6 +5644,8 @@ class Search():
             "member_spec":   _norm(sol.get('member_params_spec')),
             "class_num":     sol.get('class_num'),
             "n_classes":     sol.get('n_classes'),
+            "latent_spec":   _norm(sol.get('latent_spec')),
+            "hybrid_lvs":    sorted(sol.get('hybrid_lvs', []) or []),
             "model_n":   sol.get('model_n', ''),
             "bctrans":   bool(sol.get('bctrans', False)),
             "cor":       bool(sol.get('cor',     False)),
@@ -5872,6 +6077,158 @@ class Search():
             {}, self.define_bc_vars(sol), sol.get('corvars', []),
             bool(getattr(model, 'converged', False)), sol,
         )
+
+    ''' ---------------------------------------------------------- '''
+    ''' Function. Case-level data for a hybrid choice candidate   '''
+    ''' ---------------------------------------------------------- '''
+    def _hybrid_case_frame(self, df, choice_id, latent_spec):
+        """One row per choice situation holding the indicator / covariate data.
+
+        Indicators and structural covariates are individual-level: they are
+        pulled from the first row of each choice situation, which is also the
+        unit the latent variables live on.
+        """
+        if df is None:
+            raise ValueError("hybrid choice needs a dataframe")
+        cid = np.asarray(choice_id).ravel()
+        if cid.size != len(df):
+            raise ValueError("choice_id must have one entry per row")
+        case_ids, first = np.unique(cid, return_index=True)
+        need = sorted({
+            str(v)
+            for spec in latent_spec.values()
+            for key in ('indicators', 'structural')
+            for v in (spec.get(key) or [])
+        })
+        missing = [c for c in need if c not in df.columns]
+        if missing:
+            raise ValueError(
+                "hybrid choice needs these case-level columns: "
+                f"{missing}")
+        return case_ids, df.iloc[first][need]
+
+    ''' ---------------------------------------------------------- '''
+    ''' Function. Shared hybrid-choice fit helper (lazy import)    '''
+    ''' ---------------------------------------------------------- '''
+    def fit_hybrid(self, X, y, varnames, isvars, latent_spec, choice_lvs,
+                   case_ids, case_frame, alts, ids, avail=None, weights=None,
+                   base_alt=None, fit_intercept=True, init_coeff=None,
+                   maxiter=None, draw_seed=None, n_draws=None):
+    # {
+        try:
+            from hybrid_choice import HybridChoiceModel
+        except ImportError:
+            from .hybrid_choice import HybridChoiceModel
+        model = HybridChoiceModel(_jax=getattr(self.param, '_jax', None))
+        self.apply_pval_penalty(model)
+        model.setup(
+            X=X, y=y, varnames=list(varnames), alts=alts, ids=ids,
+            isvars=list(isvars or []), avail=avail, weights=weights,
+            base_alt=base_alt if base_alt is not None else self.param.base_alt,
+            fit_intercept=fit_intercept, latent_spec=latent_spec,
+            choice_lvs=list(choice_lvs) or list(latent_spec),
+            case_ids=case_ids, case_frame=case_frame,
+            n_draws=n_draws or getattr(self.param, 'hybrid_draws', 32),
+            draw_seed=(getattr(self.param, 'hybrid_draw_seed', 0)
+                       if draw_seed is None else draw_seed),
+            maxiter=(self.param.maxiter if maxiter is None else maxiter),
+            ftol=self.param.ftol, gtol=self.param.gtol,
+            init_coeff=init_coeff)
+        model.fit()
+        return model
+    # }
+
+    def _hybrid_mae(self, model, all_vars, is_vars, latent_spec, asc_ind, sol):
+    # {
+        """Out-of-sample MAE for a hybrid candidate (in-sample fallback)."""
+        try:
+            df_test = (self.param.df_test if self.param.df_test is not None
+                       else self.param.df)
+            X_test, _ = self._get_orthogonalized_X(all_vars, df=df_test)
+            ids_test = (self.param.test_choice_id
+                        if getattr(self.param, 'test_choice_id', None) is not None
+                        else self.param.choice_id)
+            y_test = (self.param.test_choices
+                      if getattr(self.param, 'test_choices', None) is not None
+                      else self.param.choices)
+            alts_test = (self.param.test_alt_var
+                         if getattr(self.param, 'test_alt_var', None) is not None
+                         else self.param.alt_var)
+            avail_test = getattr(self.param, 'test_avail', None)
+            if avail_test is None:
+                avail_test = self.param.avail
+            weights_test = getattr(self.param, 'test_weight_var', None)
+            case_ids, case_frame = self._hybrid_case_frame(
+                df_test, ids_test, latent_spec)
+            test_model = self.fit_hybrid(
+                X_test, y_test, all_vars, is_vars, latent_spec,
+                sol.get('hybrid_lvs') or list(latent_spec),
+                case_ids, case_frame, alts_test, ids_test,
+                avail=avail_test, weights=weights_test,
+                fit_intercept=asc_ind, init_coeff=model.coeff_est,
+                maxiter=0)
+            model.mae = self.compute_mae(test_model)
+            self._stash_test_shares(model, test_model)
+        except Exception:
+            logging.debug("hybrid choice: out-of-sample MAE failed; using "
+                          "the in-sample fit", exc_info=True)
+            try:
+                model.mae = self.compute_mae(model)
+            except Exception:
+                model.mae = float('inf')
+        return model.mae
+    # }
+
+    ''' ---------------------------------------------------------- '''
+    ''' Function. Estimates a hybrid choice (ICLV) model           '''
+    ''' ---------------------------------------------------------- '''
+    def evaluate_hybrid(self, sol):
+    # {
+        """Fit a hybrid choice candidate: structural equations -> latent -> utility.
+
+        The genome supplies ``latent_spec`` (which indicators measure each
+        latent variable, which observables drive it) and ``hybrid_lvs`` (which
+        latent variables enter utility).  The estimator maximises the joint
+        simulated likelihood of the choices and the indicator battery;
+        AIC/BIC rank on the choice-part likelihood (latent variables
+        integrated out), which is on the same scale as every other model in
+        the search, so the candidate competes directly with them.
+        """
+        latent_spec = sol.get('latent_spec')
+        if not latent_spec:
+            raise ValueError(
+                "hybrid_choice candidates require a latent_spec; seed the "
+                "genome from Parameters(hybrid_spec=...)")
+        as_vars, is_vars, asc_ind = sol['asvars'], sol['isvars'], sol['asc_ind']
+        all_vars = [var for var in self.param.varnames
+                    if var in (as_vars + is_vars)]
+        if not all_vars:
+            raise ValueError("hybrid choice needs a utility variable")
+        X, all_vars = self._get_orthogonalized_X(all_vars)
+        case_ids, case_frame = self._hybrid_case_frame(
+            self.param.df, self.param.choice_id, latent_spec)
+        model = self.fit_hybrid(
+            X, self.param.choices, all_vars, is_vars, latent_spec,
+            sol.get('hybrid_lvs') or list(latent_spec),
+            case_ids, case_frame, self.param.alt_var, self.param.choice_id,
+            avail=self.param.avail, weights=self.param.weights,
+            fit_intercept=asc_ind)
+        sol['model'] = model
+        sol['coeff'] = model.coeff_est
+        sol['model_n'] = 'hybrid_choice'
+        converged = bool(getattr(model, 'converged', False))
+        aic, bic, loglik = model.aic, model.bic, model.loglik
+        if self.mae_is_an_objective():
+            self._hybrid_mae(model, all_vars, is_vars, latent_spec, asc_ind, sol)
+        mae = getattr(model, 'mae', None)
+        if mae is None:
+            mae = float('inf')
+        if getattr(self.param, 'verbose', False):
+            model.summarise()
+        tuple_ = (aic, bic, loglik, mae, as_vars, is_vars, {}, [], [],
+                  converged, sol)
+        return tuple_
+    # }
 
     def compare_mixed_implementations(self, sol, n_draws=None,
                                       draw_method="halton", draw_seed=0,
@@ -7035,6 +7392,8 @@ class Search():
             return self.evaluate_larch_mixed(sol)
         elif model_n == 'larch_latent_class':
             return self.evaluate_larch_lc(sol)
+        elif model_n == 'hybrid_choice':
+            return self.evaluate_hybrid(sol)
         elif model_n == 'mixed_nested':
             return self.evaluate_mixed_nested(sol)
         elif model_n == 'ordered_logit':
