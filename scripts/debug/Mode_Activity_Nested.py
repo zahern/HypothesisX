@@ -1,8 +1,13 @@
 
+from pathlib import Path
+
 from SearchLibrium.multinomial_nested import NestedLogit
 import pandas as pd
 
-df=pd.read_csv("C:/Users/N11931396/OneDrive - Queensland University of Technology/Documents/QUT/Papers/Nested Logit/DATA_SYNTHE_ASC.csv")
+# Script lives at scripts/debug/, data lives at <repo>/data/.
+_DATA_CSV = Path(__file__).resolve().parents[2] / "data" / "DATA_SYNTHE_ASC.csv"
+
+df = pd.read_csv(_DATA_CSV)
 
 # ALL VARIABLES (All levels)
 
