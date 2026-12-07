@@ -92,10 +92,10 @@ def test_setup_with_acdc2_supports_no_base_features(mnl_adapter):
 
 
 def test_setup_with_acdc2_passes_threshold_and_distance_power(mnl_adapter):
-    X, y, alts, attrs, distances = _inputs()
+    _, y, alts, attrs, distances = _inputs()
     attrs[:, 0] = [0.2, 1.0, 0.0]
     mnl_adapter.setup_with_acdc2(
-        X, y, alts, attrs[:, :1], distances, site_ids=[10, 20, 30],
+        np.zeros((2, 3, 0)), y, alts, attrs[:, :1], distances, site_ids=[10, 20, 30],
         attribute_names=["surf"], base_varnames=[],
         substitute_threshold=0.5, distance_power=2.0
     )
