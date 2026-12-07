@@ -11,8 +11,13 @@ CI run:
 * agreement between the JAX objective/gradient and finite differences, plus
   agreement between the JAX and NumPy objectives on the same parameters,
 * probability invariants and parameter recovery for the probit, exploded
-  logit and logistic-regression wrappers, and the reported inference for
-  Random Regret (standard errors, z-values, confidence intervals).
+  logit, multinomial-logit and logistic-regression wrappers,
+* covariance and inference for Multinomial Logit and Multinomial Probit:
+  positive finite standard errors, a symmetric positive-definite covariance
+  whose diagonal matches them, z-values/p-values recomputed from them, an
+  independent information matrix and calibration against the truth,
+* and the reported inference for Random Regret (standard errors, z-values,
+  confidence intervals).
 
 One known gap is marked below rather than papered over: ``MixedExplodedLogit``
 cannot be constructed at all yet.  ``MultinomialProbit`` overrides
@@ -133,13 +138,8 @@ def _mnl_data(n=1200, j=3, seed=5):
     return X, y
 
 
-def test_multinomial_logit_recovers_coefficients():
-    """The workhorse estimator must recover the softmax betas it simulated from.
-
-    Penalties are off so the target is the plain MLE.  A probability kernel
-    normalised over the wrong set, or a sign error in the utility, moves the
-    estimate well outside the tolerance.
-    """
+@pytest.fixture(scope="module")
+def fitted_mnl():
     X, y = _mnl_data()
     n, j, k = X.shape
     model = MultinomialLogit()
@@ -147,8 +147,64 @@ def test_multinomial_logit_recovers_coefficients():
                 alts=np.arange(j), isvars=[], ids=np.repeat(np.arange(n), j),
                 l1_penalty=0.0, l2_penalty=0.0)
     model.fit()
-    est = np.asarray(model.coeff_est, dtype=float)
+    return model
+
+
+def test_multinomial_logit_recovers_coefficients(fitted_mnl):
+    """The workhorse estimator must recover the softmax betas it simulated from.
+
+    Penalties are off so the target is the plain MLE.  A probability kernel
+    normalised over the wrong set, or a sign error in the utility, moves the
+    estimate well outside the tolerance.
+    """
+    est = np.asarray(fitted_mnl.coeff_est, dtype=float)
     np.testing.assert_allclose(est, MNL_TRUE_BETA, atol=0.15)
+
+
+def test_multinomial_logit_reports_usable_covariance_and_inference(fitted_mnl):
+    """STABLE promises real inference, not just a converged point estimate.
+
+    The covariance must be the information matrix inverse (symmetric,
+    positive definite, diagonal equal to the reported squared standard
+    errors), the z/p columns must follow from those standard errors, an
+    independently computed OPG covariance must agree, and the estimates must
+    lie within three of their own standard errors of the truth.
+    """
+    model = fitted_mnl
+    est = np.asarray(model.coeff_est, dtype=float)
+    se = np.asarray(model.stderr, dtype=float)
+
+    assert se.shape == est.shape
+    assert np.all(np.isfinite(se))
+    # The singularity fallback reports zeros; that must not pass as inference.
+    assert np.all(se > 0.0)
+    assert model.covariance_status == "observed"
+
+    cov = np.asarray(model.cov_params(), dtype=float)
+    assert cov.shape == (est.size, est.size)
+    np.testing.assert_allclose(cov, cov.T, atol=1e-12)
+    assert np.all(np.linalg.eigvalsh(cov) > 0.0)
+    np.testing.assert_allclose(np.sqrt(np.diag(cov)), se, rtol=1e-10)
+
+    z = np.asarray(model.zvalues, dtype=float)
+    p = np.asarray(model.pvalues, dtype=float)
+    np.testing.assert_allclose(z, est / se, rtol=1e-8)
+    assert np.all(np.isfinite(z))
+    assert np.all((p >= 0.0) & (p <= 1.0))
+    assert np.all(p < 0.05), f"these effects are strong; p = {p}"
+
+    # Independent score-outer-product covariance: a wrong information matrix
+    # (wrong sign, wrong scores, a dropped term) shows up as a ratio far from 1.
+    prob = np.asarray(model.compute_probabilities(est, model.X, model.avail),
+                      dtype=float)
+    scores = np.einsum("nj,njk->nk", np.asarray(model.y, dtype=float) - prob,
+                       np.asarray(model.X, dtype=float))
+    opg_se = np.sqrt(np.diag(np.linalg.inv(scores.T @ scores)))
+    ratio = se / opg_se
+    assert np.all(np.isfinite(ratio))
+    assert np.all((ratio > 0.7) & (ratio < 1.4)), f"se ratio {ratio}"
+
+    assert np.all(np.abs(est - MNL_TRUE_BETA) < 3.0 * se)
 
 
 # ---------------------------------------------------------------------------
@@ -394,18 +450,74 @@ def test_probit_score_matches_finite_differences():
                                    err_msg=f"score mismatch at {point}")
 
 
-def test_probit_recovers_coefficients():
+@pytest.fixture(scope="module")
+def fitted_probit():
+    """Plain MLE fit: penalties off, so the target is the generating betas."""
+    X, y = _probit_data(n=800)
+    model = _probit_model(X, y, maxiter=2000, l1_penalty=0.0, l2_penalty=0.0)
+    model.fit()
+    return model
+
+
+def test_probit_recovers_coefficients(fitted_probit):
     """The MLE must recover the generating pairwise-probit betas.
 
     Penalties are switched off so the target is the plain MLE; the parent
     model's default L1/L2 terms shrink the estimate and would blur the
     comparison with the generating parameters.
     """
-    X, y = _probit_data(n=800)
-    model = _probit_model(X, y, maxiter=2000, l1_penalty=0.0, l2_penalty=0.0)
-    model.fit()
-    est = np.asarray(model.coeff_est, dtype=float)
+    est = np.asarray(fitted_probit.coeff_est, dtype=float)
     np.testing.assert_allclose(est, PROBIT_TRUE_BETA, atol=0.25)
+
+
+def test_probit_reports_usable_covariance_and_inference(fitted_probit):
+    """Probit standard errors come from the BHHH inverse; check that they do.
+
+    The reported standard errors must be positive and finite, the covariance
+    symmetric positive definite with matching diagonal, z/p derived from them,
+    and close to an independent observed information built by finite
+    differences of the analytic score (so a covariance from the wrong matrix,
+    e.g. the MNL softmax one, fails here).
+    """
+    model = fitted_probit
+    est = np.asarray(model.coeff_est, dtype=float)
+    se = np.asarray(model.stderr, dtype=float)
+
+    assert se.shape == est.shape
+    assert np.all(np.isfinite(se))
+    assert np.all(se > 0.0)
+
+    cov = np.asarray(model.cov_params(), dtype=float)
+    assert cov.shape == (est.size, est.size)
+    np.testing.assert_allclose(cov, cov.T, atol=1e-12)
+    assert np.all(np.linalg.eigvalsh(cov) > 0.0)
+    np.testing.assert_allclose(np.sqrt(np.diag(cov)), se, rtol=1e-10)
+
+    z = np.asarray(model.zvalues, dtype=float)
+    p = np.asarray(model.pvalues, dtype=float)
+    np.testing.assert_allclose(z, est / se, rtol=1e-8)
+    assert np.all(np.isfinite(z))
+    assert np.all((p >= 0.0) & (p <= 1.0))
+    assert np.all(p < 0.05), f"these effects are strong; p = {p}"
+
+    def score(beta):
+        return np.asarray(model.get_loglik_and_gradient(
+            np.asarray(beta, dtype=float), model.X, model.y, None,
+            model.avail)[1], dtype=float)
+
+    eps = 1e-5
+    hess = np.empty((est.size, est.size))
+    for i in range(est.size):
+        step = np.zeros_like(est)
+        step[i] = eps
+        hess[i] = (score(est + step) - score(est - step)) / (2 * eps)
+    independent = np.sqrt(np.diag(np.linalg.inv(hess)))
+
+    ratio = se / independent
+    assert np.all(np.isfinite(ratio))
+    assert np.all((ratio > 0.7) & (ratio < 1.4)), f"se ratio {ratio}"
+
+    assert np.all(np.abs(est - PROBIT_TRUE_BETA) < 3.0 * se)
 
 
 # ---------------------------------------------------------------------------
