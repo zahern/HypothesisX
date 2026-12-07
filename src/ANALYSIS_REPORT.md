@@ -119,7 +119,7 @@ randvars_test_1 = {
 
 ### Option C: Inspect alternative implementations
 - Compare `MixedLogit.py` vs `mixed_logit.py` more carefully
-- Look at old_code directory for historical implementations
+- Historical implementations were removed from the tree; they remain available in git history under `old_code/` before commit `chore: drop legacy old_code tree`
 
 ---
 

@@ -136,7 +136,11 @@ Done 2026-12-07:
   machine) to `<repo>/data/DATA_SYNTHE_ASC.csv`.
 
 - the moved `scripts/debug/test_*.py` files are now `check_*.py`, so a pytest
-  run pointed at that directory collects nothing.
+  run pointed at that directory collects nothing;
+- removed the tracked `old_code/` tree (24 files, 1.9 MB of pre-rename
+  `searchlogit` modules); it stays recoverable from git history;
+- added `data/README.md`, which states which three datasets ship inside the
+  wheel and that every other CSV in `data/` is research-only.
 
 Still open:
 
