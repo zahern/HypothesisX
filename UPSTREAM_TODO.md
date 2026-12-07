@@ -125,10 +125,18 @@ Done 2026-12-07:
   `batch_jobs.pbs` to `scripts/`, and both notebooks to `notebooks/`;
 - `.gitignore` now covers `sa_runs/`, `results/`, run dumps and `.idea/`.
 
+- resolved the `SEARCH_SM_MARIO.py` question: it is a research script, not a
+  supported wrapper (nothing imports it and it carried top-level fit/search
+  code), so it moved to `scripts/debug/`.  While moving it, the bare
+  `pd.read_csv("SM_XX2")` filename became a repo-relative
+  `data/SM_XX2.csv` lookup and the retired `searchlogit` / unused `xlogit`
+  imports were replaced with the current `SearchLibrium` modules;
+- fixed the hard-coded absolute data path in
+  `scripts/debug/Mode_Activity_Nested.py` (a QUT OneDrive path on a former
+  machine) to `<repo>/data/DATA_SYNTHE_ASC.csv`.
+
 Still open:
 
-- `SEARCH_SM_MARIO.py` is still in package source; decide whether it is a
-  script (move it) or a supported wrapper (document it).
 - The moved `scripts/debug/test_*.py` files would be collected as tests if
   that directory is ever added to a pytest run; rename them (e.g. `check_*`)
   when they are next touched.
