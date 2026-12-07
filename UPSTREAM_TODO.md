@@ -64,9 +64,22 @@ These could become first-class Parameters options (e.g.
 Push `main` and re-run jobs to pick these up
 (`job_mode_choice_search.pbs` force-reinstalls from git at start).
 
-## 4. MNL availability path returns zero standard errors
+## 4. MNL availability path returns zero standard errors — fixed, awaiting merge
 
-**Status:** confirmed 2026-11-19 while building the HHTS latent-class
+**Status:** fixed in PR #9 (`copilot/fix-mnl-covariance-estimation`), merged
+up to `main` and CI-green on 3.10/3.11/3.12 on 2026-12-07.  The JAX path now
+builds the observed-information inverse at the optimum with a central
+finite-difference fallback and reports `covariance_status` /
+`covariance_message` separately from convergence; probabilities normalise
+over available alternatives only; AIC/BIC are formed from the unpenalised
+likelihood so the singularity guard can no longer move rankings.  Two known
+gaps remain: the SciPy (non-JAX) path still uses a score-outer-product
+approximation rather than observed information, and the unpenalised-criteria
+gate is `type(self) is MultinomialLogit`, so MNL subclasses (`NestedLogit`,
+`CrossNestedLogit`, `MultiLayerNestedLogit`, `MultinomialProbit`,
+`LogisticRegression`) keep the old covariance-driven penalty.
+
+**Originally:** confirmed 2026-11-19 while building the HHTS latent-class
 benchmark (`benchmarks/lc_ml_hhts.py`).
 
 **Symptom:** fitting `MultinomialLogit` with a non-trivial `avail` mask gives
@@ -88,3 +101,35 @@ for the default SLSQP path.  Note also the reversed assignment at
 **Acceptance test:** on the HHTS mode frame, a full-variable MNL with
 `avail` returns non-zero, finite SEs and no `[singularity]` penalty, and the
 search's BIC ranking matches a manually computed OPG Hessian.
+
+## 5. Probit usage example
+
+Carried over from the deleted `src/SearchLibrium/TODO.txt` ("make sure there's
+a probit example").  `MultinomialProbit` exists but neither a notebook nor a
+README section exercises it; add one alongside `notebooks/mnl_example.ipynb`.
+
+## 6. Package-source hygiene (issue #7)
+
+Done 2026-12-07:
+
+- removed `src/SearchLibrium/DATA_SYNTHE_ASC.csv`, a 24 MB copy that was
+  byte-identical to `data/DATA_SYNTHE_ASC.csv`;
+- removed the committed `src/SearchLibrium/sa_runs/` tree (105 generated
+  files), `test_output.txt` (9 MB), `run_debug.txt`, `lc_test_output.txt`,
+  `Mode_Activity_Nested_Results.txt`, `progress.txt`, `results.txt` and the
+  `siman_*[1].txt` dumps;
+- removed tracked `.idea/` metadata and the stale nested copies of
+  `pyproject.toml` and `.github/` inside the package directory;
+- moved `main_debug.py`, `test_lc_de.py`, `test_sapbil_vs_banditsa.py`,
+  `test_mario_searches.py` and `Mode_Activity_Nested.py` to `scripts/debug/`,
+  `batch_jobs.pbs` to `scripts/`, and both notebooks to `notebooks/`;
+- `.gitignore` now covers `sa_runs/`, `results/`, run dumps and `.idea/`.
+
+Still open:
+
+- `SEARCH_SM_MARIO.py` is still in package source; decide whether it is a
+  script (move it) or a supported wrapper (document it).
+- The moved `scripts/debug/test_*.py` files would be collected as tests if
+  that directory is ever added to a pytest run; rename them (e.g. `check_*`)
+  when they are next touched.
+- `benchmarks/` and root-level `data/` were left untouched (out of scope).

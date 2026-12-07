@@ -76,3 +76,16 @@ __pycache__/
 # OS generated files
 .DS_Store
 Thumbs.db
+# Generated search runs, dashboards and result dumps
+sa_runs/
+results/
+*.log
+progress.txt
+results.txt
+run_debug.txt
+test_output.txt
+lc_test_output.txt
+siman_*.txt
+
+# IDE metadata
+.idea/

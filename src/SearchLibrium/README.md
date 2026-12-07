@@ -60,12 +60,12 @@ A **run dashboard** is printed automatically at the end of every search, showing
 
 | Model | Notebook |
 | ----- | -------- |
-| Multinomial Logit — standalone fit + search | [notebooks/mnl_example.ipynb](notebooks/mnl_example.ipynb) |
-| Mixed Logit — standalone fit + search | [notebooks/mixed_logit_example.ipynb](notebooks/mixed_logit_example.ipynb) |
-| Random Regret Minimisation — standalone fit + search | [notebooks/rrm_example.ipynb](notebooks/rrm_example.ipynb) |
-| Mixed Random Regret — standalone fit + search | [notebooks/mixed_rrm_example.ipynb](notebooks/mixed_rrm_example.ipynb) |
-| Nested Logit — standalone fit + search | [notebooks/Data_Nest.ipynb](notebooks/Data_Nest.ipynb) |
-| JAX-Compatible Models Examples | [jax_models_examples.ipynb](jax_models_examples.ipynb) |
+| Multinomial Logit — standalone fit + search | [notebooks/mnl_example.ipynb](../../notebooks/mnl_example.ipynb) |
+| Mixed Logit — standalone fit + search | [notebooks/mixed_logit_example.ipynb](../../notebooks/mixed_logit_example.ipynb) |
+| Random Regret Minimisation — standalone fit + search | [notebooks/rrm_example.ipynb](../../notebooks/rrm_example.ipynb) |
+| Mixed Random Regret — standalone fit + search | [notebooks/mixed_rrm_example.ipynb](../../notebooks/mixed_rrm_example.ipynb) |
+| Nested Logit — standalone fit + search | [notebooks/Data_Nest.ipynb](../../notebooks/Data_Nest.ipynb) |
+| JAX-Compatible Models Examples | [jax_models_examples.ipynb](../../notebooks/jax_models_examples.ipynb) |
 
 ---
 
@@ -110,7 +110,7 @@ Each job gets its own output directory (`runs/model_1/`, `runs/model_2/`, etc.).
 
 ### Complete Guide
 
-See [**PBS Batch Jobs Tutorial**](notebooks/pbs_batch_jobs_guide.ipynb) for:
+See [**PBS Batch Jobs Tutorial**](../../notebooks/pbs_batch_jobs_guide.ipynb) for:
 - Detailed job configuration
 - Multi-stage workflows
 - Resource allocation best practices
@@ -156,7 +156,7 @@ The [python-publish.yml](.github/workflows/python-publish.yml) workflow:
 - Publishes to PyPI using trusted token authentication
 - Commits version bump back to repository
 
-See the [PBS tutorial notebook](notebooks/pbs_batch_jobs_guide.ipynb) for detailed PyPI authentication setup and troubleshooting.
+See the [PBS tutorial notebook](../../notebooks/pbs_batch_jobs_guide.ipynb) for detailed PyPI authentication setup and troubleshooting.
 
 ---
 
@@ -615,7 +615,7 @@ constraints = mixed_logit_constraints()  # templated mixed logit setup
 constraints = latent_class_constraints() # templated latent class setup
 ```
 
-See [jax_models_examples.ipynb](jax_models_examples.ipynb) for detailed working examples with all constraint patterns.
+See [jax_models_examples.ipynb](../../notebooks/jax_models_examples.ipynb) for detailed working examples with all constraint patterns.
 
 ---
 
@@ -781,7 +781,7 @@ best = call_siman(params, init_sol=None, id_num=1)
 - **EM algorithm**: Robust convergence using multiple starting solutions
 - **Warm-start search**: Test increasing class counts efficiently
 - **Class membership**: Specify socioeconomic or other variables that segment the population
-- **See also**: [jax_models_examples.ipynb](jax_models_examples.ipynb) for comprehensive latent class examples
+- **See also**: [jax_models_examples.ipynb](../../notebooks/jax_models_examples.ipynb) for comprehensive latent class examples
 
 ### Random parameter distributions
 
