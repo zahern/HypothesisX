@@ -269,8 +269,7 @@ class MultinomialLogit(DiscreteChoiceModel):
 
         self.l2_penalty = float(l2_penalty)
         self.l1_penalty  = float(l1_penalty)
-        if self.l2_penalty > 0:
-            self.reassign_penalty(self.l2_penalty * 0.5)
+        self.reassign_penalty(self.l2_penalty * 0.5)
         self.fit_intercept = fit_intercept
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # RECAST AS NUMPY NDARRAY
@@ -1076,11 +1075,12 @@ class MultinomialLogit(DiscreteChoiceModel):
             B_t     = betas[Kf:Kf + Kftrans]
             lambdas = betas[Kf + Kftrans:]              # (Kftrans,)
             Xt_safe = jnp.clip(Xt, 1e-7, None)
+            log_Xt = jnp.log(Xt_safe)
             safe_lambda = jnp.where(jnp.abs(lambdas) < 1e-7, 1.0, lambdas)
             Xt_bc   = jnp.where(
                 jnp.abs(lambdas) < 1e-7,
-                jnp.log(Xt_safe),
-                jnp.expm1(safe_lambda * jnp.log(Xt_safe)) / safe_lambda
+                log_Xt + lambdas * log_Xt**2 / 2 + lambdas**2 * log_Xt**3 / 6,
+                jnp.expm1(safe_lambda * log_Xt) / safe_lambda
             )
             XB = XB + jnp.einsum('njk,k->nj', Xt_bc, B_t)
 

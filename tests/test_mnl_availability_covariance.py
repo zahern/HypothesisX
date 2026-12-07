@@ -35,9 +35,9 @@ def _data(pattern, weighted=False):
     return X, y, avail, weights
 
 
-def _model(X, y, avail, weights=None, **kwargs):
+def _model(X, y, avail, weights=None, engine=True, **kwargs):
     n, j, k = X.shape
-    model = MultinomialLogit(_jax=True)
+    model = MultinomialLogit(_jax=engine)
     model.setup(X=X.reshape(-1, k), y=y.ravel(), varnames=["x1", "x2"],
                 alts=np.tile(np.arange(j), n), ids=np.repeat(np.arange(n), j),
                 avail=avail.ravel(), weights=None if weights is None else weights.ravel(),
@@ -132,3 +132,25 @@ def test_invalid_availability_is_rejected():
     avail[0] = 0
     with pytest.raises(ValueError, match="Availability"):
         _model(X, y, avail)
+
+
+def test_scipy_opg_is_evaluated_at_the_solution():
+    X, y, avail, _ = _data("alternating")
+    model = _model(X, y, avail, engine=False)
+    model.fit()
+    _, _, _, p = _reference(model.coeff_est, X, y, avail, None)
+    scores = np.einsum("nj,njk->nk", y - p, X)
+    np.testing.assert_allclose(model.Hinv, np.linalg.inv(scores.T @ scores), rtol=1e-10)
+    assert model.covariance_status == "opg"
+    assert model.bic == pytest.approx(-2 * model.loglik + 2 * np.log(len(y)))
+
+
+def test_large_unavailable_utility_does_not_zero_available_probabilities():
+    X, y, avail, _ = _data("all")
+    avail[0, 0] = 0
+    y[0] = [0, 1, 0]
+    X[0, 0] = [1e6, 0]
+    model = _model(X, y, avail)
+    probs = model.compute_probabilities(np.array([1., 0.]), model.X, model.avail)
+    assert probs[0, 0] == 0
+    assert probs[0].sum() == pytest.approx(1)
