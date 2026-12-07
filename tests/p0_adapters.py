@@ -1,11 +1,15 @@
 """Test adapters from canonical arrays and ACDC2 features to SearchLibrium."""
 from __future__ import annotations
+
 import numpy as np
+
 from SearchLibrium.multinomial_logit import MultinomialLogit
 from SearchLibrium.spatial.acdc import expanded_acdc2, map_acdc2_to_alternatives, select_acdc2_attributes
 
+
 class MNLAdapter:
     """Thin, unpenalised MNL adapter used by numerical validation tests."""
+
     def __init__(self, backend="numpy"):
         if backend not in {"numpy", "jax"}:
             raise ValueError("backend must be 'numpy' or 'jax'")
@@ -30,8 +34,28 @@ class MNLAdapter:
             availability = np.asarray(availability, dtype=bool)
             if availability.shape != (n, j):
                 raise ValueError("availability must have shape (N, J)")
+            no_available = ~availability.any(axis=1)
+            if np.any(no_available):
+                rows = np.flatnonzero(no_available).tolist()
+                raise ValueError(
+                    "each observation must have at least one available "
+                    f"alternative; invalid observations: {rows}"
+                )
+            unavailable_choice = ~availability[np.arange(n), choice]
+            if np.any(unavailable_choice):
+                rows = np.flatnonzero(unavailable_choice).tolist()
+                raise ValueError(
+                    "chosen alternative is unavailable for observations "
+                    f"{rows}"
+                )
             avail = availability.astype(float).reshape(-1)
-        return X.reshape(n * j, k), y.reshape(-1), np.tile(np.arange(j), n), np.repeat(np.arange(n), j), avail
+        return (
+            X.reshape(n * j, k),
+            y.reshape(-1),
+            np.tile(np.arange(j), n),
+            np.repeat(np.arange(n), j),
+            avail,
+        )
 
     def setup(self, X, choice, availability=None, varnames=None, return_hess=True):
         X_long, y, alts, ids, avail = self._canonical_to_long(X, choice, availability)
@@ -39,13 +63,16 @@ class MNLAdapter:
         if len(names) != X.shape[2]:
             raise ValueError("varnames must match the final dimension of X")
         model = MultinomialLogit(_jax=self.backend == "jax")
-        model.setup(X=X_long, y=y, varnames=names, alts=alts, isvars=[], transvars=[],
-                    ids=ids, avail=avail, fit_intercept=False, return_grad=True,
-                    return_hess=return_hess, method="bfgs", scipy_optimisation=True,
-                    l1_penalty=0.0, l2_penalty=0.0, ftol=1e-10, gtol=1e-8,
-                    maxiter=2000)
+        model.setup(
+            X=X_long, y=y, varnames=names, alts=alts, isvars=[], transvars=[],
+            ids=ids, avail=avail, fit_intercept=False, return_grad=True,
+            return_hess=return_hess, method="bfgs", scipy_optimisation=True,
+            l1_penalty=0.0, l2_penalty=0.0, ftol=1e-10, gtol=1e-8,
+            maxiter=2000,
+        )
         self.model = model
         self.varnames = tuple(names)
+        self.acdc2_features = None
         return model
 
     def setup_with_acdc2(self, X, choice, alternative_ids, site_attributes,
@@ -53,13 +80,7 @@ class MNLAdapter:
                          exclude_attributes=(), availability=None,
                          base_varnames=None, substitute_threshold=0.0,
                          distance_power=1.0, return_hess=True):
-        """Append paper-consistent ACDC2 columns and configure the MNL model.
-
-        X has shape (N,J,K_base). alternative_ids may have shape (N,J) or
-        be a long vector of length N*J. Site attributes and distances are
-        site-level inputs. Excluded attributes, such as estuary, remain
-        outside the ACDC2 transformation.
-        """
+        """Append paper-consistent ACDC2 columns and configure the MNL model."""
         X = np.asarray(X, dtype=np.float64)
         if X.ndim != 3:
             raise ValueError("X must have shape (N, J, K_base)")
@@ -75,10 +96,12 @@ class MNLAdapter:
         if attribute_names is None:
             attribute_names = tuple(f"g{i + 1}" for i in range(attrs.shape[1]))
         selected, selected_names = select_acdc2_attributes(
-            attrs, attribute_names, exclude=exclude_attributes)
+            attrs, attribute_names, exclude=exclude_attributes
+        )
         features = expanded_acdc2(
             selected, distances, attribute_names=selected_names, site_ids=site_ids,
-            substitute_threshold=substitute_threshold, distance_power=distance_power)
+            substitute_threshold=substitute_threshold, distance_power=distance_power,
+        )
         acdc_long, acdc_names = map_acdc2_to_alternatives(features, alt_long)
         acdc = acdc_long.reshape(n, j, len(acdc_names))
         X_augmented = np.concatenate((X, acdc), axis=2)
@@ -86,11 +109,12 @@ class MNLAdapter:
             base_varnames = [f"x{i + 1}" for i in range(k_base)]
         if len(base_varnames) != k_base:
             raise ValueError("base_varnames must match the base feature dimension")
-        self.acdc2_features = features
         model = self.setup(
             X_augmented, choice, availability=availability,
             varnames=list(base_varnames) + list(acdc_names),
-            return_hess=return_hess)
+            return_hess=return_hess,
+        )
+        self.acdc2_features = features
         return model, X_augmented, self.varnames
 
     def _require_model(self):
