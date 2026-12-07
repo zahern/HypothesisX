@@ -19,10 +19,10 @@ CI run:
 * and the reported inference for Random Regret (standard errors, z-values,
   confidence intervals).
 
-One known gap is marked below rather than papered over: ``MixedExplodedLogit``
-cannot be constructed at all yet.  ``MultinomialProbit`` overrides
-``optimize`` so that ``fit`` minimises its own pairwise likelihood, which makes
-its recovery test meaningful.
+``MultinomialProbit`` overrides ``optimize`` so that ``fit`` minimises its own
+pairwise likelihood, which makes its recovery test meaningful.  The mixed
+exploded logit is covered by a recovery test and by an invariant: at zero
+heterogeneity its simulated likelihood must reproduce the exploded logit's.
 
 Tolerances are deliberately loose enough to survive simulation error across
 platforms, but tight enough that a wrong sign, a dropped heterogeneity term or
@@ -630,24 +630,57 @@ def test_exploded_logit_recovers_coefficients(fitted_exploded):
     assert np.all(stderr > 0.0)
 
 
-@pytest.mark.skip(
-    reason="MixedExplodedLogit cannot be constructed: _setup_random_params assigns "
-           "into a JAX array in place, _generate_draws reads self.N (never set), "
-           "_loglik_single_draw uses numpy .at and rebuilds V_fixed over every "
-           "variable so random attributes are counted twice, and each draw loops "
-           "over all draws again (quadratic in n_draws). It needs a rewrite before "
-           "invariants or recovery can be asserted.")
-def test_mixed_exploded_logit_recovers_coefficients():
-    """Would check that mixing in a random coefficient still recovers the betas."""
-    X, ranks = _ranking_data(n=600)
+def _mixed_exploded_model(X, ranks, n_draws=100, **kwargs):
     n, j, k = X.shape
-    model = MixedExplodedLogit(
+    return MixedExplodedLogit(
         X=X.reshape(-1, k), y=np.zeros(n * j), ids=np.repeat(np.arange(n), j),
         ranks=ranks.reshape(-1), alt_var=np.tile(np.arange(j), n),
-        randvars={"a1": "n"}, varnames=["a1", "a2"], n_draws=100, _jax=False)
+        randvars={"a1": "n"}, varnames=["a1", "a2"], n_draws=n_draws,
+        **kwargs)
+
+
+def test_mixed_exploded_logit_recovers_coefficients():
+    """Mixing in a random coefficient must still recover the rank-order betas.
+
+    The data have no true heterogeneity, so the mean coefficients must stay on
+    the exploded logit's estimates; a likelihood that integrates each rank
+    separately, or counts a random attribute twice, shifts them.
+    """
+    X, ranks = _ranking_data(n=600)
+    model = _mixed_exploded_model(X, ranks, n_draws=100, reg_penalty=0.0,
+                                  l1_penalty=0.0, sd_penalty=0.0)
     model.fit()
+
+    assert model.converged
     est = np.asarray(model.params, dtype=float)
-    np.testing.assert_allclose(est[:k], EXPLODED_TRUE_BETA, atol=0.30)
+    np.testing.assert_allclose(est[:2], EXPLODED_TRUE_BETA, atol=0.30)
+    assert np.isfinite(model.loglik)
+    assert model.covariance_status in ("observed", "finite_difference")
+    assert np.all(np.isfinite(model.stderr))
+
+
+def test_mixed_exploded_logit_with_zero_heterogeneity_matches_exploded_logit():
+    """With a zero Cholesky factor the mixture collapses to the fixed model.
+
+    Every draw then gives the same coefficients, so the simulated
+    log-likelihood must equal the exploded logit log-likelihood at its MLE
+    exactly.  This pins the ranking product, the draw averaging and the
+    exploded-choice construction against the already-validated model, without
+    relying on a fit to converge.
+    """
+    X, ranks = _ranking_data(n=200)
+    fixed = _exploded_model(X, ranks)
+    fixed.fit()
+    mixed = _mixed_exploded_model(X, ranks, n_draws=64)
+
+    assert mixed.n_exploded == fixed.n_exploded
+    np.testing.assert_allclose(mixed.exploded_X, fixed.exploded_X)
+
+    theta = np.concatenate([np.asarray(fixed.params, dtype=float),
+                            np.zeros(mixed.Kchol)])
+    # 1e-6 rather than exact: ExplodedLogit adds 1e-10 inside its log, which
+    # biases its log-likelihood by ~1e-7 here; everything else must agree.
+    assert mixed._loglik(theta) == pytest.approx(float(fixed.loglik), abs=1e-6)
 
 
 # ---------------------------------------------------------------------------

@@ -36,6 +36,7 @@ EXPECTED = {
     LatentClassMixedLogit: BETA,
     MixedLogitGSE: BETA,
     HybridChoiceModel: BETA,
+    MixedExplodedLogit: BETA,
 }
 
 
@@ -60,8 +61,7 @@ def test_experimental_models_are_marked_and_warn():
     """
     from SearchLibrium import MixedRandomRegret
 
-    for cls in (ExplodedLogit, MixedExplodedLogit, MixedRandomRegret,
-                MixedNested):
+    for cls in (ExplodedLogit, MixedRandomRegret, MixedNested):
         assert status_of(cls) == EXPERIMENTAL, cls.__name__
 
 

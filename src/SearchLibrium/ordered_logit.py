@@ -1998,508 +1998,402 @@ class ExplodedLogit:
 ''' CLASS FOR MIXED EXPLODED LOGIT (RANK-ORDERED LOGIT)        '''
 ''' ---------------------------------------------------------- '''
 
-class MixedExplodedLogit:
+class MixedExplodedLogit(ExplodedLogit):
+    """Mixed exploded (rank-ordered) logit with random coefficients.
+
+    The exploded choice situations come from ``ExplodedLogit`` (one row per
+    available alternative at each rank, carrying that alternative's own
+    attributes).  Random coefficients are integrated by simulation: for case
+    ``n`` and draw ``r`` the conditional logit probabilities of that case's
+    ranks multiply into ``L_nr``, and
+
+        log P_n = log( (1/R) sum_r L_nr ).
+
+    Draws are per case, so every rank of a case shares one coefficient vector;
+    integrating rank by rank would treat the ranking as independent choices
+    and is not the rank-ordered likelihood.
+
+    Parameter vector
+    ----------------
+    ``[b_0, ..., b_{K-1}, chol_0, ..., chol_{Kchol-1}]``: one coefficient per
+    design column (``intercept`` first when ``fit_intercept``), then the lower
+    triangle of the Cholesky factor of the random coefficients' covariance.
+    A random column's mean *is* its coefficient, so no attribute is
+    parameterised twice.  ``randvars`` selects the random columns.
+
+    Limitations
+    -----------
+    * Only normal (``'n'``) and log-normal (``'ln'``) random coefficients are
+      supported; other distributions raise ``ValueError``.
+    * Estimation requires JAX (``_jax=False`` raises), because the simulated
+      likelihood and its gradient are jitted.
+    * Standard errors are the observed-information inverse of the unpenalised
+      likelihood; penalties affect the estimates but not the covariance.
+
+    Status: ``BETA``.  Parameter recovery and the zero-heterogeneity invariant
+    are tested in ``tests/test_numerical_validation.py``; there is no
+    finite-difference gradient check or probability-invariant test yet.
     """
-    Mixed Exploded Logit (Rank-Ordered Logit) with Random Parameters.
-    
-    Extends the exploded logit to support random coefficients using
-    the MixedLogit infrastructure (Halton draws, JAX acceleration,
-    sd_penalty, etc.).
-    
-    Theory
-    ------
-    For a ranking A > B > C from choice set {A, B, C}, the mixed exploded logit
-    represents this as:
-    
-        P(A > B > C) = ∫ P(A > B > C | β) f(β) dβ
-    
-    where f(β) is the distribution of random coefficients.
-    
-    Each conditional choice is a Mixed MNL with the available set
-    shrinking after each selection.
-    
-    Parameters
-    ----------
-    X : array-like, shape (n_obs, n_vars)
-        Alternative-specific attributes in long format.
-    y : array-like, shape (n_obs,)
-        Choice indicator (1 = chosen at that position, 0 = not).
-    ids : array-like, shape (n_obs,)
-        Panel/observation identifiers.
-    ranks : array-like, shape (n_obs,)
-        Rank position (1 = first choice, 2 = second choice, etc.).
-    alt_var : array-like, shape (n_obs,)
-        Alternative identifiers.
-    randvars : dict[str, str]
-        Random variable specifications, e.g., {'TT': 'n', 'CO': 'ln'}
-    origin_var : array-like, optional
-        Origin identifiers for availability conditioning.
-    avail : array-like, optional
-        Binary availability.
-    varnames : list[str]
-        Variable names.
-    distributions : list[str]
-        Available distributions: ['n', 'ln', 'tn', 'u', 't']
-    n_draws : int
-        Number of Halton draws per individual.
-    halton_opts : dict
-        Halton options (antithetic, shuffled).
-    """
-    
-    # Setup assigns into JAX arrays in place and rebuilds V_fixed over every
-    # variable, so the model cannot be constructed reliably yet.
-    __status__ = "EXPERIMENTAL"
+
+    __status__ = "BETA"
+
+    _SUPPORTED_DISTS = ("n", "ln")
 
     def __init__(self, X, y, ids, ranks, alt_var, randvars,
                  origin_var=None, avail=None, varnames=None,
                  distributions=None, n_draws=1000, halton_opts=None,
                  fit_intercept=False, maxiter=2000, ftol=1e-6, gtol=1e-6,
                  reg_penalty=0.5, l1_penalty=0.1, sd_penalty=0.001,
-                  _jax=None):
-        import numpy as np
-        # None follows the global default engine (numba -> numpy, no JAX).
-        self._jax, self.np = resolve_jax_backend(_jax)
-        warn_if_experimental(self)
-        self.X = self.np.asarray(X, dtype=float)
-        self.y = self.np.asarray(y, dtype=float)
-        self.ids = self.np.asarray(ids)
-        self.ranks = self.np.asarray(ranks, dtype=int)
-        self.alt_var = self.np.asarray(alt_var)
-        self.randvars = randvars
-        self.origin_var = self.np.asarray(origin_var) if origin_var is not None else None
-        self.avail = self.np.asarray(avail, dtype=float) if avail is not None else self.np.ones_like(y, dtype=float)
-        self.varnames = varnames or [f"x{i}" for i in range(self.X.shape[1])]
-        self.distributions = distributions or ["n", "ln", "tn", "u", "t"]
-        self.n_draws = n_draws
-        self.halton_opts = halton_opts or {'antithetic': True, 'shuffled': True}
-        self.fit_intercept = fit_intercept
-        self.maxiter = maxiter
-        self.ftol = ftol
-        self.gtol = gtol
-        
-        # Penalties
-        self.reg_penalty = reg_penalty
-        self.l1_penalty = l1_penalty
-        self.sd_penalty = sd_penalty
-        
-        # Build exploded choice situations
-        self._build_exploded_choices()
-        
-        # Setup parameter structure for random coefficients
-        self._setup_random_params()
-        
-        # Generate Halton draws
-        self._generate_draws()
-        
-    def _setup_random_params(self):
-        """Setup parameter indices for mixed model.
-        
-        Parameter structure (following MixedLogit):
-        - bf: fixed coefficients for all variables (Kf)
-        - br_b: mean of random coefficients (Kr)
-        - chol: Cholesky factors for correlated random coeffs (Kchol)
-        - br_w: standard deviations of random coefficients (Kbw)
-        - bf_trans: Box-Cox lambda parameters (Kftrans)
-        - br_trans_b: mean of trans random coeffs (Krtrans)
-        - br_trans_w: sd of trans random coeffs
-        """
-        from collections import OrderedDict
-        
-        # Identify which variables are random
-        self.randvar_names = list(self.randvars.keys())
+                 draw_seed=0, _jax=None):
+        if _jax is False:
+            raise RuntimeError(
+                "MixedExplodedLogit evaluates its simulated likelihood with "
+                "JAX; construct it with _jax=None (default) or _jax=True.")
+        super().__init__(X=X, y=y, ids=ids, ranks=ranks, alt_var=alt_var,
+                         origin_var=origin_var, avail=avail,
+                         varnames=varnames, fit_intercept=fit_intercept,
+                         maxiter=maxiter, ftol=ftol, gtol=gtol, _jax=_jax)
+
+        self.randvars = dict(randvars or {})
+        self.randvar_names = [v for v in self.varnames if v in self.randvars]
         self.randvar_dists = [self.randvars[v] for v in self.randvar_names]
-        
-        # All variables in model (including random ones)
-        all_vars = list(self.varnames)
-        if self.fit_intercept:
-            all_vars = ['intercept'] + all_vars
-        
-        self.Kf = len(all_vars)  # Fixed coefficients (all vars)
-        self.Kr = len(self.randvar_names)  # Random coefficient means
-        self.correlationLength = self.Kr  # Full correlation by default
-        self.Kchol = int(self.correlationLength * (self.correlationLength + 1) / 2)
-        self.Kbw = self.Kr  # Standard deviations
-        
-        # Transformed variables (none for now in exploded logit)
-        self.Kftrans = 0
-        self.Krtrans = 0
-        
-        # Total parameters
-        self.nparams = (self.Kf + self.Kr + self.Kchol + self.Kbw + 
-                       self.Kftrans + 2 * self.Krtrans)
-        
-        # Parameter bounds
-        positive_bound = (0, float('inf'))
-        any_bound = (-float('inf'), float('inf'))
-        self.bounds = []
-        
-        # bf: any
-        self.bounds.extend([any_bound] * self.Kf)
-        # br_b: any
-        self.bounds.extend([any_bound] * self.Kr)
-        # chol: any
-        self.bounds.extend([any_bound] * self.Kchol)
-        # br_w: positive
-        self.bounds.extend([positive_bound] * self.Kbw)
-        # bf_trans: any
-        self.bounds.extend([any_bound] * self.Kftrans)
-        # br_trans_b: any
-        self.bounds.extend([any_bound] * self.Krtrans)
-        # br_trans_w: any
-        self.bounds.extend([any_bound] * self.Krtrans)
-        # lambda: (-5, 1)
-        lmda_bound = (-5, 1)
-        self.bounds.extend([lmda_bound] * self.Kftrans)
-        self.bounds.extend([lmda_bound] * self.Krtrans)
-        
-        self.bounds = self.np.array(self.bounds)
-        
-        # Initial parameters
-        self.params = self.np.zeros(self.nparams)
-        
-        # Initialize random coefficient means to small values
-        if self.Kr > 0:
-            self.params[self.Kf:self.Kf + self.Kr] = 0.1
-        # Initialize SDs to 0.5
-        if self.Kbw > 0:
-            self.params[self.Kf + self.Kr + self.Kchol:self.Kf + self.Kr + self.Kchol + self.Kbw] = 0.5
-        
-    def _generate_draws(self):
-        """Generate Halton draws for random coefficient integration."""
-        from scipy.stats import qmc
-        
-        if self.Kr == 0:
-            self.draws = self.np.empty((self.N, 0))
-            return
-            
-        # Use scipy's Halton sequence generator
-        sampler = qmc.Halton(d=self.Kr, scramble=True)
-        draws = sampler.random(n=self.n_draws * self.N)
-        draws = draws.reshape(self.N, self.n_draws, self.Kr)
-        
-        # Apply inverse CDF for each distribution
-        transformed_draws = self.np.zeros_like(draws)
-        for k, dist in enumerate(self.randvar_dists):
-            if dist == 'n':
-                transformed_draws[:, :, k] = self.np.asarray(
-                    self.np.array(draws[:, :, k])  # Already uniform
-                )
-            elif dist == 'ln':
-                # Log-normal: exp(normal)
-                transformed_draws[:, :, k] = self.np.exp(
-                    self.np.asarray(self.np.array(draws[:, :, k]))
-                )
-            elif dist == 't':
-                # Triangular: inverse CDF
-                transformed_draws[:, :, k] = self.np.sqrt(
-                    self.np.asarray(self.np.array(draws[:, :, k]))
-                )
-            else:
-                transformed_draws[:, :, k] = draws[:, :, k]
-        
-        self.draws = self.np.asarray(transformed_draws)
-    
-    def _build_exploded_choices(self):
-        """Build exploded choice situations from ranked data."""
-        unique_ids = self.np.unique(self.ids)
-        exploded_rows = []
-        
-        for uid in unique_ids:
-            mask = self.ids == uid
-            indiv_ranks = self.ranks[mask]
-            indiv_alts = self.alt_var[mask]
-            indiv_X = self.X[mask]
-            indiv_avail = self.avail[mask]
-            indiv_origin = self.origin_var[mask] if self.origin_var is not None else None
-            
-            sort_idx = self.np.argsort(indiv_ranks)
-            indiv_ranks = indiv_ranks[sort_idx]
-            indiv_alts = indiv_alts[sort_idx]
-            indiv_X = indiv_X[sort_idx]
-            indiv_avail = indiv_avail[sort_idx]
-            if indiv_origin is not None:
-                indiv_origin = indiv_origin[sort_idx]
-            
-            available = indiv_alts.copy()
-            for r_idx, (rank, alt) in enumerate(zip(indiv_ranks, indiv_alts)):
-                if not indiv_avail[r_idx]:
-                    continue
-                
-                for a_idx, a in enumerate(available):
-                    if a in indiv_alts[r_idx:]:
-                        avail_val = int(a == alt)
-                        orig_mask = (self.ids == uid) & (self.alt_var == a)
-                        orig_idx = self.np.where(orig_mask)[0]
-                        if len(orig_idx) > 0:
-                            exploded_rows.append({
-                                'uid': uid,
-                                'rank': int(rank),
-                                'alt': a,
-                                'chosen': avail_val,
-                                'X': indiv_X[a_idx] if a_idx < len(indiv_X) else self.np.zeros(self.X.shape[1]),
-                                'origin': indiv_origin[a_idx] if indiv_origin is not None else None,
-                                'avail': 1
-                            })
-                
-                available = available[self.np.array([a != alt for a in available])]
-        
-        self.exploded = exploded_rows
-        self.n_exploded = len(exploded_rows)
-        
-        # Build design matrices
-        self.exploded_X = self.np.array([r['X'] for r in exploded_rows])
-        self.exploded_y = self.np.array([r['chosen'] for r in exploded_rows])
-        self.exploded_ids = self.np.array([r['uid'] for r in exploded_rows])
-        self.exploded_ranks = self.np.array([r['rank'] for r in exploded_rows])
-        self.exploded_alts = self.np.array([r['alt'] for r in exploded_rows])
-        
-        # Map exploded rows to panel index for draws
-        self.exploded_panel = self.np.array([
-            self.np.where(unique_ids == r['uid'])[0][0] for r in exploded_rows
-        ])
-        
-        # Add intercept if needed
-        if self.fit_intercept:
-            self.exploded_X = self.np.column_stack([
-                self.np.ones(self.n_exploded),
-                self.exploded_X
-            ])
-        
-    def _loglik_single_draw(self, beta, draw_idx):
-        """Log-likelihood for a single draw across all individuals."""
-        # beta structure: [bf (Kf), br_b (Kr), chol (Kchol), br_w (Kbw), ...]
-        Kf, Kr, Kchol, Kbw = self.Kf, self.Kr, self.Kchol, self.Kbw
-        
-        bf = beta[:Kf]
-        br_b = beta[Kf:Kf+Kr]
-        chol_flat = beta[Kf+Kr:Kf+Kr+Kchol]
-        br_w = beta[Kf+Kr+Kchol:Kf+Kr+Kchol+Kbw]
-        
-        # Reconstruct Cholesky matrix
-        chol = self.np.zeros((Kr, Kr))
-        tril_indices = self.np.tril_indices(Kr)
-        chol = chol.at[tril_indices].set(chol_flat)
-        
-        # Random coefficient covariance: Σ = chol @ chol.T
-        Sigma = chol @ chol.T
-        
-        # Per-draw random coefficients
-        # beta_draw = br_b + L @ draw  where L = chol (lower triangular)
-        # Actually: br_w are the standard deviations (diagonal of L)
-        # So: beta_draw = br_b + L @ draw
-        draws = self.draws[:, draw_idx, :]  # (N, Kr)
-        
-        # Add fixed coefficients for non-random variables
-        # For random variables, use draw-specific coefficients
-        n_exploded = self.n_exploded
-        
-        # Build full coefficient vector per draw per panel
-        # Fixed part: same for all draws
-        V_fixed = self.exploded_X @ bf
-        
-        # Random part: varies by draw and panel
-        loglik = 0.0
-        for uid_idx, uid in enumerate(self.np.unique(self.exploded_ids)):
-            panel_mask = self.exploded_ids == uid
-            panel_draws = draws[uid_idx]  # (n_draws, Kr)
-            
-            for draw_idx in range(self.n_draws):
-                beta_draw = br_b + chol @ panel_draws[draw_idx] * br_w
-                
-                # Utility for this panel at this draw
-                # Map random variables to their positions in X
-                V_random = self.np.zeros(n_exploded)
-                for k, var in enumerate(self.randvar_names):
-                    # Find column index of this variable in exploded_X
-                    if var in self.varnames:
-                        col_idx = self.varnames.index(var)
-                        if self.fit_intercept:
-                            col_idx += 1
-                        V_random = V_random.at[self.exploded_panel == uid_idx].add(
-                            beta_draw[k] * self.exploded_X[self.exploded_panel == uid_idx, col_idx]
-                        )
-                
-                V_total = V_fixed + V_random
-                
-                # Compute log-likelihood for this draw
-                for rank in self.np.unique(self.exploded_ranks[panel_mask]):
-                    mask = panel_mask & (self.exploded_ranks == rank)
-                    if not self.np.any(mask):
-                        continue
-                    V_sit = V_total[mask]
-                    y_sit = self.exploded_y[mask]
-                    
-                    maxV = self.np.max(V_sit)
-                    expV = self.np.exp(V_sit - maxV)
-                    probs = expV / self.np.sum(expV)
-                    chosen_idx = self.np.where(y_sit == 1)[0]
-                    if len(chosen_idx) > 0:
-                        loglik += self.np.log(probs[chosen_idx[0]] + 1e-10)
-        
-        # Average over draws
-        loglik = loglik / self.n_draws
-        
-        # Regularization
-        if self.reg_penalty > 0:
-            loglik -= self.reg_penalty * self.np.sum(self.np.square(bf))
-        if self.l1_penalty > 0:
-            loglik -= self.l1_penalty * self.np.sum(self.np.abs(bf))
-        if self.sd_penalty > 0 and Kbw > 0:
-            loglik -= self.sd_penalty * self.np.sum(self.np.square(br_w))
-        
-        return loglik
-    
-    def _grad_single_draw(self, beta, draw_idx):
-        """Gradient for a single draw (placeholder - use JAX for real gradient)."""
-        # For now, use finite differences
-        eps = 1e-6
-        grad = self.np.zeros_like(beta)
-        f0 = self._loglik_single_draw(beta, draw_idx)
-        for i in range(len(beta)):
-            beta_plus = beta.at[i].add(eps) if hasattr(beta, 'at') else beta.copy()
-            if not hasattr(beta, 'at'):
-                beta_plus[i] += eps
-            f1 = self._loglik_single_draw(beta_plus, draw_idx)
-            grad = grad.at[i].set((f1 - f0) / eps) if hasattr(grad, 'at') else grad
-            if not hasattr(grad, 'at'):
-                grad[i] = (f1 - f0) / eps
-        return grad
-    
-    def _loglik(self, beta):
-        """Full log-likelihood averaging over draws."""
-        total_ll = 0.0
-        for d in range(self.n_draws):
-            total_ll += self._loglik_single_draw(beta, d)
-        return total_ll / self.n_draws
-    
-    def _grad(self, beta):
-        """Full gradient averaging over draws."""
-        total_grad = self.np.zeros_like(beta)
-        for d in range(self.n_draws):
-            total_grad += self._grad_single_draw(beta, d)
-        return total_grad / self.n_draws
-    
-    def fit(self, method='BFGS', start=None):
-        """Fit the mixed exploded logit model."""
-        if start is None:
-            start = self.params
-        
-        from scipy.optimize import minimize
-        
-        def neg_loglik(b):
-            return -self._loglik(b)
-        
-        def neg_grad(b):
-            return -self._grad(b)
-        
-        result = minimize(
-            fun=neg_loglik,
-            x0=start,
-            method=method,
-            jac=neg_grad if method in ['BFGS', 'L-BFGS-B', 'CG', 'Newton-CG'] else None,
-            bounds=self.bounds if method == 'L-BFGS-B' else None,
-            options={'maxiter': self.maxiter, 'ftol': self.ftol, 'gtol': self.gtol, 'disp': True}
-        )
-        
-        self.params = result.x
-        self.converged = result.success
-        self.loglik = -result.fun
-        self.result = result
-        self._compute_se()
-        return self
-    
-    def _compute_se(self):
-        """Compute standard errors via finite-difference Hessian."""
-        from scipy.optimize import approx_fprime
-        eps = 1e-5
-        try:
-            hess = approx_fprime(self.params, self._grad, eps)
-            cov = self.np.linalg.inv(-hess + 1e-8 * self.np.eye(len(self.params)))
-            self.stderr = self.np.sqrt(self.np.diag(cov))
-            self.zvalues = self.params / self.stderr
-            from scipy import stats
-            self.pvalues = 2 * (1 - stats.norm.cdf(self.np.abs(self.zvalues)))
-        except Exception:
-            self.stderr = self.np.ones_like(self.params)
-            self.zvalues = self.np.zeros_like(self.params)
-            self.pvalues = self.np.ones_like(self.params)
-    
-    def get_coeff(self):
-        return self.params
-    
-    def get_random_coeff_names(self):
-        """Return names of random coefficients."""
-        names = []
-        # Fixed coefficients
-        for v in self.varnames:
-            names.append(f"beta_{v}")
-        if self.fit_intercept:
-            names.insert(0, "beta_intercept")
-        # Random means
-        for v in self.randvar_names:
-            names.append(f"mean_{v}")
-        # Cholesky
+        self.distributions = list(distributions or self.randvar_dists)
+        self.n_draws = int(n_draws)
+        self.halton_opts = dict(halton_opts or {'antithetic': True,
+                                                'shuffled': True})
+        self.draw_seed = int(draw_seed)
+        self.reg_penalty = float(reg_penalty)
+        self.l1_penalty = float(l1_penalty)
+        self.sd_penalty = float(sd_penalty)
+
+        self._setup_random_params()
+        self._prepare_exploded_index()
+        self._generate_draws()
+        self._prepared = False
+        self._nll_jit = None
+        self._vg_jit = None
+        self._grad_jit = None
+        self._hessian_jit = None
+
+    # -- setup -----------------------------------------------------------
+    def _setup_random_params(self):
+        """One coefficient per design column, then the Cholesky factor."""
+        names = (['intercept'] if self.fit_intercept else []) + list(self.varnames)
+        unknown = [v for v in self.randvars if v not in self.varnames]
+        if unknown:
+            raise ValueError(f"randvars names not in varnames: {unknown}")
+        bad = [d for d in self.randvar_dists if d not in self._SUPPORTED_DISTS]
+        if bad:
+            raise ValueError(
+                f"unsupported random-parameter distribution(s) {bad}; "
+                f"MixedExplodedLogit supports {list(self._SUPPORTED_DISTS)}")
+
+        self.coef_names = names
+        self.K = len(names)
+        self.Kr = len(self.randvar_names)
+        self.rand_idx = np.array([names.index(v) for v in self.randvar_names],
+                                 dtype=np.int32)
+        self.is_ln = np.array([d == 'ln' for d in self.randvar_dists], dtype=bool)
+        self.Kchol = self.Kr * (self.Kr + 1) // 2
+        self.nparams = self.K + self.Kchol
+
+        # Positions of the Cholesky diagonal inside the flattened triangle.
+        self._chol_diag = (np.cumsum(np.arange(1, self.Kr + 1)) - 1
+                           if self.Kr else np.array([], dtype=int))
+
+        self.params = np.zeros(self.nparams)
+        self.params[self.rand_idx] = 0.1
+        if self.Kr:
+            self.params[self.K + self._chol_diag] = 0.5
+
+        bounds = [(-np.inf, np.inf)] * self.K
+        diag = set(int(i) for i in self._chol_diag)
         for i in range(self.Kchol):
-            names.append(f"chol_{i}")
-        # SDs
-        for v in self.randvar_names:
-            names.append(f"sd_{v}")
+            bounds.append((1e-8, np.inf) if i in diag else (-np.inf, np.inf))
+        self.bounds = np.array(bounds, dtype=float)
+
+    def _prepare_exploded_index(self):
+        """Case index, (case, rank) group index and one-hot vector for JAX."""
+        ids = np.asarray(self.exploded_ids)
+        ranks = np.asarray(self.exploded_ranks)
+        _, panel = np.unique(ids, return_inverse=True)
+        keys = np.stack([panel, ranks], axis=1)
+        _, group = np.unique(keys, axis=0, return_inverse=True)
+
+        self._panel = panel.astype(np.int32)
+        self._group = group.astype(np.int32)
+        self._n_groups = int(group.max()) + 1 if group.size else 0
+        self._n_cases = int(panel.max()) + 1 if panel.size else 0
+        self._onehot = np.asarray(self.exploded_y, dtype=float)
+        self._X = np.asarray(self.exploded_X, dtype=float)
+
+    def _generate_draws(self):
+        """Reproducible Halton draws, inverse-CDF transformed per case."""
+        from scipy.special import ndtri
+        from scipy.stats import qmc
+
+        if self.Kr == 0 or self.n_draws <= 0:
+            self.draws = np.empty((self._n_cases, 0, self.Kr))
+            return
+
+        antithetic = (bool(self.halton_opts.get('antithetic', False))
+                      and self.n_draws % 2 == 0)
+        n_base = self.n_draws // 2 if antithetic else self.n_draws
+        sampler = qmc.Halton(
+            d=self.Kr, scramble=bool(self.halton_opts.get('shuffled', True)),
+            seed=self.draw_seed)
+        u = sampler.random(n=self._n_cases * n_base).reshape(
+            self._n_cases, n_base, self.Kr)
+        draws = ndtri(np.clip(u, 1e-12, 1.0 - 1e-12))
+        if antithetic:
+            draws = np.concatenate([draws, -draws], axis=1)
+        self.draws = draws
+
+    # -- simulated likelihood -------------------------------------------
+    @staticmethod
+    def _jax_negloglik(theta, X, onehot, panel, group, n_groups, n_cases,
+                       draws, rand_idx, is_ln, K, Kr):
+        """Negative simulated rank-ordered log-likelihood (unpenalised)."""
+        import jax.numpy as jnp
+        from jax.scipy.special import logsumexp
+
+        R = draws.shape[1]
+        base = theta[:K]
+        chol = jnp.zeros((Kr, Kr)).at[jnp.tril_indices(Kr)].set(theta[K:])
+        means = base[rand_idx]
+
+        # L @ xi for every case and draw, then the distribution transform.
+        xi = jnp.einsum('nrk,lk->nrl', draws, chol)
+        beta_r = means[None, None, :] + xi
+        beta_r = jnp.where(is_ln[None, None, :], jnp.exp(beta_r), beta_r)
+        delta = beta_r - means[None, None, :]
+
+        # Utility of every exploded row under every draw of its case.
+        V = (X @ base)[:, None] + jnp.einsum(
+            'mk,mrk->mr', X[:, rand_idx], delta[panel])
+
+        # Masked log-softmax inside each (case, rank) choice situation.
+        gmax = jnp.zeros((n_groups, R)).at[group].max(V)
+        gsum = jnp.zeros((n_groups, R)).at[group].add(
+            jnp.exp(V - gmax[group]))
+        logp = V - (gmax[group] + jnp.log(gsum[group]))
+
+        # Product over ranks is a sum of log-probabilities within a case.
+        ll = jnp.zeros((n_cases, R)).at[panel].add(onehot[:, None] * logp)
+        return -jnp.sum(logsumexp(ll, axis=1) - jnp.log(R))
+
+    def _prepare(self):
+        """Trace inputs and closures.  Nothing is compiled until first use."""
+        if self._prepared:
+            return
+        import jax
+        import jax.numpy as jnp
+
+        jax.config.update("jax_enable_x64", True)
+        kernel_args = (
+            jnp.asarray(self._X), jnp.asarray(self._onehot),
+            jnp.asarray(self._panel), jnp.asarray(self._group),
+            self._n_groups, self._n_cases, jnp.asarray(self.draws),
+            jnp.asarray(self.rand_idx), jnp.asarray(self.is_ln),
+            self.K, self.Kr,
+        )
+        diag_idx = jnp.asarray(self._chol_diag)
+        K, Kr = self.K, self.Kr
+        reg, l1, sdp = self.reg_penalty, self.l1_penalty, self.sd_penalty
+
+        def negloglik(theta):
+            return self._jax_negloglik(theta, *kernel_args)
+
+        def penalised(theta):
+            coefs = theta[:K]
+            penalty = (0.5 * reg * jnp.sum(coefs ** 2)
+                       + l1 * jnp.sum(jnp.abs(coefs)))
+            if Kr:
+                penalty = penalty + sdp * jnp.sum(theta[K:][diag_idx] ** 2)
+            return negloglik(theta) + penalty
+
+        self._negloglik = negloglik
+        self._penalised = penalised
+        self._prepared = True
+
+    # Each transform is built (and therefore compiled) only when the caller
+    # needs it: ``_loglik`` must not pay for the Hessian, and a model that is
+    # never fitted must not compile at all.
+    def _nll_fn(self):
+        if self._nll_jit is None:
+            import jax
+            self._prepare()
+            self._nll_jit = jax.jit(self._negloglik)
+        return self._nll_jit
+
+    def _value_grad_fn(self):
+        if self._vg_jit is None:
+            import jax
+            self._prepare()
+            self._vg_jit = jax.jit(jax.value_and_grad(self._penalised))
+        return self._vg_jit
+
+    def _grad_fn(self):
+        if self._grad_jit is None:
+            import jax
+            self._prepare()
+            self._grad_jit = jax.jit(jax.grad(self._negloglik))
+        return self._grad_jit
+
+    def _hessian_fn(self):
+        if self._hessian_jit is None:
+            import jax
+            self._prepare()
+            self._hessian_jit = jax.jit(jax.hessian(self._negloglik))
+        return self._hessian_jit
+
+    def _objective(self, theta):
+        import jax.numpy as jnp
+        value, grad = self._value_grad_fn()(
+            jnp.asarray(np.asarray(theta, dtype=float)))
+        return float(value), np.asarray(grad, dtype=float)
+
+    def _loglik(self, theta):
+        """Unpenalised simulated log-likelihood at ``theta``."""
+        import jax.numpy as jnp
+        return -float(self._nll_fn()(
+            jnp.asarray(np.asarray(theta, dtype=float))))
+
+    def _grad(self, theta):
+        """Gradient of the penalised log-likelihood."""
+        return -np.asarray(self._objective(theta)[1], dtype=float)
+
+    # -- estimation ------------------------------------------------------
+    def fit(self, method='L-BFGS-B', start=None):
+        """Maximise the simulated likelihood (L-BFGS-B by default)."""
+        from time import time as _now
+        from scipy.optimize import minimize
+
+        theta0 = (np.asarray(self.params, dtype=float) if start is None
+                  else np.asarray(start, dtype=float))
+
+        key = str(method).upper()
+        options = {'maxiter': int(self.maxiter), 'disp': False}
+        bounds = None
+        if key in ('L-BFGS-B', 'TNC', 'SLSQP'):
+            options['ftol'] = self.ftol
+            options['gtol'] = self.gtol
+            bounds = [tuple(b) for b in self.bounds]
+        elif key in ('BFGS', 'CG'):
+            # ``ftol`` is not a BFGS option; passing it only earns a warning.
+            options['gtol'] = self.gtol
+
+        self.fit_start_time = _now()
+        result = minimize(self._objective, theta0, jac=True, method=method,
+                          bounds=bounds, options=options)
+
+        self.result = result
+        self.params = np.asarray(result.x, dtype=float)
+        self.loglik = self._loglik(self.params)
+        self.converged = bool(result.success)
+        self.nit = int(getattr(result, 'nit', 0))
+        self._compute_covariance()
+        return self
+
+    @staticmethod
+    def _invert_information(H):
+        """Invert an information matrix, refusing singular/indefinite ones."""
+        H = (np.asarray(H, dtype=float) + np.asarray(H, dtype=float).T) / 2.0
+        if not np.all(np.isfinite(H)):
+            raise ValueError("non-finite information matrix")
+        diagonal = np.diag(H)
+        if np.any(diagonal <= 0):
+            raise ValueError("non-positive information diagonal")
+        scale = np.sqrt(diagonal)
+        scaled = H / np.outer(scale, scale)
+        eig = np.linalg.eigvalsh(scaled)
+        if eig[0] <= max(eig[-1] * 1e-10, 0.0):
+            raise ValueError("singular or non-positive information matrix")
+        return np.linalg.inv(scaled) / np.outer(scale, scale)
+
+    def _finite_difference_hessian(self, theta):
+        import jax.numpy as jnp
+        eps = 1e-5
+        columns = []
+        for i in range(self.nparams):
+            step = np.zeros_like(theta)
+            step[i] = eps
+            gp = np.asarray(self._grad_fn()(jnp.asarray(theta + step)))
+            gm = np.asarray(self._grad_fn()(jnp.asarray(theta - step)))
+            columns.append((gp - gm) / (2 * eps))
+        return np.column_stack(columns)
+
+    def _compute_covariance(self):
+        """Observed-information covariance at the estimate, penalties excluded."""
+        import jax.numpy as jnp
+        from scipy.stats import norm
+
+        try:
+            H = np.asarray(self._hessian_fn()(jnp.asarray(self.params)),
+                          dtype=float)
+            self.Hinv = self._invert_information(H)
+            self.covariance_status = 'observed'
+            self.covariance_message = ''
+        except Exception as exc:
+            try:
+                H = self._finite_difference_hessian(self.params)
+                self.Hinv = self._invert_information(H)
+                self.covariance_status = 'finite_difference'
+                self.covariance_message = f"Autodiff information failed: {exc}"
+            except Exception as fallback:
+                self.Hinv = None
+                self.covariance_status = 'failed'
+                self.covariance_message = (
+                    f"Autodiff: {exc}; finite difference: {fallback}")
+
+        if self.Hinv is None:
+            # Never substitute fake standard errors for a failed covariance.
+            self.stderr = np.full(self.nparams, np.nan)
+            self.zvalues = np.full(self.nparams, np.nan)
+            self.pvalues = np.full(self.nparams, np.nan)
+        else:
+            self.stderr = np.sqrt(np.clip(np.diag(self.Hinv), 0.0, None))
+            with np.errstate(divide='ignore', invalid='ignore'):
+                self.zvalues = np.where(self.stderr > 0,
+                                        self.params / self.stderr, np.nan)
+            self.pvalues = np.where(np.isfinite(self.zvalues),
+                                    2 * (1 - norm.cdf(np.abs(self.zvalues))),
+                                    np.nan)
+        self.signif_lb = self.params - 1.96 * self.stderr
+        self.signif_ub = self.params + 1.96 * self.stderr
+
+    def _compute_se(self):
+        self._compute_covariance()
+
+    # -- reporting -------------------------------------------------------
+    def get_random_coeff_names(self):
+        names = list(self.coef_names)
+        if self.Kr:
+            rows, cols = np.tril_indices(self.Kr)
+            for r, c in zip(rows, cols):
+                if r == c:
+                    names.append(f"sd_{self.randvar_names[r]}")
+                else:
+                    names.append(
+                        f"chol_{self.randvar_names[r]}_{self.randvar_names[c]}")
         return names
-    
+
     def report(self):
-        """Print model summary."""
+        """Print the coefficient table and fit summary."""
         import pandas as pd
-        names = self.get_random_coeff_names()
+        names = self.get_random_coeff_names()[:self.nparams]
         df = pd.DataFrame({
-            'Variable': names[:len(self.params)],
+            'Variable': names,
             'Coefficient': self.params,
             'StdErr': self.stderr,
             'z-value': self.zvalues,
-            'p-value': self.pvalues
+            'p-value': self.pvalues,
         })
         print(df.to_string(index=False))
         print(f"\nLog-likelihood: {self.loglik:.4f}")
-        print(f"Converged: {self.converged}")
-        print(f"N exploded: {self.n_exploded}")
-        print(f"N draws: {self.n_draws}")
-
-    def evaluate(self, solution):
-        return self.mod.evaluate(solution, False)
-
-    def update_best(self):
-    # {
-        if self.current_score > self.best_score:
-            self.best_score = self.current_score
-            self.best = self.current
-            self.improved_best = True
-    # }
-
-    def run(self):
-    # {
-        no_impr = 0
-        for iter in range(self.maxiter):
-        # {
-            self.perturb_beta()
-            self.perturb_threshold()
-            if iter % 200 == 0: self.local_search()
-
-            # Optional:
-            #if self.improved_best == False:
-            #    no_impr += 1
-
-            #if no_impr >= 10:
-            #    self.restore_best()
-            #    no_impr = 0
-
-            self.t = self.t * self.rate  # Revise temperature
-            self.step += 1
-
-            print("step=",self.step,"; t=", self.t,"; current=",self.current_score, "(best=", self.best_score,")")
-        # }
-        self.restore_best()
-        return self.best, self.best_score
-    # }
-# }
+        print(f"Converged: {self.converged} (status: {self.covariance_status})")
+        print(f"N exploded choice situations: {self.n_exploded}")
+        print(f"N draws: {self.n_draws}   Cases: {self._n_cases}")
 
 
 ''' ---------------------------------------------------------- '''

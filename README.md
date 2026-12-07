@@ -343,7 +343,7 @@ The status is on the class itself (`Model.__status__`):
 | `MixedRandomRegret` | `EXPERIMENTAL` — reconciliation with the RRM likelihood is still open (issue #8). |
 | `MixedNested` | `EXPERIMENTAL` — setup and estimation are incomplete. |
 | `ExplodedLogit` | `EXPERIMENTAL` — the rank-ordered likelihood is validated, but `fit` reports convergence incorrectly. |
-| `MixedExplodedLogit` | `EXPERIMENTAL` — cannot be constructed reliably yet. |
+| `MixedExplodedLogit` | `BETA` — rewritten simulated rank-ordered likelihood; recovery and zero-heterogeneity tests pass in `tests/test_numerical_validation.py`, no gradient check yet. |
 
 ---
 
