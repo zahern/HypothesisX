@@ -168,6 +168,19 @@ def test_lbfgs_and_design_override():
     assert np.isfinite(model.cov_params()).all().all()
 
 
+def test_optimizer_fallback_does_not_reenter_jax(monkeypatch):
+    import scipy.optimize
+
+    X, y, avail, _ = _data("mixed")
+    model = _model(X, y, avail)
+    monkeypatch.setattr(scipy.optimize, "minimize",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("forced")))
+    model.fit()
+    assert model.converged
+    assert model.covariance_status == "opg"
+    assert model._jax
+
+
 def test_covariance_is_invariant_to_units():
     X, y, avail, _ = _data("alternating")
     base = _model(X, y, avail)

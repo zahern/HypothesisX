@@ -1247,7 +1247,11 @@ class MultinomialLogit(DiscreteChoiceModel):
 
         except Exception as e:
             print(f"[JAX optimizer] falling back to scipy: {e}")
-            return self.scipy_bfgs_optimization(
-                betas, X, y, weights, avail,
-                self.maxiter, self.ftol, self.gtol, True, False)
+            self._jax = False
+            try:
+                return self.scipy_bfgs_optimization(
+                    betas, X, y, weights, avail,
+                    self.maxiter, self.ftol, self.gtol, True, False)
+            finally:
+                self._jax = True
 # }
