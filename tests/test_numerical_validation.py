@@ -486,6 +486,8 @@ def test_probit_reports_usable_covariance_and_inference(fitted_probit):
     assert se.shape == est.shape
     assert np.all(np.isfinite(se))
     assert np.all(se > 0.0)
+    assert model.covariance_status == "opg"
+    assert model.covariance_message == ""
 
     cov = np.asarray(model.cov_params(), dtype=float)
     assert cov.shape == (est.size, est.size)
@@ -518,6 +520,31 @@ def test_probit_reports_usable_covariance_and_inference(fitted_probit):
     assert np.all((ratio > 0.7) & (ratio < 1.4)), f"se ratio {ratio}"
 
     assert np.all(np.abs(est - PROBIT_TRUE_BETA) < 3.0 * se)
+
+
+def test_probit_reports_covariance_status_on_the_model(fitted_probit):
+    """``fit`` promises a covariance report on the model, not only the result.
+
+    The optimiser result is internal; callers read ``model.covariance_status``.
+    A healthy fit must say ``opg`` with no message, and a singular score outer
+    product must flip the model to ``failed`` with an explanation instead of
+    leaving the attribute unset, which reads as "no covariance information"
+    rather than "the covariance is unusable".
+    """
+    assert fitted_probit.covariance_status == "opg"
+    assert fitted_probit.covariance_message == ""
+    assert fitted_probit.Hinv is not None
+
+    X, y = _probit_data(n=400)
+    X = X.copy()
+    X[:, :, 1] = X[:, :, 0]          # collinear attribute -> singular scores
+    singular = _probit_model(X, y, maxiter=2000, l1_penalty=0.0,
+                             l2_penalty=0.0)
+    singular.fit()
+
+    assert singular.covariance_status == "failed"
+    assert "singular" in singular.covariance_message.lower()
+    assert singular.Hinv is None
 
 
 # ---------------------------------------------------------------------------

@@ -277,10 +277,17 @@ class MultinomialProbit(MultinomialLogit):
         # describe the estimate and not the optimiser's last trial step.
         self.get_loglik_and_gradient(result.x, X, y, weights, avail)
         result['hess_inv'] = self.Hinv
-        result['covariance_status'] = 'opg' if self.Hinv is not None else 'failed'
-        result['covariance_message'] = (
+
+        # ``fit``'s contract (documented above) is that the model, not just the
+        # optimiser result, reports how the covariance was obtained.  The
+        # parent leaves this to ``MultinomialLogit.fit``, which only copies it
+        # for ``type(self) is MultinomialLogit``, so the probit has to set it.
+        self.covariance_status = 'opg' if self.Hinv is not None else 'failed'
+        self.covariance_message = (
             '' if self.Hinv is not None
             else 'Score outer product is singular or non-finite')
+        result['covariance_status'] = self.covariance_status
+        result['covariance_message'] = self.covariance_message
         return result
 
     def get_loglik_and_gradient(self, betas, X, y, weights, avail):
