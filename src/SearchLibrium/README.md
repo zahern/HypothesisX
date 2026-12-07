@@ -207,6 +207,7 @@ Your dataframe must be in **long format** — one row per alternative per observ
 | `"nested_logit"` | Nested Logit (requires `nests=` and `lambdas=` kwargs) | ✓ |
 | `"ordered_logit"` | Ordered Logit | ✓ |
 | `"latent_class_mixed_logit"` | Latent Class Mixed Logit (population segmentation) | ✓ |
+| `"hybrid_choice"` | Hybrid Choice / ICLV: structural equations drive latent variables that enter utility | ✓ |
 
 ---
 
@@ -615,6 +616,69 @@ constraints = latent_class_constraints() # templated latent class setup
 ```
 
 See [jax_models_examples.ipynb](jax_models_examples.ipynb) for detailed working examples with all constraint patterns.
+
+---
+
+### Hybrid choice (ICLV): structural equations inside the search
+
+The hybrid choice model couples a discrete choice model to a **structural
+equation model** of one or more latent variables:
+
+```
+structural:   eta_l  = z_i' gamma_l + zeta_l,        zeta_l ~ N(0, 1)
+measurement:  I_im   = alpha_lm + lambda_lm * eta_l + nu_im
+utility:      U_ij   = x_ij' theta + beta_lj * eta_il + ASC_j + e_ij
+```
+
+The indicator battery measures the attitude; the structural equation says
+which observables move it; the utility equation lets it explain choice. The
+model is fitted by full-information maximum simulated likelihood, and the
+search treats the *latent-variable half* as part of the specification:
+
+* which indicators load on which latent variable (`perturb_hybrid_indicator`),
+* which covariates enter which structural equation (`perturb_hybrid_structural`),
+* which latent variables enter the utility (`perturb_hybrid_lv`),
+* which model class to use, alongside every other model type (`perturb_model_t`).
+
+```python
+params = Parameters(
+    criterions = [("bic", -1)],
+    df         = df,                       # long format, one row per alt
+    varnames   = ["cost", "time"],
+    asvarnames = ["cost", "time"],
+    isvarnames = [],
+    choice_set = ["car", "bus", "bike"],
+    choices    = df["choice"].values,
+    alt_var    = df["alt"].values,
+    choice_id  = df["CHID"].values,
+    ind_id     = df["ID"].values,
+    base_alt   = "bike",
+    models     = ["multinomial", "hybrid_choice"],
+    # the searchable latent-variable design (data columns)
+    hybrid_spec = {
+        "attitude": {
+            "indicators": ["att1", "att2", "att3"],   # measurement model
+            "structural": ["income", "age", "city"],  # structural equation
+        },
+    },
+    hybrid_draws = 32,      # simulated draws over the latent distribution
+    p_val        = 0.05,
+)
+
+best = call_siman(params, init_sol=None, id_num=1)
+best["model_n"], best["latent_spec"], best["hybrid_lvs"]
+```
+
+**Identification.** `Var(zeta_l) = 1` fixes the latent scale, the structural
+equation has no free intercept (a constant shift of `eta` would be absorbed by
+the ASCs), and each latent variable carries one utility loading per non-base
+alternative. Estimates are reported in the positive-loading orientation.
+
+**Ranking.** The model is *fitted* on the joint likelihood of the choices and
+the indicator battery, but AIC/BIC rank on the **choice-part** likelihood
+(`model.choice_loglik`, latent variables integrated out, `model.joint_loglik`
+is the full-information value), so a hybrid model competes directly with a
+plain logit on the same dependent data.
 
 ---
 

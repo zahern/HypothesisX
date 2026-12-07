@@ -330,6 +330,12 @@ class TA(Search):
         if self.param.ps_cor is None or self.param.ps_cor:
             choices.append(self.perturb_corfeature)
 
+        if getattr(self.param, 'hybrid_spec', None) and \
+                'hybrid_choice' in (self.param.avail_models or []):
+            choices.extend([self.perturb_hybrid_indicator,
+                            self.perturb_hybrid_structural,
+                            self.perturb_hybrid_lv])
+
         if self.optimise_class:
             if sol['class_params_spec'] is not None:
                 choices.append(self.perturb_class_paramfeature)

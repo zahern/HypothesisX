@@ -972,6 +972,7 @@ _SUPPORTED_MODELS = [
     "multinomial", "mixed_logit", "mixed_logit_gse", "random_regret",
     "mixed_random_regret", "nested_logit", "mixed_nested", "ordered_logit",
     "larch_mnl", "larch_nested", "larch_mixed", "larch_latent_class",
+    "hybrid_choice",
 ]
 
 

@@ -590,6 +590,11 @@ class SA(Search):
                 choices.extend([self.perturb_distribution] * max(1, l_a))
             if self.param.avail_models is not None and len(self.param.avail_models) > 1:
                 choices.append(self.perturb_model_t)
+            if getattr(self.param, 'hybrid_spec', None) and \
+                    'hybrid_choice' in (self.param.avail_models or []):
+                choices.extend([self.perturb_hybrid_indicator,
+                                self.perturb_hybrid_structural,
+                                self.perturb_hybrid_lv])
             if self.param.ps_bctrans is not None and self.param.allow_bcvars:
                 choices.append(self.perturb_bcfeature)
             if self.param.ps_cor is not None and self.param.allow_corvars:
@@ -1015,6 +1020,14 @@ class SA(Search):
 
             choices.append(self.perturb_model_t)
             #raise('does this work')
+
+        # Hybrid choice (ICLV): explore the measurement model, the structural
+        # equations and which latent variables enter utility.
+        if getattr(self.param, 'hybrid_spec', None) and \
+                'hybrid_choice' in (self.param.avail_models or []):
+            choices.extend([self.perturb_hybrid_indicator,
+                            self.perturb_hybrid_structural,
+                            self.perturb_hybrid_lv])
 
 
         if self.param.ps_bctrans is not None and self.param.allow_bcvars:

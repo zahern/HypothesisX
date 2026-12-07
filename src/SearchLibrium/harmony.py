@@ -548,6 +548,16 @@ class HarmonySearch(Search):
         if self.param.avail_models is not None and len(self.param.avail_models) > 1:
             small_adjustments.append(('chg_model', self.perturb_model_t))
 
+        # Hybrid choice (ICLV): measurement model, structural equation and
+        # latent-variable membership in the utility.
+        if getattr(self.param, 'hybrid_spec', None) and \
+                'hybrid_choice' in (self.param.avail_models or []):
+            small_adjustments.extend([
+                ('hyb_indicator', self.perturb_hybrid_indicator),
+                ('hyb_structural', self.perturb_hybrid_structural),
+                ('hyb_lv', self.perturb_hybrid_lv),
+            ])
+
         # Apply n_changes small adjustments
         for _ in range(n_changes):
             if not small_adjustments:

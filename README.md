@@ -279,6 +279,7 @@ Pass any subset to `models=[...]`. All are estimated by JAX-accelerated MLE.
 | `"nested_logit"` | Nested Logit | Requires `nests={...}` and `lambdas={...}` kwargs. |
 | `"mixed_nested"` | Mixed Nested Logit | Nested structure + random parameters. Not yet usable: setup and estimation are incomplete. |
 | `"ordered_logit"` | Ordered Logit | For ordinal responses. |
+| `"hybrid_choice"` | Hybrid Choice (ICLV) | Structural equations drive latent variables that enter utility; needs `hybrid_spec={latent: {"indicators": [...], "structural": [...]}}`. |
 
 Example — nested logit search:
 
