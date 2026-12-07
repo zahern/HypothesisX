@@ -1798,6 +1798,14 @@ class ExplodedLogit:
                 indiv_origin = indiv_origin[sort_idx]
             
             # Build exploded sequence: for each rank, available = remaining alternatives
+            # Map every alternative to *its own* design row.  ``available``
+            # shrinks as ranks are consumed, so its position no longer indexes
+            # ``indiv_X`` (which stays aligned with ``indiv_alts``); reading X
+            # by position assigned rank-2+ alternatives the wrong attributes.
+            row_of_alt = {int(a): indiv_X[i] for i, a in enumerate(indiv_alts)}
+            origin_of_alt = ({int(a): indiv_origin[i] for i, a in enumerate(indiv_alts)}
+                             if indiv_origin is not None else None)
+
             available = indiv_alts.copy()
             for r_idx, (rank, alt) in enumerate(zip(indiv_ranks, indiv_alts)):
                 # Only include if available
@@ -1806,7 +1814,7 @@ class ExplodedLogit:
                 
                 # Create choice situation for this rank
                 # Available alternatives = those not yet chosen
-                chosen_mask = self.np.isin(available, [alt])  # current choice
+                chosen_mask = self.np.isin(available, self.np.asarray([alt]))  # current choice
                 unchosen_mask = ~chosen_mask
                 
                 # Add rows for available alternatives at this rank
@@ -1822,8 +1830,8 @@ class ExplodedLogit:
                                 'rank': int(rank),
                                 'alt': a,
                                 'chosen': int(a == alt),
-                                'X': indiv_X[a_idx] if a_idx < len(indiv_X) else self.np.zeros(self.X.shape[1]),
-                                'origin': indiv_origin[a_idx] if indiv_origin is not None else None,
+                                'X': row_of_alt[int(a)],
+                                'origin': origin_of_alt[int(a)] if origin_of_alt is not None else None,
                                 'avail': 1
                             })
                 

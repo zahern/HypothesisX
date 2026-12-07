@@ -9,7 +9,15 @@ CI run:
 * probability invariants (finite, non-negative, sum to one, unavailable
   alternatives excluded),
 * agreement between the JAX objective/gradient and finite differences, plus
-  agreement between the JAX and NumPy objectives on the same parameters.
+  agreement between the JAX and NumPy objectives on the same parameters,
+* probability invariants and parameter recovery for the probit, exploded
+  logit and logistic-regression wrappers, and the reported inference for
+  Random Regret (standard errors, z-values, confidence intervals).
+
+Two known gaps are marked below rather than papered over: ``MultinomialProbit``
+has no recovery test because ``fit`` drives the multinomial-logit JAX objective
+(so it estimates a logit, not a probit, likelihood), and ``MixedExplodedLogit``
+cannot be constructed at all yet.
 
 Tolerances are deliberately loose enough to survive simulation error across
 platforms, but tight enough that a wrong sign, a dropped heterogeneity term or
@@ -20,7 +28,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from SearchLibrium import MixedLogit
+from SearchLibrium import (ExplodedLogit, LogisticRegression, MixedLogit,
+                           MixedExplodedLogit, MultinomialProbit)
 from SearchLibrium.rrm import RandomRegret
 
 # ---------------------------------------------------------------------------
@@ -248,3 +257,351 @@ def test_jax_gradient_matches_finite_differences_random_regret():
         fd[k] = (float(RandomRegret._jax_rrm_negloglik(jnp.asarray(up), X_jax, y_jax))
                  - float(RandomRegret._jax_rrm_negloglik(jnp.asarray(dn), X_jax, y_jax))) / (2 * eps)
     np.testing.assert_allclose(grad, fd, rtol=0, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# Multinomial probit (pairwise-normal approximation)
+# ---------------------------------------------------------------------------
+# Choices are drawn from the model's own pairwise kernel
+#   P(j) ∝ ∏_{k≠j} Φ((V_j - V_k) / √2),
+# which is what the likelihood maximises, so the maximum-likelihood estimate
+# must sit near the parameters that generated the sample.
+PROBIT_TRUE_BETA = np.array([0.9, -0.6])
+
+
+def _probit_data(n=500, j=3, seed=7):
+    rng = np.random.default_rng(seed)
+    X = rng.uniform(0.5, 4.0, size=(n, j, PROBIT_TRUE_BETA.size))
+
+    probe = MultinomialProbit()
+    probe.setup(X=X.reshape(-1, PROBIT_TRUE_BETA.size), y=np.zeros(n * j),
+                varnames=["a1", "a2"], alts=np.arange(j), isvars=[],
+                ids=np.repeat(np.arange(n), j))
+    probs = np.asarray(
+        probe.compute_probabilities(PROBIT_TRUE_BETA, probe.X, probe.avail),
+        dtype=float)
+    chosen = np.array([rng.choice(j, p=row) for row in probs])
+
+    y = np.zeros((n, j))
+    y[np.arange(n), chosen] = 1.0
+    return X, y
+
+
+def _probit_model(X, y, **setup_kw):
+    n, j, k = X.shape
+    model = MultinomialProbit()
+    model.setup(X=X.reshape(-1, k), y=y.reshape(-1), varnames=["a1", "a2"],
+                alts=np.arange(j), isvars=[], ids=np.repeat(np.arange(n), j),
+                **setup_kw)
+    return model
+
+
+def test_probit_probabilities_are_valid_and_respect_availability():
+    """The probit kernel returns a probability vector, with zeros off the menu.
+
+    The pairwise product is only normalised inside ``compute_probabilities``,
+    so a kernel that skipped normalisation, or that built the difference with
+    the wrong sign, would fail here.
+    """
+    X, y = _probit_data(n=200)
+    model = _probit_model(X, y)
+    probs = np.asarray(model.compute_probabilities(PROBIT_TRUE_BETA, model.X,
+                                                   model.avail), dtype=float)
+    n, j = probs.shape
+    assert probs.shape == (n, j)
+    assert np.all(np.isfinite(probs))
+    assert np.all(probs >= 0.0)
+    np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-10)
+
+    avail = np.ones((n, j))
+    avail[:25, 1] = 0.0
+    masked = np.asarray(model.compute_probabilities(PROBIT_TRUE_BETA, model.X,
+                                                    avail), dtype=float)
+    assert np.all(masked[:25, 1] == 0.0)
+    assert np.all(masked[:25, [0, 2]] > 0.0)
+    np.testing.assert_allclose(masked.sum(axis=1), 1.0, atol=1e-10)
+
+
+def test_probit_score_matches_finite_differences():
+    """The analytic pairwise score must be the derivative of the likelihood.
+
+    Penalties are switched off because the penalised fit uses a score that
+    omits the penalty derivative (recorded as a known defect); with them on,
+    the two sides differ by exactly that missing term and the test would
+    measure the defect rather than the kernel.
+    """
+    X, y = _probit_data(n=500)
+    model = _probit_model(X, y, l2_penalty=0.0, l1_penalty=0.0)
+
+    def objective(beta):
+        return float(model.get_loglik_and_gradient(
+            np.asarray(beta, dtype=float), model.X, model.y, None, model.avail)[0])
+
+    for point in (PROBIT_TRUE_BETA, np.array([0.4, -0.2])):
+        value, grad = model.get_loglik_and_gradient(
+            point, model.X, model.y, None, model.avail)[:2]
+        assert np.isfinite(value)
+        grad = np.asarray(grad, dtype=float)
+        assert np.all(np.isfinite(grad))
+
+        eps = 1e-6
+        fd = np.empty_like(grad)
+        for k in range(grad.size):
+            up = point.copy()
+            dn = point.copy()
+            up[k] += eps
+            dn[k] -= eps
+            fd[k] = (objective(up) - objective(dn)) / (2 * eps)
+        np.testing.assert_allclose(grad, fd, rtol=1e-6, atol=1e-5,
+                                   err_msg=f"score mismatch at {point}")
+
+
+@pytest.mark.skip(
+    reason="MultinomialProbit.fit does not optimise the probit likelihood: the "
+           "default JAX path calls MultinomialLogit.optimize, which hardcodes "
+           "_jax_mnl_negloglik, so the estimate is a logit MLE of probit-generated "
+           "data (measured ~1.78x the true coefficients, i.e. the pi/sqrt(3) "
+           "logit-vs-normal scale). Needs an optimize() that dispatches on the "
+           "model's own likelihood before recovery can be asserted.")
+def test_probit_recovers_coefficients():
+    """Would check that the MLE recovers the generating pairwise-probit betas."""
+    X, y = _probit_data(n=800)
+    model = _probit_model(X, y, maxiter=2000)
+    model.fit()
+    est = np.asarray(model.coeff_est, dtype=float)
+    np.testing.assert_allclose(est, PROBIT_TRUE_BETA, atol=0.25)
+
+
+# ---------------------------------------------------------------------------
+# Exploded logit (rank-ordered logit)
+# ---------------------------------------------------------------------------
+EXPLODED_TRUE_BETA = np.array([1.0, -0.5])
+
+
+def _ranking_data(n=800, j=3, seed=3):
+    """Full rankings drawn from a rank-ordered logit with a known beta."""
+    rng = np.random.default_rng(seed)
+    X = rng.uniform(0.2, 3.0, size=(n, j, EXPLODED_TRUE_BETA.size))
+    ranks = np.zeros((n, j), dtype=int)
+    for i in range(n):
+        remaining = list(range(j))
+        V = X[i] @ EXPLODED_TRUE_BETA
+        for r in range(j - 1):
+            e = np.exp(V[remaining] - V[remaining].max())
+            pick = rng.choice(len(remaining), p=e / e.sum())
+            ranks[i, remaining[pick]] = r + 1
+            remaining.pop(pick)
+        ranks[i, remaining[0]] = j
+    return X, ranks
+
+
+def _exploded_model(X, ranks):
+    """NumPy backend: the JAX path is correct but an order of magnitude slower."""
+    n, j, k = X.shape
+    return ExplodedLogit(
+        X=X.reshape(-1, k), y=np.zeros(n * j), ids=np.repeat(np.arange(n), j),
+        ranks=ranks.reshape(-1), alt_var=np.tile(np.arange(j), n),
+        varnames=["a1", "a2"], _jax=False)
+
+
+@pytest.fixture(scope="module")
+def fitted_exploded():
+    X, ranks = _ranking_data()
+    model = _exploded_model(X, ranks)
+    model.fit()
+    return model
+
+
+def test_exploded_logit_expands_rankings_with_their_own_attributes():
+    """Every exploded row must carry the attributes of *its* alternative.
+
+    The available set shrinks after each rank, so indexing the design matrix by
+    position in that set hands rank-2+ alternatives somebody else's attributes;
+    a model fitted that way is biased even though the code runs.
+    """
+    n, j, _ = 40, 3, 2
+    X, ranks = _ranking_data(n=n, j=j)
+    model = _exploded_model(X, ranks)
+
+    # Each ranking explodes into J + (J-1) + ... + 1 choice situations.
+    assert model.n_exploded == n * (j * (j + 1) // 2)
+
+    for row in model.exploded:
+        np.testing.assert_allclose(
+            np.asarray(row["X"], dtype=float), X[int(row["uid"])][int(row["alt"])],
+            err_msg=f"uid {row['uid']} rank {row['rank']} alt {row['alt']} "
+                    "carries another alternative's attributes")
+
+    # Exactly one chosen alternative per (individual, rank).
+    chosen = np.zeros((n, j + 1))
+    for row in model.exploded:
+        chosen[int(row["uid"]), int(row["rank"])] += int(row["chosen"])
+    assert np.all(chosen[:, 1:] == 1.0)
+
+
+def test_exploded_logit_recovers_coefficients(fitted_exploded):
+    """The rank-ordered logit MLE must recover the ranking's true betas."""
+    model = fitted_exploded
+    est = np.asarray(model.params, dtype=float)
+    assert est.shape == EXPLODED_TRUE_BETA.shape
+    assert np.all(np.isfinite(est))
+    assert np.isfinite(model.loglik)
+    # A wrong available-set construction (the attributes bug above, or removing
+    # the chosen alternative from the wrong set) moves both signs and sizes.
+    np.testing.assert_allclose(est, EXPLODED_TRUE_BETA, atol=0.15)
+
+    stderr = np.asarray(model.stderr, dtype=float)
+    assert np.all(np.isfinite(stderr))
+    assert np.all(stderr > 0.0)
+
+
+@pytest.mark.skip(
+    reason="MixedExplodedLogit cannot be constructed: _setup_random_params assigns "
+           "into a JAX array in place, _generate_draws reads self.N (never set), "
+           "_loglik_single_draw uses numpy .at and rebuilds V_fixed over every "
+           "variable so random attributes are counted twice, and each draw loops "
+           "over all draws again (quadratic in n_draws). It needs a rewrite before "
+           "invariants or recovery can be asserted.")
+def test_mixed_exploded_logit_recovers_coefficients():
+    """Would check that mixing in a random coefficient still recovers the betas."""
+    X, ranks = _ranking_data(n=600)
+    n, j, k = X.shape
+    model = MixedExplodedLogit(
+        X=X.reshape(-1, k), y=np.zeros(n * j), ids=np.repeat(np.arange(n), j),
+        ranks=ranks.reshape(-1), alt_var=np.tile(np.arange(j), n),
+        randvars={"a1": "n"}, varnames=["a1", "a2"], n_draws=100, _jax=False)
+    model.fit()
+    est = np.asarray(model.params, dtype=float)
+    np.testing.assert_allclose(est[:k], EXPLODED_TRUE_BETA, atol=0.30)
+
+
+# ---------------------------------------------------------------------------
+# Logistic regression (binary logit)
+# ---------------------------------------------------------------------------
+# eta = 0.4 + 1.2 x1 - 0.7 x2 on the event alternative, so the coefficients are
+# log-odds effects and nothing is absorbed by the base alternative.
+LOGIT_TRUE_BETA = np.array([1.2, -0.7, 0.4])
+
+
+def _logit_data(n=1500, seed=1):
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, 2))
+    eta = LOGIT_TRUE_BETA[2] + LOGIT_TRUE_BETA[0] * X[:, 0] + LOGIT_TRUE_BETA[1] * X[:, 1]
+    y = (rng.uniform(size=n) < 1.0 / (1.0 + np.exp(-eta))).astype(int)
+    return np.column_stack([X, np.ones(n)]), y
+
+
+@pytest.fixture(scope="module")
+def fitted_logit():
+    X, y = _logit_data()
+    model = LogisticRegression()
+    model.fit(X, y, varnames=["x1", "x2", "const"])
+    return model
+
+
+def test_logistic_regression_recovers_log_odds(fitted_logit):
+    """Coefficients, not just predictions, must match the log-odds that generated y."""
+    model = fitted_logit
+    assert model.converged, model.loglik
+
+    coef = np.asarray(model.coef_, dtype=float)
+    assert coef.shape == (1, 3)
+    assert np.all(np.isfinite(coef))
+    # A dropped term, a sign flip, or coefficients left on the reference
+    # alternative would all land outside these bounds.
+    np.testing.assert_allclose(coef.ravel(), LOGIT_TRUE_BETA, atol=0.25)
+
+    stderr = np.asarray(model.stderr, dtype=float)
+    assert stderr.shape == (3,)
+    assert np.all(np.isfinite(stderr))
+    assert np.all(stderr > 0.0)
+    assert np.all(np.isfinite(np.asarray(model.t_values, dtype=float)))
+    assert np.isfinite(model.loglik) and np.isfinite(model.bic)
+
+
+def test_logistic_regression_probabilities_are_valid(fitted_logit):
+    """``predict_proba`` is a two-alternative probability vector, and ``predict``
+    is its 0.5 threshold — the sklearn contract the wrapper advertises."""
+    model = fitted_logit
+    X, _ = _logit_data(n=200, seed=99)
+    probs = np.asarray(model.predict_proba(X), dtype=float)
+
+    assert probs.shape == (200, 2)
+    assert np.all(np.isfinite(probs))
+    assert np.all(probs >= 0.0) and np.all(probs <= 1.0)
+    np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-10)
+
+    labels = np.asarray(model.predict(X), dtype=int)
+    np.testing.assert_array_equal(labels, (probs[:, 1] >= 0.5).astype(int))
+
+
+# ---------------------------------------------------------------------------
+# Random Regret inference
+# ---------------------------------------------------------------------------
+def test_random_regret_standard_errors_are_usable(fitted_rrm):
+    """RRM must report inference that is finite, positive and calibrated.
+
+    ``compute_stderr`` inverts a finite-difference Hessian and silently falls
+    back to zeros when the inverse has no positive diagonal entries, so a
+    blank inference column is a real failure mode worth pinning down.
+    """
+    model = fitted_rrm
+    stderr = np.asarray(model.stderr, dtype=float)
+    est = np.asarray(model.coeff_est, dtype=float)
+
+    assert stderr.shape == est.shape
+    assert np.all(np.isfinite(stderr))
+    assert np.all(stderr > 0.0)
+
+    z = np.asarray(model.zvalues, dtype=float)
+    assert np.all(np.isfinite(z))
+    np.testing.assert_allclose(z, est / stderr, rtol=1e-8)
+
+    pvalues = np.asarray(model.pvalues, dtype=float)
+    assert np.all((pvalues >= 0.0) & (pvalues <= 1.0))
+
+    # The 95% interval is built from the same standard errors and must bracket
+    # the point estimate it belongs to.
+    assert np.all(np.asarray(model.signif_lb, dtype=float) < est)
+    assert np.all(est < np.asarray(model.signif_ub, dtype=float))
+
+    # Usable inference, not merely non-zero output: the estimates lie within a
+    # few standard errors of the parameters that generated the sample.
+    assert np.all(np.abs(est - RRM_TRUE_BETA) < 3.0 * stderr)
+
+
+def test_random_regret_standard_errors_match_an_independent_hessian(fitted_rrm):
+    """The reported standard errors must come from the right information matrix.
+
+    Recomputed from the NumPy negative log-likelihood by central differences,
+    independently of the model's own ``get_hessian`` (which differentiates the
+    gradient instead), so a wrong step size or a pinv of the wrong matrix shows
+    up as a disagreement rather than a plausible-looking number.
+    """
+    model = fitted_rrm
+    beta = np.asarray(model.beta, dtype=float)
+
+    def negloglik(b):
+        return float(model.get_neg_loglike(np.asarray(b, dtype=float)))
+
+    eps = 1e-5
+    k = beta.size
+    hess = np.zeros((k, k))
+    for i in range(k):
+        up = beta.copy()
+        dn = beta.copy()
+        up[i] += eps
+        dn[i] -= eps
+        g_up = np.array([(negloglik(up + eps * e) - negloglik(up - eps * e)) / (2 * eps)
+                         for e in np.eye(k)])
+        g_dn = np.array([(negloglik(dn + eps * e) - negloglik(dn - eps * e)) / (2 * eps)
+                         for e in np.eye(k)])
+        hess[i, :] = (g_up - g_dn) / (2 * eps)
+
+    independent = np.sqrt(np.diag(np.linalg.inv(hess)))
+    reported = np.asarray(model.stderr, dtype=float)
+    # Both estimate the same asymptotic covariance; they differ only by the
+    # finite-difference step, so the ratio must stay near one.
+    ratio = reported / independent
+    assert np.all(np.isfinite(ratio))
+    assert np.all((ratio > 0.5) & (ratio < 2.0)), f"se ratio {ratio}"
