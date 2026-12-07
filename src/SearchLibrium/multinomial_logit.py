@@ -87,6 +87,7 @@ to allow for more flexible choice behavior.
 import numpy as np
 import logging
 from scipy.optimize import minimize
+from scipy.special import logsumexp
 from typing import Callable, Tuple
 from scipy.optimize import OptimizeResult
 import pandas as pd
@@ -578,10 +579,11 @@ class MultinomialLogit(DiscreteChoiceModel):
         args = (kwargs.get('betas',self.betas), kwargs.get('X',self.X), self.y, self.weights, self.avail,
                 self.maxiter, self.ftol, self.gtol, self.jac)
         result = self.optimizer(*args)  # Unpack the tuple and apply the optimizer
-        self._accept_stationary_point(result)
+        fit_X = args[1]
+        self._accept_stationary_point(result, fit_X)
         if self._pure_mnl_information_criteria:
-            if self.return_hess and not self._jax:
-                self.get_loglik_and_gradient(result['x'], self.X, self.y, self.weights, self.avail)
+            if self.return_hess and 'covariance_status' not in result:
+                self.get_loglik_and_gradient(result['x'], fit_X, self.y, self.weights, self.avail)
                 result['hess_inv'] = self.Hinv
                 result['covariance_status'] = 'opg' if self.Hinv is not None else 'failed'
                 result['covariance_message'] = 'Score outer product is singular or non-finite' if self.Hinv is None else ''
@@ -591,9 +593,9 @@ class MultinomialLogit(DiscreteChoiceModel):
             self.covariance_message = result.get('covariance_message', '')
             if self.covariance_status == 'failed':
                 logging.warning("MNL covariance estimation failed: %s", self.covariance_message)
-            p_fit = self.compute_probabilities(result['x'], self.X, self.avail)
-            chosen = np.sum(self.y * p_fit, axis=1)
-            logp = np.log(np.maximum(chosen, min_val))
+            utility = self._mnl_utility(result['x'], fit_X)
+            masked = np.where(self.avail > 0, utility, -np.inf) if self.avail is not None else utility
+            logp = np.sum(self.y * utility, axis=1) - logsumexp(masked, axis=1)
             if self.weights is not None:
                 logp = logp * self.weights[:, 0]
             result['fun'] = -float(np.sum(logp))
@@ -604,7 +606,7 @@ class MultinomialLogit(DiscreteChoiceModel):
         #todo just overide latent class fit there
         if 'is_latent_class' not in result.keys(): # i.e., result['is_latent_class'] is not defined
         # {
-            p = self.compute_probabilities(result['x'], self.X, self.avail)
+            p = self.compute_probabilities(result['x'], fit_X, self.avail)
             self.ind_pred_prob = p
             self.choice_pred_prob = p
             self.pred_prob = np.mean(p, axis=0) # Compute: pred_prob[j] = average(p[:,j])
@@ -625,7 +627,7 @@ class MultinomialLogit(DiscreteChoiceModel):
     # }
 
 
-    def _accept_stationary_point(self, result):
+    def _accept_stationary_point(self, result, X=None):
         """Record a failed fit as successful when the point is stationary.
 
         SLSQP reports ``success=False`` whenever its line search or iteration
@@ -645,15 +647,13 @@ class MultinomialLogit(DiscreteChoiceModel):
         # One extra evaluation at the returned point; it also refreshes
         # ``Hinv``/``gtol_res`` there, which is where post_process reads them.
         self.get_loglik_and_gradient(
-            result['x'], self.X, self.y, self.weights, self.avail)
+            result['x'], self.X if X is None else X, self.y, self.weights, self.avail)
         grad_norm = float(self.gtol_res)
         if np.isfinite(grad_norm) and grad_norm <= max(
                 float(self.gtol), _STATIONARITY_TOL):
             result['success'] = True
 
-    def compute_probabilities(self, betas, X, avail, return_logsum = False):
-        """Compute choice probabilities for each alternative."""
-
+    def _mnl_utility(self, betas, X):
         Xf = X[:, :, self.fxidx]
         X_trans = X[:, :, self.fxtransidx]
         XB = 0
@@ -663,18 +663,17 @@ class MultinomialLogit(DiscreteChoiceModel):
         Xtrans_lmda = None
         if sum(self.fxtransidx):
             B_transvars = betas[self.Kf:(self.Kf+self.Kftrans)]
-            lambdas = betas[(self.Kf + self.Kftrans):]
+            lambdas = betas[(self.Kf + self.Kftrans):].copy()
             # applying transformations
             Xtrans_lmda = self.trans_func(X_trans, lambdas)
             XB_trans = Xtrans_lmda.dot(B_transvars)
             XB += XB_trans
 
-        XB[XB > max_exp_val] = max_exp_val  # avoiding infs
-        XB[XB < -max_exp_val] = -max_exp_val  # avoiding infs
+        return XB.reshape(self.N, self.J)
 
-
-
-        XB = XB.reshape(self.N, self.J)
+    def compute_probabilities(self, betas, X, avail, return_logsum = False):
+        """Compute choice probabilities for each alternative."""
+        XB = self._mnl_utility(betas, X)
         max_XB = np.max(np.where(avail > 0, XB, -np.inf) if avail is not None else XB, axis=1, keepdims=True)
         max_XB = np.where(np.isfinite(max_XB), max_XB, 0)
         XB = XB - max_XB  # Subtract max value from each row
@@ -984,7 +983,10 @@ class MultinomialLogit(DiscreteChoiceModel):
     ''' ---------------------------------------------------------- '''
     def bfgs_optimization(self, betas, X, y, weights, avail, maxiter, ftol, gtol, jac):
     # {
-        res, g, Hinv = self.get_loglik_and_gradient(betas, X, y, weights, avail)
+        res, g, *hessian = self.get_loglik_and_gradient(betas, X, y, weights, avail)
+        Hinv = hessian[0] if hessian else None
+        if Hinv is None:
+            Hinv = np.eye(len(betas))
         current_iteration = 0
         resnew, gnew, s = 0, 0, 0
 
@@ -1003,7 +1005,7 @@ class MultinomialLogit(DiscreteChoiceModel):
                 step /= 2       # i.e. step = step / 2
                 s = step * Hinv_g
                 betas = beta0 + s
-                resnew, gnew, _ = self.get_loglik_and_gradient(betas, X, y, weights, avail)
+                resnew, gnew = self.get_loglik_and_gradient(betas, X, y, weights, avail)[:2]
                 if resnew <= res or step < 1e-10: break
             else:
                 print("Maximum iterations reached without convergence.")
@@ -1073,8 +1075,8 @@ class MultinomialLogit(DiscreteChoiceModel):
         if Kftrans > 0:
             Xt      = X_jax[:, :, fxtransidx]          # (N, J, Kftrans)
             B_t     = betas[Kf:Kf + Kftrans]
-            lambdas = betas[Kf + Kftrans:]              # (Kftrans,)
-            Xt_safe = jnp.clip(Xt, 1e-7, None)
+            lambdas = jnp.clip(betas[Kf + Kftrans:], -5, 5)  # (Kftrans,)
+            Xt_safe = jnp.clip(Xt, min_val, None)
             log_Xt = jnp.log(Xt_safe)
             safe_lambda = jnp.where(jnp.abs(lambdas) < 1e-7, 1.0, lambdas)
             Xt_bc   = jnp.where(
@@ -1097,9 +1099,8 @@ class MultinomialLogit(DiscreteChoiceModel):
     # Per-shape JIT cache: avoids recompilation when the same (n_rows,
     # Kf, Kftrans) combination is visited again during GA search.
     #
-    # MEMORY: bounded LRU, and cached callables dereference a weakref to the
-    # owning model instead of capturing ``self``, so an entry never pins a
-    # dead model (and its X/y arrays) for the life of the process.
+    # MEMORY: bounded LRU; compiled callables do not capture model instances
+    # or their data arrays.
     # ------------------------------------------------------------------
     _JIT_CACHE_MAXSIZE = max(
         0, int(os.environ.get("SEARCHLIBRIUM_MNL_JIT_CACHE_MAXSIZE", "4"))
@@ -1211,10 +1212,15 @@ class MultinomialLogit(DiscreteChoiceModel):
                 H = (H + H.T) / 2.0
                 if not np.all(np.isfinite(H)):
                     raise ValueError("non-finite information matrix")
-                eig = np.linalg.eigvalsh(H)
+                diagonal = np.diag(H)
+                if np.any(diagonal <= 0):
+                    raise ValueError("non-positive information diagonal")
+                scale = np.sqrt(diagonal)
+                scaled = H / np.outer(scale, scale)
+                eig = np.linalg.eigvalsh(scaled)
                 if eig[0] <= max(eig[-1] * 1e-10, 0.0):
                     raise ValueError("singular or non-positive information matrix")
-                return np.linalg.inv(H)
+                return np.linalg.inv(scaled) / np.outer(scale, scale)
 
             args = (X_jax, y_jax, avail_jax, weights_jax)
             try:

@@ -365,6 +365,9 @@ JAX covariance excludes fitting regularization; inference at an L1 kink,
 with active constraints, or under weak identification may be unreliable.
 The NumPy/SciPy OPG estimator is an approximation and, with weights, uses
 the outer products of weighted scores rather than the observed information.
+The masked MNL numerical regression tests use float64, a `1e-5` central
+difference step and `2e-6` absolute gradient tolerance; fitted coefficients
+are compared with an independent SciPy likelihood to `2e-4` absolute tolerance.
 
 ---
 

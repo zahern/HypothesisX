@@ -154,3 +154,44 @@ def test_large_unavailable_utility_does_not_zero_available_probabilities():
     probs = model.compute_probabilities(np.array([1., 0.]), model.X, model.avail)
     assert probs[0, 0] == 0
     assert probs[0].sum() == pytest.approx(1)
+
+
+def test_lbfgs_and_design_override():
+    X, y, avail, _ = _data("mixed")
+    model = _model(X, y, avail, method="L-BFGS-B")
+    fit_X = model.X * 2
+    model.fit(X=fit_X)
+    ll, _, _, p = _reference(model.coeff_est, X * 2, y, avail, None)
+    assert model.covariance_status == "opg"
+    np.testing.assert_allclose(model.ind_pred_prob, p, atol=1e-12)
+    assert model.loglik == pytest.approx(-ll)
+    assert np.isfinite(model.cov_params()).all().all()
+
+
+def test_covariance_is_invariant_to_units():
+    X, y, avail, _ = _data("alternating")
+    base = _model(X, y, avail)
+    base.fit()
+    X[:, :, 1] *= 1e-6
+    scaled = _model(X, y, avail, init_coeff=base.coeff_est * [1, 1e6])
+    scaled.fit()
+    assert scaled.covariance_status == "observed"
+    transform = np.diag([1, 1e-6])
+    np.testing.assert_allclose(transform @ scaled.Hinv @ transform, base.Hinv, rtol=1e-5)
+    assert scaled.loglik == pytest.approx(base.loglik, abs=1e-8)
+
+
+def test_boxcox_gradient_and_hessian_at_zero():
+    rng = np.random.default_rng(10)
+    X = jnp.asarray(np.exp(rng.uniform(-25, -10, size=(20, 3, 1))))
+    y = jnp.asarray(np.eye(3)[np.arange(20) % 3])
+    avail = jnp.ones((20, 3))
+    fn = lambda b: MultinomialLogit._jax_mnl_negloglik(
+        b, X, y, avail, jnp.array([False]), jnp.array([True]), 0, 1)
+    b = jnp.array([0.1, 0.0])
+    grad = np.asarray(jax.grad(fn)(b))
+    finite_grad = np.array([(float(fn(b + jnp.eye(2)[i] * 1e-6))
+                             - float(fn(b - jnp.eye(2)[i] * 1e-6))) / 2e-6
+                            for i in range(2)])
+    np.testing.assert_allclose(grad, finite_grad, rtol=1e-6, atol=1e-6)
+    assert np.all(np.isfinite(jax.hessian(fn)(b)))
