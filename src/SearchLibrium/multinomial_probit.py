@@ -94,6 +94,44 @@ class MultinomialProbit(MultinomialLogit):
             return probabilities, logsums
         return probabilities
 
+    def optimize(self, betas, X, y, weights=None, avail=None):
+        """Minimise the pairwise-probit likelihood, not the MNL softmax.
+
+        ``MultinomialLogit.optimize`` hardcodes ``_jax_mnl_negloglik``, so the
+        inherited fit path estimated a logit on probit-generated data and the
+        coefficients came out scaled by pi/sqrt(3).  This override gives the
+        optimiser this model's own penalised log-likelihood and gradient while
+        keeping the parent's post-fit contract (``x``, ``fun``, ``hess_inv``,
+        ``covariance_status``) that ``post_process`` reads.
+
+        The information matrix is the score outer product (BHHH) evaluated at
+        the optimum, which ``get_loglik_and_gradient`` builds from the
+        per-observation scores before the penalty terms, so covariance
+        estimation excludes L1/L2 penalties exactly as the parent model does.
+        """
+        from scipy.optimize import minimize as sp_min
+
+        def _objective(beta):
+            value, grad = self.get_loglik_and_gradient(
+                np.asarray(beta, dtype=float), X, y, weights, avail)[:2]
+            return float(value), np.asarray(grad, dtype=float)
+
+        options = {'maxiter': self.maxiter, 'disp': False}
+        if str(self.method).lower() in ('bfgs', 'l-bfgs-b'):
+            options['gtol'] = self.gtol
+        result = sp_min(_objective, np.asarray(betas, dtype=float), jac=True,
+                        method=self.method, tol=self.ftol, options=options)
+
+        # One evaluation at the returned point, so ``Hinv``/``gtol_res``
+        # describe the estimate and not the optimiser's last trial step.
+        self.get_loglik_and_gradient(result.x, X, y, weights, avail)
+        result['hess_inv'] = self.Hinv
+        result['covariance_status'] = 'opg' if self.Hinv is not None else 'failed'
+        result['covariance_message'] = (
+            '' if self.Hinv is not None
+            else 'Score outer product is singular or non-finite')
+        return result
+
     def get_loglik_and_gradient(self, betas, X, y, weights, avail):
         xp = self.backend
         self.total_fun_eval += 1
@@ -155,10 +193,19 @@ class MultinomialProbit(MultinomialLogit):
             self.Hinv = self.function_hessian(np.asarray(grad))
 
         grad = xp.sum(grad, axis=0)
-        self.gtol_res = np.linalg.norm(np.asarray(grad), ord=np.inf)
 
-        penalty = self.regularize_loglik(betas)
+        # Both penalties are applied to the log-likelihood (the L2 helper
+        # already carries its 0.5 factor), matching the parent model's
+        # penalised objective.
+        penalty = self.regularize_loglik(betas) + self.regularize_l1_loglik(betas)
         loglik = loglik - penalty
+        # The penalty is part of the objective the optimiser minimises, so its
+        # derivative belongs in the gradient; omitting it made the score
+        # inconsistent by exactly l1_penalty*sign(b) + l2_penalty*b.  ``Hinv``
+        # was built from the per-observation scores above, before this term, so
+        # covariance estimation still excludes the penalties.
+        grad = grad - (self.l1_penalty * xp.sign(betas) + self.l2_penalty * betas)
+        self.gtol_res = np.linalg.norm(np.asarray(grad), ord=np.inf)
 
         result = (-loglik, -grad, self.Hinv) if self.return_grad and self.return_hess \
             else (-loglik, -grad)

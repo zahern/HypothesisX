@@ -14,10 +14,10 @@ CI run:
   logit and logistic-regression wrappers, and the reported inference for
   Random Regret (standard errors, z-values, confidence intervals).
 
-Two known gaps are marked below rather than papered over: ``MultinomialProbit``
-has no recovery test because ``fit`` drives the multinomial-logit JAX objective
-(so it estimates a logit, not a probit, likelihood), and ``MixedExplodedLogit``
-cannot be constructed at all yet.
+One known gap is marked below rather than papered over: ``MixedExplodedLogit``
+cannot be constructed at all yet.  ``MultinomialProbit`` overrides
+``optimize`` so that ``fit`` minimises its own pairwise likelihood, which makes
+its recovery test meaningful.
 
 Tolerances are deliberately loose enough to survive simulation error across
 platforms, but tight enough that a wrong sign, a dropped heterogeneity term or
@@ -325,13 +325,12 @@ def test_probit_probabilities_are_valid_and_respect_availability():
 def test_probit_score_matches_finite_differences():
     """The analytic pairwise score must be the derivative of the likelihood.
 
-    Penalties are switched off because the penalised fit uses a score that
-    omits the penalty derivative (recorded as a known defect); with them on,
-    the two sides differ by exactly that missing term and the test would
-    measure the defect rather than the kernel.
+    Penalties stay at their defaults, so this also covers the penalty
+    derivative the fit minimises: a score missing ``l1*sign(b) + l2*b`` would
+    differ from finite differences by exactly that term.
     """
     X, y = _probit_data(n=500)
-    model = _probit_model(X, y, l2_penalty=0.0, l1_penalty=0.0)
+    model = _probit_model(X, y)
 
     def objective(beta):
         return float(model.get_loglik_and_gradient(
@@ -356,17 +355,15 @@ def test_probit_score_matches_finite_differences():
                                    err_msg=f"score mismatch at {point}")
 
 
-@pytest.mark.skip(
-    reason="MultinomialProbit.fit does not optimise the probit likelihood: the "
-           "default JAX path calls MultinomialLogit.optimize, which hardcodes "
-           "_jax_mnl_negloglik, so the estimate is a logit MLE of probit-generated "
-           "data (measured ~1.78x the true coefficients, i.e. the pi/sqrt(3) "
-           "logit-vs-normal scale). Needs an optimize() that dispatches on the "
-           "model's own likelihood before recovery can be asserted.")
 def test_probit_recovers_coefficients():
-    """Would check that the MLE recovers the generating pairwise-probit betas."""
+    """The MLE must recover the generating pairwise-probit betas.
+
+    Penalties are switched off so the target is the plain MLE; the parent
+    model's default L1/L2 terms shrink the estimate and would blur the
+    comparison with the generating parameters.
+    """
     X, y = _probit_data(n=800)
-    model = _probit_model(X, y, maxiter=2000)
+    model = _probit_model(X, y, maxiter=2000, l1_penalty=0.0, l2_penalty=0.0)
     model.fit()
     est = np.asarray(model.coeff_est, dtype=float)
     np.testing.assert_allclose(est, PROBIT_TRUE_BETA, atol=0.25)
