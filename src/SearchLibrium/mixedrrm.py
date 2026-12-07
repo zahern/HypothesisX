@@ -56,6 +56,10 @@ _DIST_IDS = {'n': 0, 'ln': 1, 'tn': 2, 'u': 3, 't': 4}
 
 
 class MixedRandomRegret(RandomRegret, MixedLogit):
+    # Reconciliation with the RRM likelihood is still open (issue #8), so this
+    # must not inherit RandomRegret's STABLE status.
+    __status__ = "EXPERIMENTAL"
+
     def __init__(self, halton_opts=None, distributions=['n', 'ln', 't', 'tn', 'u'], **kwargs):
         RandomRegret.__init__(self, **kwargs)
         MixedLogit.__init__(self, halton_opts=halton_opts, distributions=distributions)

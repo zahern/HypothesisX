@@ -123,6 +123,8 @@ def _panel_weighted_shares(prob_np, panel_info):
     return ind, np.mean(ind, axis=0)
 
 class MixedLogit(DiscreteChoiceModel):
+    __status__ = "STABLE"
+
     def __init__(self, halton_opts=None, distributions=['n', 'ln', 'nln', 't', 'tn', 'u'], _jax=None,
                  save_prob_full=None):
         super().__init__(_jax)

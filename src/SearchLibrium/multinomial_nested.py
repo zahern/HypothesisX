@@ -12,6 +12,9 @@ class NestedLogit(MultinomialLogit):
     Handles nested structure of alternatives.
     """
 
+    # Inherits a STABLE estimator but has no numerical validation of its own.
+    __status__ = "BETA"
+
     def __init__(self, _jax = None):
         super(NestedLogit, self).__init__(_jax)
         self.descr = "Nested Logit"

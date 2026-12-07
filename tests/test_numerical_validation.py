@@ -29,7 +29,8 @@ import pandas as pd
 import pytest
 
 from SearchLibrium import (ExplodedLogit, LogisticRegression, MixedLogit,
-                           MixedExplodedLogit, MultinomialProbit)
+                           MixedExplodedLogit, MultinomialLogit,
+                           MultinomialProbit)
 from SearchLibrium.rrm import RandomRegret
 
 # ---------------------------------------------------------------------------
@@ -110,6 +111,44 @@ def test_mixed_logit_predicted_probabilities_are_valid(fitted_mxl):
     assert np.all(np.isfinite(pred))
     assert np.all(pred >= 0.0)
     assert pred.sum() == pytest.approx(1.0, abs=1e-8)
+
+
+# ---------------------------------------------------------------------------
+# Multinomial logit
+# ---------------------------------------------------------------------------
+MNL_TRUE_BETA = np.array([1.0, -0.5])
+
+
+def _mnl_data(n=1200, j=3, seed=5):
+    """Choices drawn from a softmax with a known beta."""
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, j, MNL_TRUE_BETA.size))
+    V = X @ MNL_TRUE_BETA
+    V -= V.max(axis=1, keepdims=True)
+    p = np.exp(V)
+    p /= p.sum(axis=1, keepdims=True)
+    chosen = np.array([rng.choice(j, p=row) for row in p])
+    y = np.zeros((n, j))
+    y[np.arange(n), chosen] = 1.0
+    return X, y
+
+
+def test_multinomial_logit_recovers_coefficients():
+    """The workhorse estimator must recover the softmax betas it simulated from.
+
+    Penalties are off so the target is the plain MLE.  A probability kernel
+    normalised over the wrong set, or a sign error in the utility, moves the
+    estimate well outside the tolerance.
+    """
+    X, y = _mnl_data()
+    n, j, k = X.shape
+    model = MultinomialLogit()
+    model.setup(X=X.reshape(-1, k), y=y.reshape(-1), varnames=["a1", "a2"],
+                alts=np.arange(j), isvars=[], ids=np.repeat(np.arange(n), j),
+                l1_penalty=0.0, l2_penalty=0.0)
+    model.fit()
+    est = np.asarray(model.coeff_est, dtype=float)
+    np.testing.assert_allclose(est, MNL_TRUE_BETA, atol=0.15)
 
 
 # ---------------------------------------------------------------------------

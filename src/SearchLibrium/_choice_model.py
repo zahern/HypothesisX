@@ -78,6 +78,11 @@ preferences (e.g., brand reputation).
 ''' ---------------------------------------------------------- '''
 import warnings
 from abc import ABC, abstractmethod
+
+try:
+    from ._maturity import BETA, warn_if_experimental
+except ImportError:  # loose-script import
+    from _maturity import BETA, warn_if_experimental
 from time import time
 import numpy as np
 import pandas as pd
@@ -207,6 +212,11 @@ class DiscreteChoiceModel(ABC):
 # {
     """ Docstring """
 
+    # Maturity level (issue #6).  Subclasses that have passed the numerical
+    # validation suite say STABLE; anything else stays BETA, and a model known
+    # to be incomplete declares EXPERIMENTAL so construction warns.
+    __status__ = BETA
+
     # ===================
     # CLASS PARAMETERS
     # ===================
@@ -262,6 +272,7 @@ class DiscreteChoiceModel(ABC):
         # True/False is honoured verbatim.
 
         self.reset_attributes()
+        warn_if_experimental(self)
         self.fit_intercept = False
         self.reg_penalty = 0.00  # L2 penalty strength (ridge)
         self.l1_penalty  = 0.1   # L1 penalty strength (lasso)

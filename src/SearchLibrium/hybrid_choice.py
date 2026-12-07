@@ -117,7 +117,25 @@ def _hybrid_negloglik(params, blocks, layout, xp):
 
 # ----------------------------------------------------------------------
 class HybridChoiceModel(DiscreteChoiceModel):
-    """Integrated choice and latent variable (hybrid choice) model."""
+    """Integrated choice and latent variable (hybrid choice) model.
+
+    Status: ``BETA`` (see the model maturity table in the README).  Recovery,
+    gradient, inference and prediction checks live in
+    ``tests/test_hybrid_choice.py``; the model is not yet part of the
+    cross-model numerical validation suite.
+
+    Limitations
+    -----------
+    * ``latent_spec`` must give every latent variable both indicators and
+      structural covariates, and the latent variable must also be listed in
+      ``choice_lvs`` so that it enters utility.
+    * The latent variable is integrated by simulation over ``n_draws`` draws,
+      so estimates shift slightly with ``draw_seed`` and are not comparable
+      across different draw counts.
+    * No external benchmark comparison has been run against this estimator.
+    """
+
+    __status__ = "BETA"
 
     def __init__(self, _jax=None):
         super().__init__(jax=_jax)

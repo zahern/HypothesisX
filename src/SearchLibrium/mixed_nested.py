@@ -27,6 +27,8 @@ except ImportError:  # pragma: no cover - flat import
 class MixedNested(MixedLogit):
     """One-level mixed nested logit with random coefficients."""
 
+    __status__ = "EXPERIMENTAL"
+
     def __init__(self, _jax=None):
         super().__init__(_jax=_jax)
         self.descr = "Mixed Nested Logit"

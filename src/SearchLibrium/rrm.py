@@ -236,6 +236,7 @@ def convert_df_short(df_short):
 
 class RandomRegret(DiscreteChoiceModel):
 # {
+    __status__ = "STABLE"
     ''' ---------------------------------------------------------- '''
     ''' Function                                                   '''
     ''' ---------------------------------------------------------- '''

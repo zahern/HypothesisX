@@ -6,6 +6,11 @@ try:
 except ImportError:
     from . import misc
 
+try:
+    from ._maturity import warn_if_experimental
+except ImportError:  # loose-script import
+    from _maturity import warn_if_experimental
+
 '''
 THEORY: Ordered Logit models the cumulative probabilities of being in a 
 particular category or higher (or lower) based on thresholds. It assumes
@@ -145,6 +150,7 @@ except ImportError as e:
 ''' ---------------------------------------------------------- '''
 class OrderedLogit():
 # {
+    __status__ = "BETA"
     ''' ---------------------------------------------------------- '''
     ''' Function                                                   '''
     ''' ---------------------------------------------------------- '''
@@ -1745,12 +1751,17 @@ class ExplodedLogit:
         Names of explanatory variables.
     """
     
+    # The rank-ordered likelihood is validated (recovery and invariants), but
+    # ``fit`` still reports convergence incorrectly, so it is not STABLE.
+    __status__ = "EXPERIMENTAL"
+
     def __init__(self, X, y, ids, ranks, alt_var, origin_var=None, avail=None,
                  varnames=None, fit_intercept=False, maxiter=2000,
                   ftol=1e-6, gtol=1e-6, _jax=None):
         import numpy as np
         # None follows the global default engine (numba -> numpy, no JAX).
         self._jax, self.np = resolve_jax_backend(_jax)
+        warn_if_experimental(self)
         self.X = self.np.asarray(X, dtype=float)
         self.y = self.np.asarray(y, dtype=float)
         self.ids = self.np.asarray(ids)
@@ -2035,6 +2046,10 @@ class MixedExplodedLogit:
         Halton options (antithetic, shuffled).
     """
     
+    # Setup assigns into JAX arrays in place and rebuilds V_fixed over every
+    # variable, so the model cannot be constructed reliably yet.
+    __status__ = "EXPERIMENTAL"
+
     def __init__(self, X, y, ids, ranks, alt_var, randvars,
                  origin_var=None, avail=None, varnames=None,
                  distributions=None, n_draws=1000, halton_opts=None,
@@ -2044,6 +2059,7 @@ class MixedExplodedLogit:
         import numpy as np
         # None follows the global default engine (numba -> numpy, no JAX).
         self._jax, self.np = resolve_jax_backend(_jax)
+        warn_if_experimental(self)
         self.X = self.np.asarray(X, dtype=float)
         self.y = self.np.asarray(y, dtype=float)
         self.ids = self.np.asarray(ids)

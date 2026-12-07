@@ -36,6 +36,8 @@ except ImportError:
 
 
 class MixedLogitGSE(MixedLogit):
+    # A different estimator from MixedLogit; it must not inherit STABLE.
+    __status__ = "BETA"
     """Mixed Logit with Gradient Score Enhanced latent loadings."""
 
     def __init__(self, *args, **kwargs):

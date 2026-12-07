@@ -142,6 +142,7 @@ _STATIONARITY_TOL = 1e-5
 ''' --------------------------------------------------------------------- '''
 class MultinomialLogit(DiscreteChoiceModel):
 # {
+    __status__ = "STABLE"
     """ Docstring """
 
     # ===================

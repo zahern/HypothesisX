@@ -314,6 +314,39 @@ params = Parameters(..., models=["mixed_random_regret"], allow_random=True, n_dr
 
 ---
 
+### Model maturity
+
+Each model declares a maturity level. A level is a statement about numerical
+evidence, not about how long the code has existed or whether it imports.
+
+| Status | Meaning |
+| ------ | ------- |
+| `STABLE` | Covered by `tests/test_numerical_validation.py`: synthetic parameter recovery, probability invariants, gradient/finite-difference agreement and covariance/inference checks all pass. |
+| `BETA` | Implemented and importable, but the validation above is incomplete. |
+| `EXPERIMENTAL` | Known-incomplete; constructing the model emits a warning that numerical validation is incomplete. |
+
+The status is on the class itself (`Model.__status__`):
+
+| Model | Status |
+| ----- | ------ |
+| `MultinomialLogit` | `STABLE` |
+| `MixedLogit` | `STABLE` |
+| `MultinomialProbit` | `STABLE` |
+| `LogisticRegression` | `STABLE` |
+| `RandomRegret` | `STABLE` |
+| `NestedLogit` | `BETA` |
+| `OrderedLogit` / `OrderedLogitLong` | `BETA` |
+| `BinaryProbit` / `HeckmanTwoStep` | `BETA` |
+| `LatentClassMixedLogit` | `BETA` |
+| `MixedLogitGSE` | `BETA` |
+| `HybridChoiceModel` (`"hybrid_choice"`) | `BETA` — recovery, gradient, inference and prediction tests exist in `tests/test_hybrid_choice.py`, but its limitations are only now documented and it is not in the cross-model validation suite. |
+| `MixedRandomRegret` | `EXPERIMENTAL` — reconciliation with the RRM likelihood is still open (issue #8). |
+| `MixedNested` | `EXPERIMENTAL` — setup and estimation are incomplete. |
+| `ExplodedLogit` | `EXPERIMENTAL` — the rank-ordered likelihood is validated, but `fit` reports convergence incorrectly. |
+| `MixedExplodedLogit` | `EXPERIMENTAL` — cannot be constructed reliably yet. |
+
+---
+
 ## Standalone model fitting (no search)
 
 Every model class can also be fitted directly:
