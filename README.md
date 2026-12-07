@@ -352,6 +352,24 @@ and `alts` / `ids` the per-row alternative labels / observation ids.
 Fitted models expose: `coeff_est`, `coeff_names`, `stderr`, `zvalues`, `pvalues`,
 `loglik`, `aic`, `bic`, `converged`, and `summarise()` for a formatted report.
 
+For standalone MNL, `avail` is a binary long-format availability mask. Each
+choice set must contain an available alternative and the chosen alternative
+must be available. `covariance_status` reports `observed` (inverse JAX
+negative log-likelihood Hessian), `finite_difference` (central differences
+of its gradient if autodiff inversion fails), `opg` (SciPy score outer product),
+`failed`, or `not_requested` (`return_hess=False`). `covariance_message`
+contains failure details; `cov_params()` requires an available covariance.
+Singular or non-positive information is not treated as an identified
+covariance. Convergence is reported independently, and MNL AIC/BIC use the
+unpenalized likelihood and parameter count, not covariance or p-value penalties.
+JAX covariance excludes fitting regularization; inference at an L1 kink,
+with active constraints, or under weak identification may be unreliable.
+The NumPy/SciPy OPG estimator is an approximation and, with weights, uses
+the outer products of weighted scores rather than the observed information.
+The masked MNL numerical regression tests use float64, a `1e-5` central
+difference step and `2e-6` absolute gradient tolerance; fitted coefficients
+are compared with an independent SciPy likelihood to `2e-4` absolute tolerance.
+
 ---
 
 ## Multi-objective search (BIC + MAE)

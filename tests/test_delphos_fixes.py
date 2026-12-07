@@ -68,21 +68,17 @@ def _has(terms, variable):
 # ---------------------------------------------------------------------------
 # fix 1: unpenalised reward
 # ---------------------------------------------------------------------------
-def test_default_keeps_the_estimator_penalty(data):
-    """A default environment still scores the penalised log-likelihood."""
+def test_mnl_information_criteria_ignore_pvalue_penalty(data):
+    """MNL likelihood and information criteria are independent of inference."""
     penalised = _env(data).estimate([Term("noise")])
     pure = _env(data, pval_penalty=0.0).estimate([Term("noise")])
 
     insignificant = sum(p > 0.05 for p in pure.pvalues.values())
     assert insignificant >= 1, "the noise column should not be significant"
 
-    # five per insignificant coefficient, and BIC/AIC carry it twice
-    assert pure.loglik == pytest.approx(
-        penalised.loglik + 5.0 * insignificant, rel=1e-9)
-    assert pure.bic == pytest.approx(
-        penalised.bic - 10.0 * insignificant, rel=1e-9)
-    assert pure.aic == pytest.approx(
-        penalised.aic - 10.0 * insignificant, rel=1e-9)
+    assert pure.loglik == pytest.approx(penalised.loglik, rel=1e-9)
+    assert pure.bic == pytest.approx(penalised.bic, rel=1e-9)
+    assert pure.aic == pytest.approx(penalised.aic, rel=1e-9)
 
 
 def test_unpenalised_reward_never_scores_below_the_penalised_one(data):
