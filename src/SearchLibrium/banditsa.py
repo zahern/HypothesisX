@@ -110,6 +110,13 @@ class BanditSA(SA):
             ("remove_corfeature", self.perturb_remove_corfeature),
             ("change_model", self.perturb_model_t),
             ("change_distribution", self.perturb_distribution),
+            # Hybrid choice (ICLV) genome moves.  Appended after the
+            # index-coupled arms above so their positions (12 onwards) stay
+            # fixed; they become selectable only when a hybrid_spec configures
+            # the latent-variable design -- see _available_arm_indices.
+            ("hyb_indicator", self.perturb_hybrid_indicator),
+            ("hyb_structural", self.perturb_hybrid_structural),
+            ("hyb_lv", self.perturb_hybrid_lv),
         ]
 
     def _available_arm_indices(self, sol):
@@ -176,6 +183,16 @@ class BanditSA(SA):
 
         if self.param.avail_models is not None and len(self.param.avail_models) > 1:
             available.append(10)  # change_model
+
+        if (
+            getattr(self.param, "hybrid_spec", None)
+            and "hybrid_choice" in (self.param.avail_models or [])
+            and sol.get("latent_spec")
+        ):
+            # The three hybrid moves are no-ops without a latent-variable
+            # design, so they are offered only once the solution carries one
+            # (change_model seeds it when it switches to hybrid_choice).
+            available.extend([12, 13, 14])  # hyb_indicator/structural/lv
 
         return sorted(set(available))
 

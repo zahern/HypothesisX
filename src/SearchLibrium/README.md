@@ -640,6 +640,10 @@ search treats the *latent-variable half* as part of the specification:
 * which latent variables enter the utility (`perturb_hybrid_lv`),
 * which model class to use, alongside every other model type (`perturb_model_t`).
 
+All four searches drive these moves: simulated annealing, Harmony Search,
+Threshold Accepting and Bandit SA (which exposes them as `hyb_indicator`,
+`hyb_structural` and `hyb_lv` arms once a solution carries a latent design).
+
 ```python
 params = Parameters(
     criterions = [("bic", -1)],

@@ -3,7 +3,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from SearchLibrium.call_meta import call_siman
+from SearchLibrium.banditsa import BanditSA
+from SearchLibrium.call_meta import call_banditsa, call_siman
 from SearchLibrium.search import ModelRegistry, Parameters
 from SearchLibrium.siman import SA
 
@@ -37,6 +38,8 @@ def _iclv_frame(n=300, j=3, seed=11):
 
 
 def _params(df, **kwargs):
+    options = dict(hybrid_draws=24, maxiter=200)
+    options.update(kwargs)
     return Parameters(
         criterions=[("bic", -1)], df=df,
         varnames=["cost"], asvarnames=["cost"], isvarnames=[],
@@ -45,9 +48,8 @@ def _params(df, **kwargs):
         ind_id=df["ID"].values, base_alt="bike",
         models=["multinomial", "hybrid_choice"],
         hybrid_spec={"att": {"indicators": ["i1", "i2"], "structural": ["z"]}},
-        hybrid_draws=24, maxiter=200, p_val=0.05,
-        auto_as_is=False, verbose=False,
-        **kwargs)
+        p_val=0.05, auto_as_is=False, verbose=False,
+        **options)
 
 
 def _solver(params):
@@ -132,3 +134,48 @@ def test_simulated_annealing_runs_with_hybrid_choice_in_the_model_menu():
     assert np.isfinite(best["bic"])
     assert best["model"] is not None
     assert solver.explored_specs
+
+
+def test_bandit_annealing_exposes_the_hybrid_arms():
+    df = _iclv_frame(n=100)
+    params = _params(df, hybrid_draws=8, maxiter=120)
+    solver = BanditSA(params, None, ctrl=(0.5, 0.05, 2, 2), idnum=7)
+
+    names = [name for name, _ in solver._actions]
+    assert names[-3:] == ["hyb_indicator", "hyb_structural", "hyb_lv"]
+
+    sol = _hybrid_solution(solver)
+    hybrid_arms = {len(names) - 3, len(names) - 2, len(names) - 1}
+    assert hybrid_arms <= set(solver._available_arm_indices(sol))
+
+    # without a latent-variable design the moves would be no-ops
+    plain = solver.generate_solution()
+    plain["latent_spec"] = {}
+    assert not hybrid_arms & set(solver._available_arm_indices(plain))
+
+
+def test_bandit_annealing_does_not_offer_hybrid_arms_without_a_spec():
+    df = _iclv_frame(n=60)
+    params = Parameters(
+        criterions=[("bic", -1)], df=df,
+        varnames=["cost"], asvarnames=["cost"], isvarnames=[],
+        choice_set=["bike", "bus", "car"], choices=df["choice"].values,
+        alt_var=df["alt"].values, choice_id=df["CHID"].values,
+        ind_id=df["ID"].values, base_alt="bike",
+        models=["multinomial"], p_val=0.05, auto_as_is=False, verbose=False)
+    solver = BanditSA(params, None, ctrl=(0.5, 0.05, 2, 2), idnum=8)
+    sol = solver.generate_solution()
+
+    names = [name for name, _ in solver._actions]
+    hybrid_arms = {len(names) - 3, len(names) - 2, len(names) - 1}
+    assert not hybrid_arms & set(solver._available_arm_indices(sol))
+
+
+def test_bandit_annealing_runs_with_hybrid_choice_in_the_model_menu():
+    df = _iclv_frame(n=100)
+    params = _params(df, hybrid_draws=8, maxiter=120)
+
+    best = call_banditsa(params, ctrl=(0.5, 0.05, 2, 2), id_num=43)
+
+    assert best is not None
+    assert np.isfinite(best["bic"])

@@ -1,5 +1,6 @@
 """Hybrid choice (ICLV) estimator: structural equations inside the choice model."""
 import numpy as np
+import pytest
 
 from SearchLibrium.hybrid_choice import HybridChoiceModel
 
@@ -39,7 +40,7 @@ def _iclv_data(n=500, j=3, seed=7):
     return X, y, ids, alt_rows, case_frame, {"eta": eta, "z": z}
 
 
-def _fit(_jax=None, **overrides):
+def _configured(_jax=None, **overrides):
     X, y, ids, alts, case_frame, truth = _iclv_data()
     model = HybridChoiceModel(_jax=_jax)
     kwargs = dict(
@@ -52,6 +53,11 @@ def _fit(_jax=None, **overrides):
     )
     kwargs.update(overrides)
     model.setup(**kwargs)
+    return model, truth
+
+
+def _fit(_jax=None, **overrides):
+    model, truth = _configured(_jax, **overrides)
     model.fit()
     return model, truth
 
@@ -99,6 +105,27 @@ def test_hybrid_choice_reports_posterior_latent_scores():
     assert np.isfinite(scores).all()
     # structural equation should track the true latent variable
     assert np.corrcoef(scores, truth["z"])[0, 1] > 0.4
+
+
+def test_jax_path_matches_numpy_likelihood_and_gradient():
+    pytest.importorskip("jax")
+    model, _ = _fit(_jax=False, maxiter=80)
+    x = np.asarray(model._x_fit, dtype=float)
+
+    jmodel, _ = _configured(_jax=True)
+    f_np = model._numpy_objective()
+    f_jax, grad_jax, _ = jmodel._jax_objective()
+
+    np.testing.assert_allclose(f_jax(x), f_np(x), rtol=0, atol=1e-6)
+
+    g = np.asarray(grad_jax(x), dtype=float)
+    eps = 1e-6
+    g_fd = np.empty_like(g)
+    for i in range(g.size):
+        step = np.zeros_like(g)
+        step[i] = eps
+        g_fd[i] = (f_np(x + step) - f_np(x - step)) / (2 * eps)
+    np.testing.assert_allclose(g, g_fd, rtol=1e-4, atol=1e-4)
 
 
 def test_hybrid_choice_requires_indicator_and_choice_lv():
