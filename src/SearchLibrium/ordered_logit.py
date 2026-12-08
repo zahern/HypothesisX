@@ -2173,7 +2173,10 @@ class MixedExplodedLogit(ExplodedLogit):
             'mk,mrk->mr', X[:, rand_idx], delta[panel])
 
         # Masked log-softmax inside each (case, rank) choice situation.
-        gmax = jnp.zeros((n_groups, R)).at[group].max(V)
+        # Start the scatter-max at -inf, not 0: a group whose utilities are
+        # all negative would otherwise keep a maximum of zero, exp(V) would
+        # underflow for very negative utilities, and log(sum) would be -inf.
+        gmax = jnp.full((n_groups, R), -jnp.inf).at[group].max(V)
         gsum = jnp.zeros((n_groups, R)).at[group].add(
             jnp.exp(V - gmax[group]))
         logp = V - (gmax[group] + jnp.log(gsum[group]))

@@ -683,6 +683,31 @@ def test_mixed_exploded_logit_with_zero_heterogeneity_matches_exploded_logit():
     assert mixed._loglik(theta) == pytest.approx(float(fixed.loglik), abs=1e-6)
 
 
+def test_mixed_exploded_logit_is_invariant_to_an_intercept_shift():
+    """The log-softmax stabiliser must not be seeded at zero.
+
+    Adding a constant to the intercept shifts every utility in a choice
+    situation by the same amount, which cannot change the rank-ordered
+    probabilities.  A group maximum seeded at zero instead of -inf breaks that:
+    once all utilities are negative the seed wins, exp() underflows and the
+    likelihood collapses to -inf.
+    """
+    X, ranks = _ranking_data(n=60)
+    mixed = _mixed_exploded_model(X, ranks, n_draws=32, fit_intercept=True)
+
+    # intercept, a1, a2, then one Cholesky entry (some heterogeneity).
+    theta = np.zeros(mixed.nparams)
+    theta[1:3] = [1.0, -0.5]
+    theta[mixed.K] = 0.5
+
+    shifted = theta.copy()
+    shifted[0] = -1000.0
+
+    base = mixed._loglik(theta)
+    assert np.isfinite(base)
+    assert mixed._loglik(shifted) == pytest.approx(base, abs=1e-9)
+
+
 # ---------------------------------------------------------------------------
 # Logistic regression (binary logit)
 # ---------------------------------------------------------------------------
