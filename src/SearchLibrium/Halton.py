@@ -9,7 +9,24 @@ except ImportError:
 import scipy.stats as ss
 
 
-def _halton_seq_traditional(length, prime=3, drop=100, shuffled=False):
+def _coerce_rng(rng, seed, what):
+    """Return the random source to draw from: explicit, or one seeded by ``seed``.
+
+    An unseeded source is never returned, because the draws would then follow
+    process entropy and silently ignore ``Parameters(random_state=...)``.
+    """
+    if rng is not None:
+        return rng
+    if seed is None:
+        raise ValueError(
+            f"{what} needs an explicit rng or seed; drawing from an unseeded "
+            "source would make the run unreproducible."
+        )
+    return np.random.default_rng(seed)
+
+
+def _halton_seq_traditional(length, prime=3, drop=100, shuffled=False, rng=None,
+                           seed=None):
     """Traditional Halton sequence based on prime numbers.
 
     This is the classic Halton sequence implementation used by searchlogit.
@@ -34,7 +51,7 @@ def _halton_seq_traditional(length, prime=3, drop=100, shuffled=False):
 
     seq = seq[drop: length + drop]
     if shuffled:
-        np.random.shuffle(seq)
+        _coerce_rng(rng, seed, "shuffled Halton draws").shuffle(seq)
 
     return seq
 
@@ -58,13 +75,14 @@ class Halton:
     """
 
     def __init__(self, primes=None, drop=100, shuffled=False,
-                 antithetic=False, use_sobol=False, seed=None):
+                 antithetic=False, use_sobol=False, seed=None, rng=None):
         self.primes = primes
         self.drop = drop
         self.shuffled = shuffled
         self.antithetic = antithetic
         self.use_sobol = use_sobol
         self.seed = seed
+        self.rng = rng
 
         # Default primes for Halton sequence
         if self.primes is None:
@@ -90,7 +108,7 @@ class Halton:
             count = (n_draws + 1) // 2 if self.antithetic else n_draws
             draws = _sobol_generate(
                 sample_size, count, n_vars, shuffled=self.shuffled,
-                seed=self.seed, offset=offset)
+                seed=self.seed, rng=self.rng, offset=offset)
         else:
             draws = self._generate_halton_draws(
                 sample_size, n_draws, n_vars, offset=offset)
@@ -110,7 +128,9 @@ class Halton:
                 offset * n_draws + sample_size * n_draws,
                 prime=prime,
                 drop=self.drop,
-                shuffled=self.shuffled
+                shuffled=self.shuffled,
+                rng=self.rng,
+                seed=self.seed
             )[offset * n_draws:]
             draws_list.append(halton_seq.reshape(sample_size, n_draws))
 
@@ -119,7 +139,7 @@ class Halton:
 
 
 def _sobol_generate(sample_size, n_draws, n_vars, shuffled=False, seed=None,
-                    offset=0):
+                    rng=None, offset=0):
     """Generate scrambled Sobol (0,1) draws.
 
     Returns
@@ -141,16 +161,17 @@ def _sobol_generate(sample_size, n_draws, n_vars, shuffled=False, seed=None,
         if n_vars > 0 and not _SOBOL_AVAILABLE:
             import warnings
             warnings.warn("scipy.stats.qmc.Sobol not available — falling back to uniform random")
-        draws = np.random.uniform(size=(sample_size, n_vars, n_draws))
+        draws = _coerce_rng(rng, seed, "uniform Sobol fallback draws").uniform(
+            size=(sample_size, n_vars, n_draws))
 
     if shuffled:
         # Shuffle each variable's draw column.  Reshaping to
         # (sample_size, -1) and shuffling permuted individuals, not draws
         # (and was a no-op for a single sample).
-        rng = np.random.default_rng(seed)
+        source = _coerce_rng(rng, seed, "shuffled Sobol draws")
         for i in range(sample_size):
             for j in range(n_vars):
-                rng.shuffle(draws[i, j, :])
+                source.shuffle(draws[i, j, :])
 
     return draws
 
@@ -162,13 +183,19 @@ class Draws:
     Pass halton_opts={'use_sobol': False} to revert to traditional Halton sequences.
     """
 
-    def __init__(self, k=0, halton_opts=None, rvdist=None, rvtransdist=None):
+    def __init__(self, k=0, halton_opts=None, rvdist=None, rvtransdist=None,
+                 rng=None):
         self.k = k
         # DEFAULT: use_sobol=True (Sobol sequences show better convergence)
         # NOTE: Testing showed Sobol wins 3/4 cases with ~0.042 point average improvement
-        opts = halton_opts or {}
+        opts = dict(halton_opts or {})
         if 'use_sobol' not in opts:
             opts['use_sobol'] = True  # Use Sobol sequences (better low-discrepancy properties)
+        if rng is not None:
+            # An explicit source (the run's generator) wins over any seed.
+            opts['rng'] = rng
+        self.rng = rng
+        self.seed = opts.get('seed')
         self.halton = Halton(**opts)
         self.fn_generate_draws = self.halton.generate_draws
         self.rvdist = rvdist or ['n'] * k
@@ -180,7 +207,10 @@ class Draws:
             draws = self.fn_generate_draws(
                 sample_size, n_draws, self.k, offset=offset)
         else:
-            draws = np.random.uniform(size=(sample_size, self.k, n_draws))
+            draws = _coerce_rng(
+                self.rng, self.seed,
+                "uniform random draws (halton=False)").uniform(
+                    size=(sample_size, self.k, n_draws))
         draws = self.evaluate_distribution(self.rvdist, draws)
         draws = np.atleast_3d(draws)
         return draws

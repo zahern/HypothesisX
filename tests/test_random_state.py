@@ -141,6 +141,72 @@ def test_bandit_arms_repeat_at_the_same_seed():
     assert arms[:10] == arms[10:]
 
 
+def test_shuffled_halton_draws_repeat_at_the_same_seed():
+    from SearchLibrium.Halton import Halton
+
+    def once(global_seed):
+        np.random.seed(global_seed)
+        draws = Halton(seed=5, shuffled=True).generate_draws(4, 8, 2)
+        untouched = np.random.rand() == np.random.RandomState(global_seed).rand()
+        return draws, untouched
+
+    first, first_ok = once(1)
+    second, second_ok = once(2)
+    assert first_ok and second_ok, (
+        "shuffled Halton draws used the process-wide np.random stream"
+    )
+    assert np.array_equal(first, second)
+
+
+def test_uniform_draws_repeat_at_the_same_seed():
+    from SearchLibrium.Halton import Draws
+
+    def once(global_seed):
+        np.random.seed(global_seed)
+        draws = Draws(k=2, halton_opts={"seed": 11}).generate_draws(
+            4, 8, halton=False)
+        untouched = np.random.rand() == np.random.RandomState(global_seed).rand()
+        return draws, untouched
+
+    first, first_ok = once(1)
+    second, second_ok = once(2)
+    assert first_ok and second_ok, (
+        "uniform draws used the process-wide np.random stream"
+    )
+    assert np.array_equal(first, second)
+
+
+def test_uniform_draws_without_a_seed_raise():
+    from SearchLibrium.Halton import Draws
+
+    with pytest.raises(ValueError, match="seed"):
+        Draws(k=2).generate_draws(4, 8, halton=False)
+
+
+def test_sobol_draws_use_an_explicit_source():
+    from SearchLibrium.Halton import Draws
+
+    np.random.seed(3)
+    draws = Draws(k=2, halton_opts={"seed": 9}).generate_draws(4, 8)
+    assert np.random.rand() == np.random.RandomState(3).rand()
+    assert draws.shape == (4, 2, 8)
+
+
+def test_bootstrap_se_resampling_needs_an_explicit_source():
+    from SearchLibrium.multinomial_logit import MultinomialLogit
+
+    model = MultinomialLogit.__new__(MultinomialLogit)
+    with pytest.raises(ValueError, match="bootstrap_rng"):
+        model._bootstrap_random_source()
+
+    params = _travel_mode_parameters(random_state=3)
+    model.bootstrap_rng = params.generator
+    assert model._bootstrap_random_source() is params.generator
+
+    model.bootstrap_rng = 99
+    assert isinstance(model._bootstrap_random_source(), np.random.Generator)
+
+
 def test_run_metadata_records_the_seed():
     solver = _bandit_solver(random_state=1234)
     solver.run()
@@ -220,7 +286,7 @@ def test_hspbil_with_the_same_seed_repeats(tmp_path, monkeypatch):
 # ── source guard: a new global draw would bypass the seed entirely ───────────
 
 _CONVERTED_MODULES = ("siman", "threshold", "sapbil", "hspbil", "ordered_logit",
-                      "banditsa")
+                      "banditsa", "Halton", "multinomial_logit")
 _GLOBAL_DRAW = re.compile(
     r"np\.random\.(rand|randn|randint|random|random_sample|choice|uniform|"
     r"shuffle|normal|permutation)\s*\("

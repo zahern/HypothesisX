@@ -176,6 +176,9 @@ class MultinomialLogit(DiscreteChoiceModel):
         search-phase fits; finals should stay float64.
     Attribute bootstrap_reps: int, default 0. Set model.bootstrap_reps = N to
         run N bootstrap refits for SEs inside the robust block; 0 disables them.
+        They also need an explicit random source: set model.bootstrap_rng to an
+        int seed, a numpy generator, or Parameters.generator.  There is no
+        implicit fallback to the process-wide np.random stream.
 
     Assumption: "varnames must match the number and order of columns in X
     """
@@ -923,6 +926,23 @@ class MultinomialLogit(DiscreteChoiceModel):
     # }
 
 
+    def _bootstrap_random_source(self):
+        """Random source for bootstrap resampling; never the global stream.
+
+        Set ``model.bootstrap_rng`` to an int seed, a numpy generator (such as
+        ``np.random.default_rng(...)``), or the run's ``Parameters.generator``.
+        """
+        source = getattr(self, "bootstrap_rng", None)
+        if source is None:
+            raise ValueError(
+                "bootstrap standard errors need an explicit random source; set "
+                "model.bootstrap_rng to an int seed, a numpy generator, or "
+                "Parameters.generator before fitting."
+            )
+        if isinstance(source, (int, np.integer)) and not isinstance(source, bool):
+            return np.random.default_rng(int(source))
+        return source
+
     def _calculate_bootstrap_se(self, num_bootstrap, X, y, weights, avail, betas):
         """
         Calculate bootstrap standard errors for a 3D input X.
@@ -946,10 +966,11 @@ class MultinomialLogit(DiscreteChoiceModel):
 
         # Store bootstrap parameter estimates for each replicate
         bootstrap_params = np.zeros((num_bootstrap, len(betas)))
+        rng = self._bootstrap_random_source()
 
         for i in range(num_bootstrap):
             # 1️⃣ Resample indices with replacement
-            bootstrap_indices = np.random.choice(n, size=n, replace=True)
+            bootstrap_indices = rng.choice(n, size=n, replace=True)
             X_bootstrap = X[bootstrap_indices, :, :]  # Resample along the first dimension
             y_bootstrap = y[bootstrap_indices]
             weights_bootstrap = weights[bootstrap_indices] if weights is not None else None
