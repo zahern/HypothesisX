@@ -36,6 +36,10 @@ class ZeroInflatedOrderedProbit(DiscreteChoiceModel):
     explanatory variables.
     """
 
+    # Publicly exported; has its own tests but not the probability-invariant
+    # or covariance checks a STABLE claim requires (issue #6).
+    __status__ = "BETA"
+
     def __init__(self, _jax=None):
         super(ZeroInflatedOrderedProbit, self).__init__(_jax)
         self.descr = "Zero-Inflated Ordered Probit"

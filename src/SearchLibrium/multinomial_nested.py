@@ -1244,6 +1244,9 @@ class MultiLayerNestedLogit(MultinomialLogit):
     Multi-Layer Nested Logit Model (inherits from MultinomialLogit).
     Handles hierarchical nested structure of alternatives.
     """
+    # Shares MultinomialLogit's likelihood but has no dedicated validation
+    # tests, so it must not inherit that class's STABLE claim (issue #6).
+    __status__ = "BETA"
     verbose = False
 
     def __init__(self):
@@ -1588,6 +1591,9 @@ class CrossNestedLogit(MultinomialLogit):
     Handles overlapping nest structures with membership parameters (ALPHA)
     and nest scaling parameters (MU) to be estimated.
     """
+
+    # Extends the STABLE MultinomialLogit without its own validation tests.
+    __status__ = "BETA"
 
     def __init__(self):
         super(CrossNestedLogit, self).__init__()

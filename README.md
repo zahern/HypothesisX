@@ -335,14 +335,17 @@ The status is on the class itself (`Model.__status__`):
 | `LogisticRegression` | `STABLE` |
 | `RandomRegret` | `STABLE` |
 | `NestedLogit` | `BETA` |
+| `MultiLayerNestedLogit` | `BETA` — multi-layer nesting over the nested-logit likelihood; no dedicated validation tests. |
 | `OrderedLogit` / `OrderedLogitLong` | `BETA` |
 | `BinaryProbit` / `HeckmanTwoStep` | `BETA` |
 | `LatentClassMixedLogit` | `BETA` |
+| `ZeroInflatedOrderedProbit` (`"zero_inflated_probit"`) | `BETA` — joint participation/activity MLE with its own tests in `tests/test_zero_inflated_ordered_probit.py`; no probability-invariant check yet. |
 | `MixedLogitGSE` | `BETA` |
 | `HybridChoiceModel` (`"hybrid_choice"`) | `BETA` — recovery, gradient, inference and prediction tests exist in `tests/test_hybrid_choice.py`, but its limitations are only now documented and it is not in the cross-model validation suite. |
+| `MDCEVModel` | `BETA` — translated-utility allocator (moment fit plus JAX MLE); not in the cross-model validation suite. |
 | `MixedRandomRegret` | `EXPERIMENTAL` — reconciliation with the RRM likelihood is still open (issue #8). |
 | `MixedNested` | `EXPERIMENTAL` — setup and estimation are incomplete. |
-| `ExplodedLogit` | `BETA` — exploded-choice construction and parameter recovery are validated in `tests/test_numerical_validation.py`, and `fit` reports convergence honestly; no gradient, probability-invariant or covariance test yet. |
+| `ExplodedLogit` | `BETA` — exploded-choice construction, parameter recovery, gradient/ﬁnite-difference agreement and covariance/inference are validated in `tests/test_numerical_validation.py`, and `fit` reports convergence honestly; no probability-invariant test yet. |
 | `MixedExplodedLogit` | `BETA` — rewritten simulated rank-ordered likelihood; recovery and zero-heterogeneity tests pass in `tests/test_numerical_validation.py`, no gradient check yet. |
 
 ---

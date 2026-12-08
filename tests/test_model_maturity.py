@@ -10,11 +10,14 @@ from pathlib import Path
 import pytest
 
 from SearchLibrium import (BinaryProbit, ExplodedLogit, HeckmanTwoStep,
-                           LatentClassMixedLogit, LogisticRegression,
+                           LatentClassMixedLogit, LogisticRegression, MDCEVModel,
                            MixedExplodedLogit, MixedLogit, MixedLogitGSE,
-                           MixedNested, MultinomialLogit, MultinomialProbit,
-                           NestedLogit, OrderedLogit, OrderedLogitLong)
+                           MixedNested, MultiLayerNestedLogit,
+                           MultinomialLogit, MultinomialProbit,
+                           NestedLogit, OrderedLogit, OrderedLogitLong,
+                           ZeroInflatedOrderedProbit)
 from SearchLibrium import _maturity
+from SearchLibrium.multinomial_nested import CrossNestedLogit
 from SearchLibrium.hybrid_choice import HybridChoiceModel
 from SearchLibrium._maturity import (BETA, EXPERIMENTAL, STABLE, STATUSES,
                                      status_of, warn_if_experimental)
@@ -29,8 +32,11 @@ EXPECTED = {
     LogisticRegression: STABLE,
     RandomRegret: STABLE,
     NestedLogit: BETA,
+    MultiLayerNestedLogit: BETA,
+    MDCEVModel: BETA,
     OrderedLogit: BETA,
     OrderedLogitLong: BETA,
+    ZeroInflatedOrderedProbit: BETA,
     BinaryProbit: BETA,
     HeckmanTwoStep: BETA,
     LatentClassMixedLogit: BETA,
@@ -75,6 +81,23 @@ def test_stable_status_requires_coverage_in_the_validation_suite():
             assert cls.__name__ in source, (
                 f"{cls.__name__} is marked STABLE but no numerical validation "
                 "test names it")
+
+
+def test_stable_status_is_declared_not_inherited():
+    """A validated base class must not promote an unvalidated subclass.
+
+    ``MultiLayerNestedLogit`` and ``CrossNestedLogit`` extend the STABLE
+    ``MultinomialLogit``; simply inheriting ``__status__`` would advertise
+    evidence that does not exist, so every STABLE model must set the attribute
+    on itself and every such subclass must say otherwise.
+    """
+    for cls, status in EXPECTED.items():
+        if status == STABLE:
+            assert "__status__" in cls.__dict__, (
+                f"{cls.__name__} inherits STABLE instead of declaring it")
+
+    for cls in (MultiLayerNestedLogit, CrossNestedLogit):
+        assert status_of(cls) != STABLE, cls.__name__
 
 
 def test_experimental_construction_warns_once():

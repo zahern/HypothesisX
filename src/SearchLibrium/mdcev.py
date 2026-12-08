@@ -116,6 +116,10 @@ class MDCEVModel:
     vmapped bisection solver when JAX is available, with a pure-numpy fallback.
     """
 
+    # Publicly exported allocator, but not covered by the cross-model
+    # numerical validation suite (issue #6).
+    __status__ = "BETA"
+
     def __init__(
         self,
         outside_good: Optional[int] = 0,
