@@ -7240,7 +7240,11 @@ class Search():
         X_arr = np.asarray(X.values if hasattr(X, 'values') else X)
         y_arr = np.asarray(y.values if hasattr(y, 'values') else y)
 
-        moll = OrderedLogitLong(X=X_arr,
+        # Force the numpy backend: the JAX engine rejects the in-place writes
+        # in OrderedLogitLong.fit(), so every ordered-logit candidate failed
+        # with a TypeError and the search scored it as ``inf``.
+        moll = OrderedLogitLong(_jax=False,
+                                X=X_arr,
                                 y=y_arr,
                                 varnames=varnames,
                                 ids=ids,

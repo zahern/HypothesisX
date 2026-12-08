@@ -227,18 +227,20 @@ def test_a_generator_is_recorded_as_having_no_reproducible_seed():
 _SEED = 2024
 
 
-def _run_twice(tmp_path, monkeypatch, call, **kwargs):
+def _run_twice(tmp_path, monkeypatch, call, params_kwargs=None, **kwargs):
     """Run ``call`` twice at ``_SEED``, seeding the global stream differently.
 
     The global stream is seeded *after* the problem is built (construction may
     draw from it), so if a run reproduces under two different global seeds its
     only source of randomness is ``Parameters``.
     """
+    params_kwargs = params_kwargs or {}
+
     def once(name, global_seed):
         run_dir = tmp_path / name
         run_dir.mkdir()
         monkeypatch.chdir(run_dir)
-        params = _travel_mode_parameters(random_state=_SEED)
+        params = _travel_mode_parameters(random_state=_SEED, **params_kwargs)
         np.random.seed(global_seed)
         best = call(params, **kwargs)
         untouched = np.random.rand() == np.random.RandomState(global_seed).rand()
@@ -254,6 +256,10 @@ def _run_twice(tmp_path, monkeypatch, call, **kwargs):
 
 def _assert_same_run(first, second):
     assert first is not None and second is not None
+    # A run that failed to fit would reproduce an ``inf`` objective exactly,
+    # so a finite value is what makes the comparison mean something.
+    assert np.all(np.isfinite(np.asarray(first["obj"], dtype=float)))
+    assert np.all(np.isfinite(np.asarray(second["obj"], dtype=float)))
     assert first["random_state"] == _SEED
     assert second["random_state"] == _SEED
     assert list(first["asvars"]) == list(second["asvars"])
@@ -281,6 +287,64 @@ def test_sapbil_with_the_same_seed_repeats(tmp_path, monkeypatch):
 def test_hspbil_with_the_same_seed_repeats(tmp_path, monkeypatch):
     _assert_same_run(*_run_twice(
         tmp_path, monkeypatch, call_harmony_pbil, ctrl=(3, 4)))
+
+
+def test_ordered_logit_with_the_same_seed_repeats(tmp_path, monkeypatch):
+    """The ordered-logit objective reads no global stream either."""
+    _assert_same_run(*_run_twice(
+        tmp_path, monkeypatch, call_siman, ctrl=(20.0, 0.001, 3, 2),
+        params_kwargs={"models": ["ordered_logit"]}))
+
+
+# ── different seeds must steer the run, not be aliased to one draw stream ──
+
+
+def _multi_optimum_parameters(random_state):
+    """Travel mode with ``gcost`` copied into a second column.
+
+    The two columns hold identical values, so a specification using one has an
+    exactly equally good twin using the other: the problem has more than one
+    optimum, and a run that ignored its seed could only ever find one of them.
+    """
+    df = load_travel_mode_data()
+    df = df.assign(gcost_copy=df["gcost"])
+    return _travel_mode_parameters(
+        df=df, random_state=random_state,
+        asvarnames=["gcost", "wait", "gcost_copy"])
+
+
+def test_the_multi_optimum_problem_really_has_two_optima():
+    params = _multi_optimum_parameters(random_state=0)
+    assert np.array_equal(params.df["gcost"].to_numpy(),
+                          params.df["gcost_copy"].to_numpy())
+    # Both twins sit in the search space, so both can be chosen.
+    assert "gcost" in params.asvarnames and "gcost_copy" in params.asvarnames
+
+
+def _bandit_arm_trace(random_state):
+    """Arms the search actually tried, in order, on the multi-optimum problem."""
+    from SearchLibrium.banditsa import BanditSA
+
+    solver = BanditSA(_multi_optimum_parameters(random_state), None,
+                      ctrl=(0.5, 0.05, 4, 3), idnum=1)
+    np.random.seed(random_state)   # the global stream must not matter
+    solver.run()
+    return [row["arm"] for row in solver.bandit_history], solver.best_sol
+
+
+def test_different_seeds_take_different_paths():
+    """Two seeds must not replay one another on a problem with several optima.
+
+    The bandit arm trace is the search's own decision sequence (every arm is a
+    perturbation the run actually applied), so equal traces would mean the seed
+    was ignored. Two eleven-step sequences cannot match by accident.
+    """
+    first_trace, first_best = _bandit_arm_trace(11)
+    second_trace, second_best = _bandit_arm_trace(12)
+
+    assert first_best is not None and second_best is not None
+    assert first_trace and second_trace
+    assert first_trace != second_trace
 
 
 # ── source guard: a new global draw would bypass the seed entirely ───────────
