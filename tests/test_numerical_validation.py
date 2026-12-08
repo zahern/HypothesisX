@@ -12,12 +12,13 @@ CI run:
   agreement between the JAX and NumPy objectives on the same parameters,
 * probability invariants and parameter recovery for the probit, exploded
   logit, multinomial-logit and logistic-regression wrappers,
-* covariance and inference for Multinomial Logit and Multinomial Probit:
-  positive finite standard errors, a symmetric positive-definite covariance
-  whose diagonal matches them, z-values/p-values recomputed from them, an
-  independent information matrix and calibration against the truth,
-* and the reported inference for Random Regret (standard errors, z-values,
-  confidence intervals).
+* covariance and inference for Multinomial Logit, Multinomial Probit, Mixed
+  Logit, ExplodedLogit and Random Regret: positive finite standard errors,
+  z-values/p-values recomputed from them, and agreement with an independent
+  information matrix (observed, OPG/BHHH, or finite differences),
+* and prediction on new cases: ``predict_setup`` for Multinomial Logit,
+  ``predict_proba`` for Logistic Regression, and predicted shares for
+  Mixed Logit.
 
 ``MultinomialProbit`` overrides ``optimize`` so that ``fit`` minimises its own
 pairwise likelihood, which makes its recovery test meaningful.  The mixed
@@ -119,6 +120,49 @@ def test_mixed_logit_predicted_probabilities_are_valid(fitted_mxl):
     assert pred.sum() == pytest.approx(1.0, abs=1e-8)
 
 
+def test_mixed_logit_standard_errors_follow_the_simulated_objective():
+    """Reported standard errors must be the inverse information at the MLE.
+
+    ``post_process`` has several silent fallbacks (zeros, or a scipy
+    ``hess_inv`` that may be a different matrix), so recompute the Hessian
+    from the gradient of the same simulated objective the optimiser drove and
+    compare.  The sample is deliberately small: this is about the covariance,
+    not about coefficient recovery, which is covered above.
+    """
+    X, y, alts, panels = _mxl_panel(n_people=100)
+    model = MixedLogit()
+    model.setup(X=X, y=y, varnames=["x1", "cost"], alts=alts, isvars=[],
+                randvars={"cost": "n"}, panels=panels, ids=panels,
+                n_draws=64, maxiter=300)
+    model.fit()
+
+    assert model.converged, model.loglik
+    est = np.asarray(model.coeff_est, dtype=float)
+    se = np.asarray(model.stderr, dtype=float)
+    assert se.shape == est.shape
+    assert np.all(np.isfinite(se))
+    assert np.all(se > 0.0)
+    np.testing.assert_allclose(np.asarray(model.zvalues, dtype=float),
+                               est / se, rtol=1e-8)
+    pvals = np.asarray(model.pvalues, dtype=float)
+    assert np.all((pvals >= 0.0) & (pvals <= 1.0))
+
+    eps = 1e-4
+    hess = np.empty((est.size, est.size))
+    for i in range(est.size):
+        step = np.zeros_like(est)
+        step[i] = eps
+        _, up = model._get_loglik_gradient(est + step)
+        _, dn = model._get_loglik_gradient(est - step)
+        hess[i] = (np.asarray(up, dtype=float)
+                   - np.asarray(dn, dtype=float)) / (2.0 * eps)
+    hess = (hess + hess.T) / 2.0
+    assert np.all(np.linalg.eigvalsh(hess) > 0.0), (
+        "negative log-likelihood Hessian is not positive definite at the MLE")
+    se_ref = np.sqrt(np.diag(np.linalg.inv(hess)))
+    np.testing.assert_allclose(se, se_ref, rtol=0.02)
+
+
 # ---------------------------------------------------------------------------
 # Multinomial logit
 # ---------------------------------------------------------------------------
@@ -206,6 +250,93 @@ def test_multinomial_logit_reports_usable_covariance_and_inference(fitted_mnl):
     assert np.all((ratio > 0.7) & (ratio < 1.4)), f"se ratio {ratio}"
 
     assert np.all(np.abs(est - MNL_TRUE_BETA) < 3.0 * se)
+
+
+def test_multinomial_logit_probabilities_are_valid_and_respect_availability(
+        fitted_mnl):
+    """The softmax kernel is a probability vector over the available set.
+
+    Recovery would still pass if ``compute_probabilities`` normalised over the
+    wrong set, so check the invariant directly: rows sum to one, a masked
+    alternative receives exactly zero, and the logsum returned alongside the
+    probabilities is the log of the same sum.  An inverted utility would also
+    return a valid vector, so the chosen alternatives are pinned too.
+    """
+    model = fitted_mnl
+    est = np.asarray(model.coeff_est, dtype=float)
+    X = np.asarray(model.X, dtype=float)
+    probs, logsums = model.compute_probabilities(
+        est, X, model.avail, return_logsum=True)
+    n, j = probs.shape
+
+    assert np.all(np.isfinite(probs))
+    assert np.all(probs >= 0.0)
+    np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-12)
+
+    V = np.asarray(model._mnl_utility(est, X), dtype=float)
+    np.testing.assert_allclose(logsums, np.log(np.exp(V).sum(axis=1)),
+                               rtol=1e-9, atol=1e-9)
+
+    y = np.asarray(model.y, dtype=float).reshape(n, j)
+    chosen = y.argmax(axis=1)
+    assert probs[np.arange(n), chosen].mean() > probs.mean()
+
+    avail = np.ones((n, j))
+    avail[:20, 1] = 0.0
+    masked, masked_logsums = model.compute_probabilities(
+        est, X, avail, return_logsum=True)
+    assert np.all(masked[:20, 1] == 0.0)
+    assert np.all(masked[:20, [0, 2]] > 0.0)
+    np.testing.assert_allclose(masked.sum(axis=1), 1.0, atol=1e-12)
+    V_masked = np.where(avail > 0, V, -np.inf)
+    np.testing.assert_allclose(
+        masked_logsums, np.log(np.exp(V_masked).sum(axis=1)),
+        rtol=1e-9, atol=1e-9)
+
+
+def test_multinomial_logit_predicts_new_cases_without_disturbing_the_fit(
+        fitted_mnl):
+    """``predict_setup`` must score new data with the fitted coefficients.
+
+    It rebuilds the design matrices on the model, so this also pins the
+    promise that the fitted estimates, log-likelihood and standard errors
+    survive the call: a helper that quietly refitted would change them.
+    """
+    model = fitted_mnl
+    est = np.asarray(model.coeff_est, dtype=float)
+    loglik = float(model.loglik)
+    stderr = np.asarray(model.stderr, dtype=float)
+
+    X_new, _ = _mnl_data(n=150, seed=77)
+    n_new, j, k = X_new.shape
+    ids = np.repeat(np.arange(n_new), j)
+    alts = np.tile(np.arange(j), n_new)
+    y_dummy = np.zeros(n_new * j)
+
+    probs, logsums = model.predict_setup(
+        X_new.reshape(-1, k), ["a1", "a2"], est, avail_new=None, isvars=[],
+        ids=ids, transvars=[], alts=alts, y=y_dummy, J=j, base_alt=None,
+        fit_intercept=False)
+
+    assert probs.shape == (n_new, j)
+    np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-12)
+    ref, ref_logsums = model.compute_probabilities(
+        est, X_new, np.ones((n_new, j)), return_logsum=True)
+    np.testing.assert_allclose(probs, ref, atol=1e-12)
+    np.testing.assert_allclose(logsums, ref_logsums, atol=1e-12)
+
+    avail = np.ones((n_new, j))
+    avail[:10, 2] = 0.0
+    masked, _ = model.predict_setup(
+        X_new.reshape(-1, k), ["a1", "a2"], est, avail_new=avail, isvars=[],
+        ids=ids, transvars=[], alts=alts, y=y_dummy, J=j, base_alt=None,
+        fit_intercept=False)
+    assert np.all(masked[:10, 2] == 0.0)
+    np.testing.assert_allclose(masked.sum(axis=1), 1.0, atol=1e-12)
+
+    np.testing.assert_allclose(np.asarray(model.coeff_est, dtype=float), est)
+    assert float(model.loglik) == loglik
+    np.testing.assert_allclose(np.asarray(model.stderr, dtype=float), stderr)
 
 
 # ---------------------------------------------------------------------------
