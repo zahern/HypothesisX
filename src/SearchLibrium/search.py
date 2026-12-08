@@ -749,6 +749,30 @@ _RNG_KWARG_ALIASES = (
 )
 
 
+# Keywords Parameters() attaches to itself without reading them first. Every
+# other optional keyword is popped off ``kwargs`` at the point it is read, so
+# this list cannot drift ahead of the code: a keyword that is read leaves no
+# trace, and anything still in ``kwargs`` at the end of __init__ is a typo.
+_PARAMETER_ASSIGNED_KWARGS = (
+    'LCR', 'asc_ind', 'varnest', '_jax', 'de_init', 'de_popsize',
+    'de_maxiter', 'de_tol', 'de_polish', 'sd_penalty', 'latent_class',
+    'num_classes', 'membership_intercept', 'optimise_class',
+    'optimise_membership', 'class_params_spec', 'member_params_spec',
+    'mem_vars',
+)
+
+
+def _reject_leftover_kwargs(kwargs):
+    """Fail loudly when a keyword nobody consumed would otherwise be dropped."""
+    leftover = sorted(kwargs)
+    if leftover:
+        raise TypeError(
+            "Parameters() got unexpected keyword argument(s): "
+            f"{', '.join(leftover)}. Check the spelling, or pass the value as "
+            "a named constructor argument."
+        )
+
+
 def _reject_unconsumed_rng_kwargs(kwargs):
     """Fail loudly when a random-source keyword would otherwise be dropped."""
     found = sorted(k for k in _RNG_KWARG_ALIASES if k in kwargs)
@@ -922,7 +946,7 @@ class Parameters:
         self.random_state = random_state
         self.generator = _make_random_source(random_state)
 
-        _hybrid_spec_raw = kwargs.get('hybrid_spec', None)
+        _hybrid_spec_raw = kwargs.pop('hybrid_spec', None)
         potential = ModelRegistry().get_models()
         if models is None:
             # hybrid choice needs a latent-variable design, so it is only on
@@ -952,8 +976,8 @@ class Parameters:
         # it.  The search mutates both pools (and whether the latent variable
         # enters utility) per candidate.
         self.hybrid_spec = self._clean_hybrid_spec(_hybrid_spec_raw)
-        self.hybrid_draws = int(kwargs.get('hybrid_draws', 32))
-        self.hybrid_draw_seed = int(kwargs.get('hybrid_draw_seed', 0))
+        self.hybrid_draws = int(kwargs.pop('hybrid_draws', 32))
+        self.hybrid_draw_seed = int(kwargs.pop('hybrid_draw_seed', 0))
         if 'hybrid_choice' in self.models_avail and not self.hybrid_spec:
             raise ValueError(
                 "models includes 'hybrid_choice' but no hybrid_spec was "
@@ -965,10 +989,13 @@ class Parameters:
         self.grad = grad
         self.hess = hess
 
+        nests = kwargs.pop('nests', None)
+        lambdas = kwargs.pop('lambdas', None)
+        lambdas_mapping = kwargs.pop('lambdas_mapping', None)
         if "nested_logit" in self.models_avail:
-            self.nests = kwargs.get('nests', None)
-            self.lambdas = kwargs.get('lambdas', None)
-            self.lambdas_mapping = kwargs.get('lambdas_mapping', None)
+            self.nests = nests
+            self.lambdas = lambdas
+            self.lambdas_mapping = lambdas_mapping
             if self.nests is None:
                 raise ValueError('nests must be initialised')
             elif self.lambdas is None:
@@ -985,7 +1012,7 @@ class Parameters:
         # ``self.generator`` is created from ``random_state`` at the top of
         # this method (see _make_random_source); nothing here reseeds it.
 
-        if kwargs.get('fill_na', True):
+        if kwargs.pop('fill_na', True):
             logging.info('filling na with 0: turn param fill_na false if custom na handiling')
             df = df.fillna(0)
             if df_test is not None:
@@ -1005,7 +1032,7 @@ class Parameters:
             print(f'inspect choices {choices}')
 
             raise ValueError('choice set must be defined and in list format')
-        self.verbose = kwargs.get('verbose', False)
+        self.verbose = kwargs.pop('verbose', False)
         if self.verbose:
             logging.info('verbose = TRUE, Will print all solutions. SET verbose = False in parameters')
         self.test_choices = test_choices
@@ -1023,7 +1050,9 @@ class Parameters:
         # the alternative-interaction expansion of isvars.
         self.auto_asvars, self.auto_isvars, self.auto_dropped = [], [], []
         self.varname_role = {}
-        auto_as_is = kwargs.get('auto_as_is', True)
+        auto_as_is = kwargs.pop('auto_as_is', True)
+        # Popped up front: the check below short-circuits on ``verbose``.
+        report_auto_as_is = kwargs.pop('report_auto_as_is', True)
         if auto_as_is and self.df is not None and self.varnames:
             self.auto_asvars, self.auto_isvars, self.auto_dropped = auto_classify_as_is(
                 self.df, self.varnames, self.choice_id, self.alt_var,
@@ -1034,7 +1063,7 @@ class Parameters:
                 self.varname_role[v] = 'is'
             for v in self.auto_dropped:
                 self.varname_role[v] = 'drop'
-            if self.verbose or kwargs.get('report_auto_as_is', True):
+            if self.verbose or report_auto_as_is:
                 print(
                     f"[auto_as_is] detected {len(self.auto_asvars)} AS, "
                     f"{len(self.auto_isvars)} IS, {len(self.auto_dropped)} "
@@ -1070,7 +1099,7 @@ class Parameters:
         self.maxiter = maxiter
         self.n_draws = n_draws
         self.p_val = p_val
-        self.all_sig = kwargs.get('all_sig', False)  # enforce all variables significant via backward elimination
+        self.all_sig = kwargs.pop('all_sig', False)  # enforce all variables significant via backward elimination
         self.chosen_alts_test = chosen_alts_test
         self.test_weight_var = test_weight_var
         self.allow_random = allow_random
@@ -1086,15 +1115,15 @@ class Parameters:
         self.orthogonal_groups = orthogonal_groups or []
 
         # Heterogeneity in means/variances for random parameters
-        self.allow_het_mean = kwargs.get('allow_het_mean', False)
-        self.allow_het_var = kwargs.get('allow_het_var', False)
+        self.allow_het_mean = kwargs.pop('allow_het_mean', False)
+        self.allow_het_var = kwargs.pop('allow_het_var', False)
         # Dict mapping random variable name -> list of allowed covariates for heterogeneity
-        self.het_mean_covariates = kwargs.get('het_mean_covariates', {})
-        self.het_var_covariates = kwargs.get('het_var_covariates', {})
+        self.het_mean_covariates = kwargs.pop('het_mean_covariates', {})
+        self.het_var_covariates = kwargs.pop('het_var_covariates', {})
 
         # When False (default), non-convergence only prints a brief one-liner.
         # Set to True to see the full collinearity / scale / draw-count diagnostic.
-        self.verbose_convergence = kwargs.get('verbose_convergence', False)
+        self.verbose_convergence = kwargs.pop('verbose_convergence', False)
 
         # Halton/Sobol draw options forwarded to MixedLogit.setup().  ``None``
         # inherits the estimator's own default, which is what a direct
@@ -1106,21 +1135,21 @@ class Parameters:
         # reproduce (the same specification then scored ~3.6 BIC apart depending
         # on which path estimated it).  Pass halton_opts explicitly to opt into
         # antithetic draws or Owen scrambling.
-        self.halton_opts = kwargs.get('halton_opts', None)
+        self.halton_opts = kwargs.pop('halton_opts', None)
 
         # Larch estimator options forwarded to Search.fit_larch() and the
         # Larch*MNL/Nested/Mixed wrappers. Keys: compute_engine ('jax'/'numba'/None
         # for auto), reg_alpha (elastic-net strength, 0 = off), l1_ratio.
-        self.larch_opts = kwargs.get('larch_opts', {})
+        self.larch_opts = kwargs.pop('larch_opts', {})
 
         # Latent-class search options forwarded to Search.fit_lcm() and
         # LatentClassMixedLogit. n_init>1 with smart_init defeats the
         # seed-lottery behind LC instability (see latent_class._smart_start_betas).
-        self.lc_n_init = kwargs.get('lc_n_init', 1)
-        self.lc_smart_init = kwargs.get('lc_smart_init', False)
-        self.lc_smart_jitter = kwargs.get('lc_smart_jitter', 0.5)
-        self.lc_min_share = kwargs.get('lc_min_share', 0.05)
-        self.lc_sort_classes = kwargs.get('lc_sort_classes', True)
+        self.lc_n_init = kwargs.pop('lc_n_init', 1)
+        self.lc_smart_init = kwargs.pop('lc_smart_init', False)
+        self.lc_smart_jitter = kwargs.pop('lc_smart_jitter', 0.5)
+        self.lc_min_share = kwargs.pop('lc_min_share', 0.05)
+        self.lc_sort_classes = kwargs.pop('lc_sort_classes', True)
         self.de_init = de_init
         self.de_popsize = de_popsize
         self.de_maxiter = de_maxiter
@@ -1132,14 +1161,14 @@ class Parameters:
         self.align_random_distributions = align_random_distributions
 
         # ── Regularisation (primarily for latent class) ──────────────
-        self.l1_penalty = kwargs.get('l1_penalty', 0.1)
-        self.l2_penalty = kwargs.get('l2_penalty', 0.5)
+        self.l1_penalty = kwargs.pop('l1_penalty', 0.1)
+        self.l2_penalty = kwargs.pop('l2_penalty', 0.5)
         # Penalty per insignificant coefficient applied to the log-likelihood
         # before AIC/BIC are formed.  None keeps the estimator default (5); 0.0
         # gives a pure-likelihood fit, which is what a search ranking on fit
         # alone needs in order to be comparable with a Delphos reward that
         # already sets ``pval_penalty=0.0``.
-        self.pval_penalty = kwargs.get('pval_penalty', None)
+        self.pval_penalty = kwargs.pop('pval_penalty', None)
 
         self.intercept_opts = intercept_opts
         self.base_alt = base_alt
@@ -1191,10 +1220,11 @@ class Parameters:
         if self.allow_bcvars is False:
             self.allow_latent_bcvars = False
 
+        allow_latent_corvars = kwargs.pop('allow_latent_corvars', False)
         if self.allow_corvars is False:
             self.allow_latent_corvars = False
         else:
-            self.allow_latent_corvars = kwargs.get('allow_latent_corvars', False)
+            self.allow_latent_corvars = allow_latent_corvars
 
         if self.nb_crit > 1 and self.df_test is not None:
         # {
@@ -1231,7 +1261,8 @@ class Parameters:
         logging.info('adding in alterantive pre_spec')
         self.pres_spec_constr = pre_spec_constraints
         self._dynamic_mutual_exclusion = set()  # learned collinear pairs
-        self.setup_prerequisites(**kwargs)
+        self.setup_prerequisites(ps_asvars=kwargs.pop('ps_asvars', None),
+                                 **kwargs)
         self.define_precified_features()
         self.get_available_features()  # Extract: avail_asvars, avail_isvars, ..., avail_corvars
 
@@ -1244,29 +1275,13 @@ class Parameters:
             # Process the positional arguments
             pass
 
-        # TODO I Think we could initialise it this way more effictively
-        acceptable_keys = [
-            'LCR', 'verbose', 'asc_ind', 'nests', 'lambdas', 'varnest',
-            '_jax', 'all_sig', 'de_init', 'de_popsize', 'de_maxiter',
-            'de_tol', 'de_polish', 'sd_penalty', 'halton_opts', 'latent_class',
-            'num_classes', 'membership_intercept', 'optimise_class',
-            'optimise_membership', 'class_params_spec', 'member_params_spec',
-            'mem_vars',
-            # Read explicitly above but were still warned about here:
-            'auto_as_is', 'report_auto_as_is',             'l1_penalty', 'l2_penalty',
-            'pval_penalty', 'hybrid_spec', 'hybrid_draws', 'hybrid_draw_seed',
-            'verbose_convergence', 'allow_het_mean', 'allow_het_var',
-            'het_mean_covariates', 'het_var_covariates', 'larch_opts',
-            'lc_n_init', 'lc_smart_init', 'lc_smart_jitter', 'lc_min_share',
-            'lc_sort_classes',
-        ]
-
-        # Assign all kwargs to self, but only if the key is in the acceptable_keys list
+        # Assign the keywords that are stored without being read, then reject
+        # whatever is left over: nothing else can reach this point legitimately.
         for key, value in kwargs.items():
-            if key in acceptable_keys:
+            if key in _PARAMETER_ASSIGNED_KWARGS:
                 setattr(self, key, value)
-            else:
-                print(f"[WARNING]: Unexpected keyword argument '{key}' passed to __init__.")
+        _reject_leftover_kwargs({k: v for k, v in kwargs.items()
+                                 if k not in _PARAMETER_ASSIGNED_KWARGS})
 
         self.cleanup_active = False # Flag to indicate whether Backward Elimination with Hierarchical will be applied 
         #sol = BEHier(self, sol, max_passes=10)

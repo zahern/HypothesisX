@@ -15,7 +15,7 @@ from SearchLibrium import (Parameters, call_harmony, call_siman,
 from SearchLibrium.harmony import HarmonySearch
 
 
-def _travel_mode_parameters(models=("multinomial",)):
+def _travel_mode_parameters(models=("multinomial",), **extra):
     df = load_travel_mode_data()
     return Parameters(
         criterions=[("bic", -1)],
@@ -32,6 +32,7 @@ def _travel_mode_parameters(models=("multinomial",)):
         models=list(models),
         allow_random=False,
         p_val=0.05,
+        **extra,
     )
 
 
@@ -49,6 +50,18 @@ def test_search_converges_on_bundled_data(tmp_path, monkeypatch):
 
     model = best["model"]
     assert len(model.coeff_names) == len(model.coeff_est)
+
+
+def test_parameters_rejects_unknown_keyword_arguments():
+    """A mistyped keyword must fail, not be swallowed and silently ignored."""
+    with pytest.raises(TypeError, match="model"):
+        _travel_mode_parameters(model=["multinomial"])
+
+
+def test_parameters_accepts_documented_optional_keywords():
+    params = _travel_mode_parameters(halton_opts={"use_sobol": False})
+
+    assert params.halton_opts == {"use_sobol": False}
 
 
 def test_harmony_layers_control_kwargs_over_ctrl(tmp_path, monkeypatch):
