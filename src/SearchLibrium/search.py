@@ -734,6 +734,106 @@ def _nonbase_alts(choice_set, base_alt):
     return [a for a in cs if a != base]
 
 
+# ── random-state plumbing ───────────────────────────────────────────────
+# Keywords that name a random source but that Parameters does not consume.
+# These used to vanish into ``**kwargs`` -- ``Parameters(random_state=42)``
+# was accepted and ignored, so a caller who believed they had pinned the seed
+# got a different search every run. Anything in this list now raises instead
+# of being swallowed.
+_RNG_KWARG_ALIASES = (
+    "seed", "rng", "prng", "np_rng", "np_random", "random_seed",
+    "random_generator", "rand_state",
+)
+
+
+def _reject_unconsumed_rng_kwargs(kwargs):
+    """Fail loudly when a random-source keyword would otherwise be dropped."""
+    found = sorted(k for k in _RNG_KWARG_ALIASES if k in kwargs)
+    if found:
+        raise TypeError(
+            "Parameters() received random-source keyword(s) it does not "
+            f"consume: {', '.join(found)}. Pass random_state=<int seed or "
+            "numpy generator> instead so the seed reaches the algorithms."
+        )
+
+
+class _GeneratorShim:
+    """Expose the legacy ``np.random`` call surface over a ``Generator``.
+
+    Draw sites written against ``np.random`` use ``rand()`` and ``randint()``,
+    which ``numpy.random.Generator`` renamed to ``random()`` and
+    ``integers()``. The shim keeps those names working so callers can hand in
+    a modern generator without rewriting every draw site first.
+    """
+
+    __slots__ = ("_gen",)
+
+    def __init__(self, gen):
+        self._gen = gen
+
+    def rand(self, *dims):
+        if not dims:
+            return float(self._gen.random())
+        return self._gen.random(size=dims[0] if len(dims) == 1 else dims)
+
+    def randn(self, *dims):
+        if not dims:
+            return float(self._gen.standard_normal())
+        return self._gen.standard_normal(
+            size=dims[0] if len(dims) == 1 else dims)
+
+    def randint(self, low, high=None, size=None):
+        if high is None:
+            low, high = 0, low
+        return self._gen.integers(low, high, size=size, endpoint=False)
+
+    def random(self, size=None):
+        return self._gen.random(size=size)
+
+    def random_sample(self, size=None):
+        return self._gen.random(size=size)
+
+    def choice(self, *args, **kwargs):
+        return self._gen.choice(*args, **kwargs)
+
+    def shuffle(self, x):
+        self._gen.shuffle(x)
+
+    def normal(self, *args, **kwargs):
+        return self._gen.normal(*args, **kwargs)
+
+    def uniform(self, *args, **kwargs):
+        return self._gen.uniform(*args, **kwargs)
+
+    def permutation(self, *args, **kwargs):
+        return self._gen.permutation(*args, **kwargs)
+
+    def seed(self, seed=None):
+        self._gen = np.random.default_rng(seed)
+
+
+def _make_random_source(random_state=None):
+    """Build the search-owned random source for a ``random_state`` argument."""
+    if random_state is None:
+        # Unseeded: same non-determinism as the old ``self.generator = np.random``
+        # default, but owned by this Parameters object instead of the process.
+        return np.random.RandomState()
+    if isinstance(random_state, np.random.RandomState):
+        return random_state
+    if isinstance(random_state, np.random.Generator):
+        return _GeneratorShim(random_state)
+    if isinstance(random_state, bool):
+        raise TypeError(
+            "random_state must be an int seed or a numpy generator, not a bool"
+        )
+    if isinstance(random_state, (int, np.integer)):
+        return np.random.RandomState(int(random_state))
+    raise TypeError(
+        "random_state must be None, an int seed, a numpy.random.RandomState "
+        f"or a numpy.random.Generator; got {type(random_state).__name__}"
+    )
+
+
 class Parameters:
 # {
     """ Docstring """
@@ -809,9 +909,16 @@ class Parameters:
         var_attrition_limit=40, min_candidates_after_attrition=6,
         intercept_opts=None, base_alt=None, val_share=0.25,  grad = True, hess = False,
         orthogonal_groups=None, random_sd_start=0.1, random_sd_floor=0.05,
-        align_random_distributions=True, *args, **kwargs):
+        align_random_distributions=True, random_state=None, *args, **kwargs):
 
         
+        # ── random state ─────────────────────────────────────────────────
+        # Validated first, so a mistyped random-source keyword fails before
+        # any of the data work below runs.
+        _reject_unconsumed_rng_kwargs(kwargs)
+        self.random_state = random_state
+        self.generator = _make_random_source(random_state)
+
         _hybrid_spec_raw = kwargs.get('hybrid_spec', None)
         potential = ModelRegistry().get_models()
         if models is None:
@@ -872,7 +979,8 @@ class Parameters:
             self.lambdas = None
             self.lambdas_mapping = None
 
-        self.generator = np.random
+        # ``self.generator`` is created from ``random_state`` at the top of
+        # this method (see _make_random_source); nothing here reseeds it.
 
         if kwargs.get('fill_na', True):
             logging.info('filling na with 0: turn param fill_na false if custom na handiling')
@@ -7452,8 +7560,27 @@ class Search():
     ''' ---------------------------------------------------------- '''
     ''' Function. Activate a search algorithm                      '''
     ''' ---------------------------------------------------------- '''
+    def _seed_legacy_global_rng(self):
+    # {
+        # Migration bridge for the algorithms that still draw from the
+        # module-level ``np.random`` (siman, threshold, sapbil, hspbil,
+        # ordered_logit) rather than ``param.generator``. Without this a run
+        # with ``random_state`` set would still be non-reproducible, which is
+        # exactly the silent failure issue #5 is about. Code that reads
+        # ``param.generator`` is already independent of this stream.
+        seed = getattr(getattr(self, "param", None), "random_state", None)
+        if isinstance(seed, bool):
+            return
+        if isinstance(seed, (int, np.integer)):
+            np.random.seed(int(seed))
+            logging.info(
+                "search: seeded the global RNG bridge with %d for algorithms "
+                "not yet on param.generator", int(seed))
+    # }
+
     def run(self):
     # {
+        self._seed_legacy_global_rng()
         self.run_search()
 
         # OLD APPROACH
