@@ -129,6 +129,16 @@ class HarmonySearch(Search):
         self.generate_plots = generate_plots
     # }
 
+    def control_parameters(self):
+        """Current control values, in the shape set_control_parameters() takes."""
+        return dict(
+            max_harm=self.max_harm, min_harm=self.min_harm,
+            max_pitch=self.max_pitch, min_pitch=self.min_pitch,
+            max_mem=self.max_mem, maxiter=self.maxiter,
+            threshold=self.threshold, prop_local=self.prop_local,
+            generate_plots=self.generate_plots,
+        )
+
     ''' ---------------------------------------------------------- '''
     ''' Function. Constructor                                      '''
     ''' ---------------------------------------------------------- '''
@@ -156,20 +166,16 @@ class HarmonySearch(Search):
             self.set_control_parameters()   # default values
 
         # Accept control kwargs forwarded by call_meta / call_search
-        # (e.g. generate_plots, threshold, prop_local). Previously any such
-        # kwarg raised TypeError: unexpected keyword argument.
-        if kwargs:
-            try:
-                self.set_control_parameters(**kwargs)
-            except TypeError:
-                # Silently ignore unknown kwargs for backward compatibility;
-                # call_meta already filters to known control parameters.
-                _known = {'max_harm', 'min_harm', 'max_pitch', 'min_pitch',
-                          'max_mem', 'maxiter', 'threshold', 'prop_local',
-                          'generate_plots'}
-                _fwd = {k: v for k, v in kwargs.items() if k in _known}
-                if _fwd:
-                    self.set_control_parameters(**_fwd)
+        # (e.g. generate_plots, threshold, prop_local). set_control_parameters()
+        # rewrites every value from its defaults, so layer the explicit kwargs
+        # over whatever ctrl (or the defaults) set instead of letting them reset
+        # max_mem / maxiter. Unknown kwargs stay ignored for backward
+        # compatibility; call_meta already filters to control parameters.
+        _current = self.control_parameters()
+        _ctrl_kwargs = {k: v for k, v in kwargs.items() if k in _current}
+        if _ctrl_kwargs:
+            _current.update(_ctrl_kwargs)
+            self.set_control_parameters(**_current)
 
         self.pitch        = self.max_pitch
         self.memory       = []              # harmony memory

@@ -580,10 +580,10 @@ def call_harmony(parameters, init_sol=None, ctrl=None, thorough=False, deep=Fals
     print(_describe_ctrl(ctrl, 'hs'))
     print()
 
-    solver = HarmonySearch(parameters, ctrl=ctrl, idnum=id_num)
-    # Forward remaining kwargs to set_control_parameters
-    if kwargs:
-        solver.set_control_parameters(**kwargs)
+    # Control kwargs (e.g. generate_plots) layer over the ctrl values inside the
+    # constructor; a post-construction set_control_parameters() would reset
+    # max_mem / maxiter back to its defaults.
+    solver = HarmonySearch(parameters, ctrl=ctrl, idnum=id_num, **kwargs)
     existing = [init_sol] if init_sol is not None else None
     try:
         solver.run_search(existing_sols=existing)

@@ -10,7 +10,9 @@ in seconds.
 import numpy as np
 import pytest
 
-from SearchLibrium import Parameters, call_siman, load_travel_mode_data
+from SearchLibrium import (Parameters, call_harmony, call_siman,
+                           load_travel_mode_data)
+from SearchLibrium.harmony import HarmonySearch
 
 
 def _travel_mode_parameters(models=("multinomial",)):
@@ -47,6 +49,28 @@ def test_search_converges_on_bundled_data(tmp_path, monkeypatch):
 
     model = best["model"]
     assert len(model.coeff_names) == len(model.coeff_est)
+
+
+def test_harmony_layers_control_kwargs_over_ctrl(tmp_path, monkeypatch):
+    """A control kwarg must layer over ctrl, not reset max_mem/maxiter to defaults."""
+    monkeypatch.chdir(tmp_path)  # the constructor opens its log files in the cwd
+    solver = HarmonySearch(_travel_mode_parameters(), ctrl=(3, 4),
+                           generate_plots=True)
+    try:
+        assert (solver.max_mem, solver.maxiter) == (3, 4)
+        assert solver.generate_plots is True
+    finally:
+        solver.close_files()
+
+
+def test_harmony_runs_with_ctrl_and_generate_plots(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    best = call_harmony(_travel_mode_parameters(), ctrl=(3, 4),
+                        generate_plots=True)
+
+    assert best is not None
+    assert np.isfinite(best["bic"])
+    assert best["asvars"] or best["isvars"]
 
 
 def test_unsupported_model_fails_loudly():

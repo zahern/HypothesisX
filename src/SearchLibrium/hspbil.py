@@ -61,31 +61,10 @@ class HSPBIL(HarmonySearch):
         pbil_l_bounds = kwargs.pop('pbil_l_bounds', None)
         pbil_p_low = kwargs.pop('pbil_p_low', None)
         pbil_p_high = kwargs.pop('pbil_p_high', None)
-        # Control kwargs (generate_plots, threshold, prop_local, ...) are
-        # accepted by HarmonySearch.__init__ but must not override the ctrl
-        # tuple unpacking there; hold them back and apply afterwards so a
-        # ctrl tuple + generate_plots=True works without TypeError.
-        _ctrl_kwargs = {}
-        for _k in ('generate_plots', 'threshold', 'prop_local',
-                   'max_harm', 'min_harm', 'max_pitch', 'min_pitch',
-                   'max_mem', 'maxiter'):
-            if _k in kwargs:
-                _ctrl_kwargs[_k] = kwargs.pop(_k)
 
+        # Control kwargs (ctrl tuple, generate_plots, threshold, prop_local, ...)
+        # are HarmonySearch's business: it layers them over the ctrl tuple.
         super().__init__(param, ctrl=ctrl, idnum=idnum, **kwargs)
-        if _ctrl_kwargs:
-            # set_control_parameters() rewrites every control value from its
-            # defaults, so layer the explicit kwargs over the values ctrl set
-            # instead of letting them reset max_mem/maxiter back to defaults.
-            merged = dict(
-                max_harm=self.max_harm, min_harm=self.min_harm,
-                max_pitch=self.max_pitch, min_pitch=self.min_pitch,
-                max_mem=self.max_mem, maxiter=self.maxiter,
-                threshold=self.threshold, prop_local=self.prop_local,
-                generate_plots=self.generate_plots,
-            )
-            merged.update(_ctrl_kwargs)
-            self.set_control_parameters(**merged)
 
         varnames = list(param.asvarnames or [])
         distributions = list(param.distr or ["n", "ln", "tn", "u", "t"])
