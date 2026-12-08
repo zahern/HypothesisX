@@ -52,6 +52,8 @@ jobs:
   larch:
     name: Larch 6.0.46 integration (Python 3.12)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
