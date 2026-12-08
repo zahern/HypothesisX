@@ -48,3 +48,14 @@ jobs:
       - name: Run the test suite
         if: matrix.python-version == '3.12'
         run: pytest tests/ -q
+
+  larch:
+    name: Larch 6.0.46 integration (Python 3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev,larch]" "larch==6.0.46"
+      - run: pytest tests/test_larch_compat.py tests/test_larch_genomes.py tests/test_larch_integration.py -q

@@ -19,7 +19,7 @@ What it fixes (see original module docstring for the full story):
    :class:`SearchLibrium.regularization.elasticnet_objective` (legacy
    ``_larch_reg_*`` attributes from the tour pipeline are honoured too).
 2. **Version guard** — the DataTree/sharrow/logsums APIs target Larch 6.0;
-   other majors log a loud warning.
+   other versions raise an explicit error before patching.
 3. **Logsums signature shim** — legacy ``logsums(datatree=...)`` (Larch 5)
    calls transparently attach the tree on Larch 6.
 4. **``pf`` inference sync** — writes ridge-aware ``std_err`` / ``t_stat``
@@ -44,8 +44,7 @@ What it fixes (see original module docstring for the full story):
    altids). Canary-gated: deactivates itself once upstream larch wires
    membership for DataTree inputs natively.
 
-Idempotent and a safe no-op when larch is not installed or its internals
-differ (every patch site is guarded by ``hasattr``). Patches 5 and 6 share
+Idempotent and a safe no-op when larch is not installed. Patches 5 and 6 share
 the marker attributes ``_graph_none_guard`` / ``_qut_membership_wiring``
 with the tour pipeline's own ``larch_patches.py``, so applying either copy
 first makes the other a no-op (no double wrapping).
@@ -77,6 +76,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from typing import NamedTuple, Tuple
 
 import numpy as np
@@ -238,6 +238,14 @@ UPSTREAM_WORKAROUNDS: Tuple[UpstreamWorkaround, ...] = (
 )
 
 
+def _check_larch_version(larch):
+    """Reject Larch versions the adapters were not written for."""
+    version = str(getattr(larch, "__version__", "unknown"))
+    if not re.match(r"^6\.0(?:\.|$)", version):
+        raise RuntimeError(
+            f"SearchLibrium's Larch adapters require Larch 6.0.x; found {version!r}")
+
+
 def _reg_terms(model):
     """Penalty spec stashed by elasticnet_objective (with env defaults)."""
     alpha = float(getattr(model, "_sl_reg_alpha",
@@ -279,7 +287,8 @@ def apply_larch_patches() -> bool:
     """Apply all Larch compatibility patches (idempotent).
 
     Returns True when larch was importable (patches applied or already
-    present), False when larch is missing (clean no-op).
+    present), False when larch is missing (clean no-op). Unsupported Larch
+    versions raise RuntimeError.
     """
     global _APPLIED
     try:
@@ -287,23 +296,14 @@ def apply_larch_patches() -> bool:
     except ImportError:
         from jax_utils import ensure_jax_environment
     ensure_jax_environment()
-    if _APPLIED:
-        return True
     try:
         import larch  # noqa: F401
     except ImportError:
         logger.debug("larch_compat: larch not installed — skipping patches")
         return False
-    _APPLIED = True
-
-    import larch
-
-    # ── version guard ────────────────────────────────────────────────
-    ver = str(getattr(larch, "__version__", "?"))
-    if not ver.startswith("6."):
-        logger.warning(
-            "larch_compat: expected Larch 6.0.x, found %r — "
-            "DataTree/sharrow/logsums APIs may not match.", ver)
+    _check_larch_version(larch)
+    if _APPLIED:
+        return True
 
     # ── numba engine: ridge-aware d2_loglike ─────────────────────────
     try:
@@ -554,26 +554,21 @@ def apply_larch_patches() -> bool:
 
             def _lc_wired_init(self, classmodel, choicemodels,
                                datatree=None, **kw):
-                try:
-                    if (classmodel.datatree is None and datatree is not None
-                            and not isinstance(datatree, _DS_w)):
+                if (classmodel.datatree is None and datatree is not None
+                        and not isinstance(datatree, _DS_w)):
+                    if kw.get("groupid") is not None:
+                        raise ValueError(
+                            "Larch DataTree panel inputs require an explicitly "
+                            "wired class-membership model")
+                    try:
                         _keys = sorted(choicemodels.keys())
                         _rid = datatree.root_dataset
-                        _dims = list(_rid.sizes)
-                        _cdim = next(
-                            (d for d in _dims
-                             if "caseid" in str(d).lower()
-                             or str(d).startswith("_case")),
-                            None)
-                        if _cdim is None:
-                            _cdim = max(_dims,
-                                        key=lambda d: int(_rid.sizes[d]))
-                        _nc = int(_rid.sizes[_cdim])
+                        _case_ids = np.asarray(_rid[_rid.dc.CASEID].values)
                         import pandas as _pd_lc2
                         _ca = _pd_lc2.DataFrame({
-                            "case_id": np.repeat(np.arange(_nc), len(_keys)),
+                            "case_id": np.repeat(_case_ids, len(_keys)),
                             "_altid_": np.tile(
-                                np.asarray(_keys, dtype=np.int64), _nc),
+                                np.asarray(_keys, dtype=np.int64), len(_case_ids)),
                         }).set_index(["case_id", "_altid_"])
                         classmodel.datatree = _DS_w.construct.from_idca(
                             _ca, fill_missing=0.0)
@@ -581,10 +576,10 @@ def apply_larch_patches() -> bool:
                             "larch_compat: LatentClass membership datatree "
                             "wired for %s input (%d classes)",
                             type(datatree).__name__, len(_keys))
-                except Exception as _e_mw:  # noqa: BLE001
-                    logger.debug(
-                        "larch_compat: membership wiring skipped (%r)",
-                        _e_mw)
+                    except Exception as _e_mw:
+                        raise ValueError(
+                            "Unable to wire Larch class membership from the "
+                            "DataTree case coordinate") from _e_mw
                 return _lc_orig_init(self, classmodel, choicemodels,
                                      datatree=datatree, **kw)
 
@@ -593,6 +588,7 @@ def apply_larch_patches() -> bool:
             logger.info("larch_compat: LatentClass.__init__ → membership "
                         "datatree wiring for tree inputs")
 
+    _APPLIED = True
     logger.info("larch_compat: applied")
     return True
 

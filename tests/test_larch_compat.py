@@ -33,15 +33,19 @@ def _apply():
     assert apply_larch_patches() is True
 
 
-def test_unsupported_version_rejected_before_patching(monkeypatch):
+@pytest.mark.parametrize("version", ["5.7.0", "6.1.0", "7.0.0"])
+def test_unsupported_version_rejected_before_patching(monkeypatch, version):
     import larch
     from SearchLibrium import larch_compat
 
     monkeypatch.setattr(larch_compat, "_APPLIED", False)
-    monkeypatch.setattr(larch, "__version__", "7.0.0")
+    monkeypatch.setattr(larch, "__version__", version)
     with pytest.raises(RuntimeError, match="Larch 6.0"):
         larch_compat.apply_larch_patches()
     assert not larch_compat._APPLIED
+    from SearchLibrium.larch_models import _require_larch
+    with pytest.raises(RuntimeError, match="Larch 6.0"):
+        _require_larch()
 
 
 def _toy_datatree(n=80, alts=(1, 2), seed=0, case_ids=None):
@@ -63,11 +67,15 @@ def _toy_datatree(n=80, alts=(1, 2), seed=0, case_ids=None):
     return lx.DataTree(main=ds), ds
 
 
-def test_membership_wiring_preserves_case_ids():
+@pytest.mark.parametrize("case_ids,alts", [
+    ([101, 205, 307], (1, 2)),
+    (["a", "b"], (1, 2, 3)),
+])
+def test_membership_wiring_preserves_case_ids(case_ids, alts):
     _apply()
     import larch as lx
 
-    tree, ds = _toy_datatree(n=3, case_ids=[101, 205, 307])
+    tree, ds = _toy_datatree(n=len(case_ids), alts=alts, case_ids=case_ids)
     membership = lx.Model()
     classes = {1: lx.Model(ds), 2: lx.Model(ds)}
     latent = lx.LatentClass(membership, classes, datatree=tree)
@@ -76,6 +84,16 @@ def test_membership_wiring_preserves_case_ids():
         member_ds[member_ds.dc.CASEID].values,
         ds[ds.dc.CASEID].values,
     )
+
+
+def test_unwired_panel_datatree_is_rejected():
+    _apply()
+    import larch as lx
+
+    tree, ds = _toy_datatree(n=3)
+    with pytest.raises(ValueError, match="explicitly wired"):
+        lx.LatentClass(lx.Model(), {1: lx.Model(ds), 2: lx.Model(ds)},
+                       datatree=tree, groupid="person")
 
 
 def test_larch_latent_class_is_public():

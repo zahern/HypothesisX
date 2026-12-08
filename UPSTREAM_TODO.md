@@ -64,6 +64,41 @@ These could become first-class Parameters options (e.g.
 Push `main` and re-run jobs to pick these up
 (`job_mode_choice_search.pbs` force-reinstalls from git at start).
 
+## Larch 6 compatibility audit (issue #22)
+
+The optional adapter is restricted to Larch 6.0.x; the CI integration job
+pins 6.0.46. Other 6.0 patch releases have not been independently audited.
+With Python 3.12, Larch 6.0.46, sharrow 2.16.2, JAX 0.12.1, pandas 3.1.2
+and NumPy 2.4.6, the Larch compatibility, genome and integration tests pass
+when IPython is installed. Without IPython the JAX optimizer imports
+`larch.model.dashboard` and fails with `ModuleNotFoundError`; the Larch
+extra now supplies it. Upstream should declare that dependency or avoid
+importing its notebook dashboard for non-notebook fits.
+
+Issue #1's graph-None guards and DataTree membership wiring are present,
+including the shared `_graph_none_guard` and `_qut_membership_wiring`
+markers. The adapter now preserves the root Dataset's actual case coordinate
+in the membership skeleton, instead of guessing a dimension and replacing
+IDs with a range. A DataTree with `groupid` and an unwired membership model
+is rejected: callers must provide a correctly grouped membership model.
+For an upstream reproduction, construct `LatentClass(lx.Model(), classes,
+datatree=lx.DataTree(main=dataset))` with an IDCA dataset and inspect
+`class_membership_model.datatree`: stock 6.0.46 leaves it unset, whereas a
+Dataset input takes a wiring branch. Upstream should implement DataTree
+and grouped membership wiring without losing case/group identifiers.
+
+The remaining compatibility shims are process-wide monkey patches:
+ridge-adjusted Numba Hessian and JAX covariance, logsums signature adaptation,
+covariance/parameter-frame synchronization, and the two issue #1 guards.
+Only the latter two have direct compatibility regression tests; the numerical
+patches need independent weighted/held-fast parameter and inference tests
+before their correctness can be claimed. In particular, they are not yet
+isolated from Larch's numerical backends. Tests do not yet establish
+out-of-sample prediction, serialization round trips, panel membership
+alignment, or finite-difference gradients across all Larch wrappers.
+These limitations remain open; the pinned CI job is not a full numerical
+certification.
+
 ## 4. MNL availability path returns zero standard errors — fixed and merged
 
 **Status:** fixed in PR #9 (`copilot/fix-mnl-covariance-estimation`), merged
