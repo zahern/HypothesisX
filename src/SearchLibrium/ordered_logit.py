@@ -1942,12 +1942,22 @@ class ExplodedLogit:
         def neg_grad(b):
             return -self._grad(b)
         
+        key = str(method).upper()
+        options = {'maxiter': int(self.maxiter), 'disp': False}
+        if key in ('L-BFGS-B', 'TNC', 'SLSQP'):
+            options['ftol'] = self.ftol
+            options['gtol'] = self.gtol
+        elif key in ('BFGS', 'CG', 'NEWTON-CG'):
+            # ``ftol`` is not an option of these solvers; passing it only
+            # earned an OptimizeWarning on every fit.
+            options['gtol'] = self.gtol
+
         result = minimize(
             fun=neg_loglik,
             x0=start,
             method=method,
             jac=neg_grad if method in ['BFGS', 'L-BFGS-B', 'CG', 'Newton-CG'] else None,
-            options={'maxiter': self.maxiter, 'ftol': self.ftol, 'gtol': self.gtol, 'disp': True}
+            options=options
         )
         
         self.params = result.x
