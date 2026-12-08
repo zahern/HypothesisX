@@ -32,6 +32,7 @@ a probability kernel normalised over the wrong set would fail.
 import numpy as np
 import pandas as pd
 import pytest
+from scipy import stats
 
 from SearchLibrium import (ExplodedLogit, LogisticRegression, MixedLogit,
                            MixedExplodedLogit, MultinomialLogit,
@@ -628,6 +629,61 @@ def test_exploded_logit_recovers_coefficients(fitted_exploded):
     stderr = np.asarray(model.stderr, dtype=float)
     assert np.all(np.isfinite(stderr))
     assert np.all(stderr > 0.0)
+
+
+def test_exploded_logit_gradient_matches_finite_differences():
+    """The analytic rank-ordered gradient must agree with a numeric one.
+
+    ``fit`` hands this gradient to BFGS, so an error in it shows up as a slow
+    or failed fit rather than a wrong answer; a central difference of the
+    log-likelihood catches it directly.
+    """
+    X, ranks = _ranking_data(n=120)
+    model = _exploded_model(X, ranks)
+
+    for beta in (np.array([0.8, -0.35]), np.array([-0.4, 0.9])):
+        analytic = np.asarray(model._grad(beta), dtype=float)
+        eps = 1e-6
+        numeric = np.empty_like(beta)
+        for i in range(beta.size):
+            step = np.zeros_like(beta)
+            step[i] = eps
+            numeric[i] = ((model._loglik(beta + step) - model._loglik(beta - step))
+                          / (2.0 * eps))
+        np.testing.assert_allclose(analytic, numeric, rtol=1e-5, atol=1e-7)
+
+
+def test_exploded_logit_standard_errors_match_an_independent_hessian(
+        fitted_exploded):
+    """Reported inference must follow from the observed information at the MLE.
+
+    ``_compute_se`` inverts a forward difference of the analytic gradient; this
+    recomputes the Hessian by central differences at a different step, so
+    agreement means the standard errors are not an artefact of one step choice.
+    """
+    model = fitted_exploded
+    est = np.asarray(model.params, dtype=float)
+    stderr = np.asarray(model.stderr, dtype=float)
+
+    assert np.all(np.isfinite(stderr))
+    assert np.all(stderr > 0.0)
+    np.testing.assert_allclose(np.asarray(model.zvalues, dtype=float), est / stderr)
+    np.testing.assert_allclose(
+        np.asarray(model.pvalues, dtype=float),
+        2.0 * (1.0 - stats.norm.cdf(np.abs(est / stderr))))
+
+    eps = 1e-5
+    hess = np.empty((est.size, est.size))
+    for i in range(est.size):
+        step = np.zeros_like(est)
+        step[i] = eps
+        hess[i] = (np.asarray(model._grad(est + step), dtype=float)
+                   - np.asarray(model._grad(est - step), dtype=float)) / (2.0 * eps)
+    hess = (hess + hess.T) / 2.0
+    assert np.all(np.linalg.eigvalsh(hess) < 0.0), (
+        "log-likelihood Hessian is not negative definite at the MLE")
+    stderr_ref = np.sqrt(np.diag(np.linalg.inv(-hess)))
+    np.testing.assert_allclose(stderr, stderr_ref, rtol=0.05)
 
 
 def _mixed_exploded_model(X, ranks, n_draws=100, **kwargs):

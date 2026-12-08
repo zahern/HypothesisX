@@ -1958,7 +1958,7 @@ class ExplodedLogit:
             fun=neg_loglik,
             x0=start,
             method=method,
-            jac=neg_grad if method in ['BFGS', 'L-BFGS-B', 'CG', 'Newton-CG'] else None,
+            jac=neg_grad if key in ('BFGS', 'L-BFGS-B', 'CG', 'NEWTON-CG') else None,
             options=options
         )
         
