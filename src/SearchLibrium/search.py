@@ -927,7 +927,10 @@ class Parameters:
     ''' ---------------------------------------------------------- '''
     ''' Function. Constructor                                      '''
     ''' ---------------------------------------------------------- '''
-    def __init__(self, criterions, df, varnames, df_test=None, distr=None, avail=None, test_avail=None,
+    # ``*`` makes everything after varnames keyword-only: a fourth positional
+    # argument used to bind to df_test, and a ninth or later one vanished into
+    # ``*args`` without a word. Both now raise the usual TypeError.
+    def __init__(self, criterions, df, varnames, *, df_test=None, distr=None, avail=None, test_avail=None,
         weights=None, choice_set=None, choices=None,
         test_choices=None, alt_var=None, test_alt_var=None, choice_id=None, test_choice_id=None,
         ind_id=None, test_ind_id=None, isvarnames=None, asvarnames=None, trans_asvars=None,
@@ -939,7 +942,7 @@ class Parameters:
         var_attrition_limit=40, min_candidates_after_attrition=6,
         intercept_opts=None, base_alt=None, val_share=0.25,  grad = True, hess = False,
         orthogonal_groups=None, random_sd_start=0.1, random_sd_floor=0.05,
-        align_random_distributions=True, random_state=None, *args, **kwargs):
+        align_random_distributions=True, random_state=None, **kwargs):
 
         
         # ── random state ─────────────────────────────────────────────────
@@ -1272,11 +1275,6 @@ class Parameters:
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # FURTHER additional args
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-        #TODO add in values, to remove the undefined code arguments
-        for arg in args:
-            # Process the positional arguments
-            pass
 
         # Assign the keywords that are stored without being read, then reject
         # whatever is left over: nothing else can reach this point legitimately.

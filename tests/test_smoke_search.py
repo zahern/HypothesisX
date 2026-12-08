@@ -52,6 +52,12 @@ def test_search_converges_on_bundled_data(tmp_path, monkeypatch):
     assert len(model.coeff_names) == len(model.coeff_est)
 
 
+def test_parameters_rejects_extra_positional_arguments():
+    """A stray positional argument must fail, not be silently ignored."""
+    with pytest.raises(TypeError, match="positional"):
+        Parameters([], None, [], "stray")
+
+
 def test_parameters_rejects_unknown_keyword_arguments():
     """A mistyped keyword must fail, not be swallowed and silently ignored."""
     with pytest.raises(TypeError, match="model"):
