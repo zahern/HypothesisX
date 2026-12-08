@@ -305,11 +305,23 @@ class MixedLogit(DiscreteChoiceModel):
                 sample_size, n_draws, int(np.sum(self.rvtransidx)), offset, 1)
         return draws, drawstrans
 
+    def _draw_rng(self):
+        """Uniform-draw source: one generator per model, seeded from draw_seed.
+
+        Never the process-wide np.random stream, so a run replays from its
+        seed instead of from whatever the caller's stream held.
+        """
+        rng = getattr(self, "_draws_rng", None)
+        if rng is None:
+            rng = np.random.default_rng(int(getattr(self, "draw_seed", 0) or 0))
+            self._draws_rng = rng
+        return rng
+
     def get_random_draws(self, sample_size, n_draws, n_vars):
         """Generate random uniform draws between 0 and 1."""
         if n_vars == 0:
             return []
-        return np.random.uniform(size=(sample_size, n_vars, n_draws))
+        return self._draw_rng().uniform(size=(sample_size, n_vars, n_draws))
 
     def setup(self, X, y, varnames=None, alts=None, isvars=None, transvars=None,
               transformation="boxcox", ids=None, weights=None, avail=None,

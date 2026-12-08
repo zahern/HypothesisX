@@ -124,7 +124,9 @@ def _remove_insig_randvars(insig, randvars, rem_asvars, param):
     for var in param.ps_corvars:
         if var in rem_asvars and var not in rem_rand_vars.keys():
             if remove_rv:
-                rem_rand_vars.update({var: np.random.choice(remove_rv)})
+                # Draw from the run's own source: np.random.choice here made
+                # the removal depend on whatever the process stream held.
+                rem_rand_vars.update({var: param.generator.choice(remove_rv)})
 
     return rem_rand_vars
 

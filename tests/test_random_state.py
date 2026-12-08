@@ -192,6 +192,48 @@ def test_sobol_draws_use_an_explicit_source():
     assert draws.shape == (4, 2, 8)
 
 
+def test_mixed_logit_uniform_draws_are_seeded_and_ignore_the_global_stream():
+    from SearchLibrium.mixed_logit import MixedLogit as LegacyMixedLogit
+    from SearchLibrium.MixedLogit import MixedLogit
+
+    def once(cls, global_seed):
+        model = cls.__new__(cls)
+        model.draw_seed = 5
+        np.random.seed(global_seed)
+        draws = model.get_random_draws(3, 4, 2)
+        untouched = np.random.rand() == np.random.RandomState(global_seed).rand()
+        return draws, untouched
+
+    for cls in (LegacyMixedLogit, MixedLogit):
+        first, first_ok = once(cls, 1)
+        second, second_ok = once(cls, 2)
+        assert first_ok and second_ok, (
+            f"{cls.__module__} drew from the process-wide np.random stream"
+        )
+        assert np.array_equal(first, second)
+
+        # Successive calls still advance the model's own stream.
+        model = cls.__new__(cls)
+        model.draw_seed = 5
+        assert not np.array_equal(model.get_random_draws(3, 4, 2),
+                                  model.get_random_draws(3, 4, 2))
+
+
+def test_behier_randvar_removal_uses_the_parameters_generator():
+    from SearchLibrium.BEHier import _remove_insig_randvars
+
+    params = _travel_mode_parameters(random_state=8)
+    params.ps_randvars = {}
+    params.ps_corvars = ["x"]
+
+    np.random.seed(3)
+    kept = _remove_insig_randvars(["sd.x"], {}, ["x"], params)
+    assert np.random.rand() == np.random.RandomState(3).rand(), (
+        "the randvar removal drew from the process-wide np.random stream"
+    )
+    assert kept == {"x": "x"}
+
+
 def test_bootstrap_se_resampling_needs_an_explicit_source():
     from SearchLibrium.multinomial_logit import MultinomialLogit
 
@@ -350,7 +392,8 @@ def test_different_seeds_take_different_paths():
 # ── source guard: a new global draw would bypass the seed entirely ───────────
 
 _CONVERTED_MODULES = ("siman", "threshold", "sapbil", "hspbil", "ordered_logit",
-                      "banditsa", "Halton", "multinomial_logit")
+                      "banditsa", "Halton", "multinomial_logit", "mixed_logit",
+                      "MixedLogit", "BEHier")
 _GLOBAL_DRAW = re.compile(
     r"np\.random\.(rand|randn|randint|random|random_sample|choice|uniform|"
     r"shuffle|normal|permutation)\s*\("

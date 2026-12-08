@@ -106,7 +106,9 @@ def get_hessian(x, func, eps=1e-8):
 ''' ---------------------------------------------------------- '''
 ''' Function. Generates scrambled Sobol draws                 '''
 ''' ---------------------------------------------------------- '''
-def _sobol_generate(sample_size, n_draws, n_vars, shuffled=False):
+def _sobol_generate(sample_size, n_draws, n_vars, shuffled=False, seed=None,
+                    rng=None):
+    from SearchLibrium.Halton import _coerce_rng
     try:
         from scipy.stats.qmc import Sobol
         total = sample_size * n_draws
@@ -114,23 +116,24 @@ def _sobol_generate(sample_size, n_draws, n_vars, shuffled=False):
         p2 = 1
         while p2 < total:
             p2 <<= 1
-        sobol = Sobol(d=n_vars, scramble=True)
+        sobol = Sobol(d=n_vars, scramble=True, seed=seed)
         flat = sobol.random(p2)[:total]
         draws = flat.reshape(sample_size, n_draws, n_vars).transpose(0, 2, 1)
     except (ImportError, Exception):
         import warnings
         warnings.warn("Sobol unavailable — falling back to uniform random draws")
-        draws = np.random.uniform(size=(sample_size, n_vars, n_draws))
+        draws = _coerce_rng(rng, seed, "uniform Sobol fallback draws").uniform(
+            size=(sample_size, n_vars, n_draws))
     if shuffled:
         draws = draws.reshape(sample_size, -1)
-        np.random.shuffle(draws)
+        _coerce_rng(rng, seed, "shuffled Sobol draws").shuffle(draws)
         draws = draws.reshape(sample_size, n_vars, n_draws)
     return draws
 
 
-def halton_seq(length, prime=3, drop=100, shuffled=False):
+def halton_seq(length, prime=3, drop=100, shuffled=False, seed=None):
     """Compatibility wrapper — now uses scrambled Sobol."""
-    return _sobol_generate(1, length, 1, shuffled=shuffled).ravel()
+    return _sobol_generate(1, length, 1, shuffled=shuffled, seed=seed).ravel()
 
 def _panel_weighted_shares(prob_np, panel_info):
     """Aggregate (N, P, J) per-situation shares, ignoring zero-padded panel slots.
@@ -1804,8 +1807,20 @@ class MixedLogit(DiscreteChoiceModel):
     ''' ---------------------------------------------------------- '''
     ''' Function. Generate random uniform draws between 0 and 1    '''
     ''' ---------------------------------------------------------- '''
+    def _draw_rng(self):
+        """Uniform-draw source: one generator per model, seeded from draw_seed.
+
+        Never the process-wide np.random stream, so a run replays from its
+        seed instead of from whatever the caller's stream held.
+        """
+        rng = getattr(self, "_draws_rng", None)
+        if rng is None:
+            rng = np.random.default_rng(int(getattr(self, "draw_seed", 0) or 0))
+            self._draws_rng = rng
+        return rng
+
     def get_random_draws(self, sample_size, n_draws, n_vars):  # {
-        return np.random.uniform(size=(sample_size, n_vars, n_draws))
+        return self._draw_rng().uniform(size=(sample_size, n_vars, n_draws))
     # }
 
     ''' -------------------------------------------------------------- '''
@@ -1814,7 +1829,8 @@ class MixedLogit(DiscreteChoiceModel):
     ''' -------------------------------------------------------------- '''
     def generate_halton_draws(self, sample_size, n_draws, n_vars, shuffled=False, drop=100, primes=None):
     # {
-        return _sobol_generate(sample_size, n_draws, n_vars, shuffled=shuffled)  # (N,Kr,R)
+        return _sobol_generate(sample_size, n_draws, n_vars, shuffled=shuffled,
+                               seed=int(getattr(self, 'draw_seed', 0) or 0))  # (N,Kr,R)
     # }
 
     ''' ------------------------------------------------------------- '''
