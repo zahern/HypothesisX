@@ -321,7 +321,7 @@ evidence, not about how long the code has existed or whether it imports.
 
 | Status | Meaning |
 | ------ | ------- |
-| `STABLE` | Covered by `tests/test_numerical_validation.py`: synthetic parameter recovery, probability invariants, gradient/finite-difference agreement and covariance/inference checks all pass. |
+| `STABLE` | Covered by `tests/test_numerical_validation.py`: synthetic parameter recovery, probability invariants, gradient/finite-difference agreement and covariance/inference checks all pass. `tests/test_model_maturity.py` requires each STABLE model to name one test per category and fails the suite if one is missing. |
 | `BETA` | Implemented and importable, but the validation above is incomplete. |
 | `EXPERIMENTAL` | Known-incomplete; constructing the model emits a warning that numerical validation is incomplete. |
 
@@ -341,7 +341,7 @@ The status is on the class itself (`Model.__status__`):
 | `LatentClassMixedLogit` | `BETA` |
 | `ZeroInflatedOrderedProbit` (`"zero_inflated_probit"`) | `BETA` — joint participation/activity MLE with its own tests in `tests/test_zero_inflated_ordered_probit.py`; no probability-invariant check yet. |
 | `MixedLogitGSE` | `BETA` |
-| `HybridChoiceModel` (`"hybrid_choice"`) | `BETA` — recovery, gradient, inference and prediction tests exist in `tests/test_hybrid_choice.py`, but its limitations are only now documented and it is not in the cross-model validation suite. |
+| `HybridChoiceModel` (`"hybrid_choice"`) | `BETA` — recovery, gradient, inference and prediction tests exist in `tests/test_hybrid_choice.py`, but its limitations are documented under Known limitations and it is not in the cross-model validation suite. |
 | `MDCEVModel` | `BETA` — translated-utility allocator (moment fit plus JAX MLE); not in the cross-model validation suite. |
 | `MixedRandomRegret` | `EXPERIMENTAL` — reconciliation with the RRM likelihood is still open (issue #8). |
 | `MixedNested` | `EXPERIMENTAL` — setup and estimation are incomplete. |

@@ -294,6 +294,44 @@ def test_multinomial_logit_probabilities_are_valid_and_respect_availability(
         rtol=1e-9, atol=1e-9)
 
 
+def _check_gradient_against_finite_differences(model, point, eps=1e-6):
+    """Central-difference check of ``-loglik`` against its analytic gradient."""
+    def objective(beta):
+        return float(model.get_loglik_and_gradient(
+            np.asarray(beta, dtype=float), model.X, model.y, model.weights,
+            model.avail)[0])
+
+    _, grad = model.get_loglik_and_gradient(
+        np.asarray(point, dtype=float), model.X, model.y, model.weights,
+        model.avail)[:2]
+    grad = np.asarray(grad, dtype=float)
+    assert np.all(np.isfinite(grad))
+
+    fd = np.empty_like(grad)
+    for k in range(grad.size):
+        up = np.asarray(point, dtype=float).copy()
+        dn = up.copy()
+        up[k] += eps
+        dn[k] -= eps
+        fd[k] = (objective(up) - objective(dn)) / (2.0 * eps)
+    np.testing.assert_allclose(grad, fd, rtol=1e-5, atol=1e-6)
+
+
+def test_multinomial_logit_gradient_matches_finite_differences(fitted_mnl):
+    """The analytic score must be the derivative of the likelihood it minimises.
+
+    ``fit`` hands this gradient to the optimiser, so an error in it shows up
+    as a slow or failed fit rather than a wrong answer.  Penalties are off in
+    the fixture, and the second point is away from the MLE so a sign error or
+    a dropped term cannot cancel out.
+    """
+    model = fitted_mnl
+    assert model.return_grad
+    est = np.asarray(model.coeff_est, dtype=float)
+    for point in (est, np.array([0.5, -0.25])):
+        _check_gradient_against_finite_differences(model, point)
+
+
 def test_multinomial_logit_predicts_new_cases_without_disturbing_the_fit(
         fitted_mnl):
     """``predict_setup`` must score new data with the fitted coefficients.
@@ -306,6 +344,9 @@ def test_multinomial_logit_predicts_new_cases_without_disturbing_the_fit(
     est = np.asarray(model.coeff_est, dtype=float)
     loglik = float(model.loglik)
     stderr = np.asarray(model.stderr, dtype=float)
+    # predict_setup rebuilds the design on the model; keep the fitted arrays so
+    # this test cannot change the module-scoped fixture for the others.
+    state = dict(model.__dict__)
 
     X_new, _ = _mnl_data(n=150, seed=77)
     n_new, j, k = X_new.shape
@@ -337,6 +378,9 @@ def test_multinomial_logit_predicts_new_cases_without_disturbing_the_fit(
     np.testing.assert_allclose(np.asarray(model.coeff_est, dtype=float), est)
     assert float(model.loglik) == loglik
     np.testing.assert_allclose(np.asarray(model.stderr, dtype=float), stderr)
+
+    model.__dict__.clear()
+    model.__dict__.update(state)
 
 
 # ---------------------------------------------------------------------------
@@ -953,6 +997,44 @@ def test_logistic_regression_probabilities_are_valid(fitted_logit):
 
     labels = np.asarray(model.predict(X), dtype=int)
     np.testing.assert_array_equal(labels, (probs[:, 1] >= 0.5).astype(int))
+
+
+def test_logistic_regression_gradient_matches_finite_differences(fitted_logit):
+    """The wrapper must inherit a correct MNL score for the binary design.
+
+    ``LogisticRegression`` is a two-alternative ``MultinomialLogit``, so this
+    exercises the same gradient on a design whose columns are expanded into
+    per-alternative fields; a mis-specified expansion would show up here and
+    not in the three-alternative test.
+    """
+    model = fitted_logit
+    assert model.return_grad
+    est = np.asarray(model.coeff_est, dtype=float)
+    for point in (est, np.array([0.3, -0.1, 0.2])):
+        _check_gradient_against_finite_differences(model, point)
+
+
+def test_logistic_regression_covariance_matches_the_opg_information(
+        fitted_logit):
+    """Reported standard errors must match the textbook logistic information.
+
+    The wrapper inherits the MNL observed-information path, so an independent
+    score-outer-product matrix built from ``(y - p) x`` is a real cross-check:
+    a covariance taken from the expanded two-alternative design would not
+    agree with this one.
+    """
+    model = fitted_logit
+    X, y = _logit_data()
+    p = np.asarray(model.predict_proba(X), dtype=float)[:, 1]
+    scores = (y - p)[:, None] * X
+    opg_se = np.sqrt(np.diag(np.linalg.inv(scores.T @ scores)))
+
+    se = np.asarray(model.stderr, dtype=float).ravel()
+    assert se.shape == opg_se.shape
+    assert np.all(np.isfinite(se))
+    assert np.all(se > 0.0)
+    ratio = se / opg_se
+    assert np.all((ratio > 0.7) & (ratio < 1.4)), f"se ratio {ratio}"
 
 
 # ---------------------------------------------------------------------------

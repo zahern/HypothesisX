@@ -6,7 +6,9 @@ importability:
 ``STABLE``
     Synthetic parameter recovery, probability invariants, gradient validation
     and covariance/inference checks all exist in
-    ``tests/test_numerical_validation.py``.
+    ``tests/test_numerical_validation.py``, and
+    ``tests/test_model_maturity.py`` requires each STABLE model to name one
+    test per category, so a status edit alone cannot promote a model.
 ``BETA``
     Implemented and importable, but the validation above is incomplete.  The
     estimates may be right; nothing in CI demonstrates it yet.
