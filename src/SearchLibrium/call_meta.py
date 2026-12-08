@@ -202,15 +202,12 @@ def estimate_ctrl(parameters, algorithm='sa', thorough=False, deep=False):
 def _with_seed_metadata(best, solver):
     """Attach the seed the run was produced with to the returned result.
 
-    Algorithms that run through ``Search.run`` already stamp their own
-    metadata; this covers the entry points that call ``run_search`` directly
-    (Harmony Search, SparseEA-AGDS) and keeps the returned dict consistent for
-    every algorithm.
+    ``Search.record_run_metadata`` stamps the solver and its incumbent; the
+    entry points here also stamp what they hand back, because the entry points
+    that call ``run_search`` directly (Harmony Search, SparseEA-AGDS) and TA
+    return a copy made outside ``run``.
     """
-    metadata = {}
-    if hasattr(solver, 'seed_metadata'):
-        metadata = solver.seed_metadata()
-        solver.run_metadata = metadata
+    metadata = solver.record_run_metadata()
     # ``Solution`` is a UserDict, so test the mapping interface, not dict.
     if isinstance(best, MutableMapping):
         best.update(metadata)

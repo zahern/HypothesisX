@@ -1,19 +1,17 @@
-"""Issue #5, first slice: ``Parameters(random_state=...)`` owns the randomness.
+"""Issue #5: ``Parameters(random_state=...)`` owns every algorithmic draw.
 
-Two contracts are tested here:
+Three contracts are tested here:
 
 1. a supplied ``random_state`` is stored and seeds the search's own random
-   source (``Parameters.generator``), which the search helpers, harmony search
-   and AGDS already draw from;
-2. a random-source keyword that would otherwise be swallowed raises instead of
-   being silently ignored -- the failure mode that made
-   ``Parameters(random_state=42)`` a no-op.
-
-Every algorithm now draws from ``param.generator`` -- either directly or
-through the search helpers -- so the module-level ``np.random`` stream is no
-longer part of a run: a run must leave it untouched, and the seed it used is
-recorded on the solver (``run_metadata``) and on the returned solution
-(``best["random_state"]``).
+   source (``Parameters.generator``), and a random-source keyword under any
+   other name raises instead of being silently swallowed -- the failure mode
+   that made ``Parameters(random_state=42)`` a no-op;
+2. every algorithm draws from ``param.generator`` only. Each one is run twice
+   end to end at one seed but with the process-wide ``np.random`` stream seeded
+   differently, and must produce the same specification and objectives while
+   leaving that stream exactly where the caller left it;
+3. the seed a run used is recorded on the solver (``run_metadata``) and on the
+   returned solution (``best["random_state"]``).
 """
 
 import importlib
@@ -23,7 +21,9 @@ import re
 import numpy as np
 import pytest
 
-from SearchLibrium import Parameters, call_siman, load_travel_mode_data
+from SearchLibrium import (Parameters, call_harmony_pbil, call_sapbil,
+                           call_siman, load_travel_mode_data)
+from SearchLibrium.call_meta import call_threshold
 
 
 def _travel_mode_parameters(random_state=None, **kwargs):
@@ -143,30 +143,70 @@ def test_a_generator_is_recorded_as_having_no_reproducible_seed():
     assert solver.run_metadata == {"random_state": None}
 
 
-def test_search_with_the_same_seed_repeats(tmp_path, monkeypatch):
-    """Two runs at one seed agree.
+# ── end-to-end: one run per algorithm, replayed under a different global seed ─
 
-    Necessary but not sufficient: this toy problem converges to a single
-    optimum whatever the stream, so this guards against reintroducing
-    nondeterminism rather than proving that different seeds diverge.
+_SEED = 2024
+
+
+def _run_twice(tmp_path, monkeypatch, call, **kwargs):
+    """Run ``call`` twice at ``_SEED``, seeding the global stream differently.
+
+    The global stream is seeded *after* the problem is built (construction may
+    draw from it), so if a run reproduces under two different global seeds its
+    only source of randomness is ``Parameters``.
     """
-    def run(name):
+    def once(name, global_seed):
         run_dir = tmp_path / name
         run_dir.mkdir()
         monkeypatch.chdir(run_dir)
-        params = _travel_mode_parameters(random_state=2024)
-        return call_siman(params, ctrl=(20.0, 0.001, 3, 2))
+        params = _travel_mode_parameters(random_state=_SEED)
+        np.random.seed(global_seed)
+        best = call(params, **kwargs)
+        untouched = np.random.rand() == np.random.RandomState(global_seed).rand()
+        return best, untouched
 
-    first = run("a")
-    second = run("b")
+    first, first_untouched = once("a", 1)
+    second, second_untouched = once("b", 2)
+    assert first_untouched and second_untouched, (
+        "the run drew from the process-wide np.random stream"
+    )
+    return first, second
 
+
+def _assert_same_run(first, second):
     assert first is not None and second is not None
-    assert first["random_state"] == 2024
-    assert second["random_state"] == 2024
-    assert first["asvars"] == second["asvars"]
-    assert first["isvars"] == second["isvars"]
-    assert np.isclose(first["bic"], second["bic"], rtol=1e-9, atol=1e-9)
+    assert first["random_state"] == _SEED
+    assert second["random_state"] == _SEED
+    assert list(first["asvars"]) == list(second["asvars"])
+    assert list(first["isvars"]) == list(second["isvars"])
+    assert np.allclose(np.asarray(first["obj"], dtype=float),
+                       np.asarray(second["obj"], dtype=float),
+                       rtol=1e-9, atol=1e-9)
 
+
+def test_siman_with_the_same_seed_repeats(tmp_path, monkeypatch):
+    _assert_same_run(*_run_twice(
+        tmp_path, monkeypatch, call_siman, ctrl=(20.0, 0.001, 3, 2)))
+
+
+def test_threshold_with_the_same_seed_repeats(tmp_path, monkeypatch):
+    _assert_same_run(*_run_twice(
+        tmp_path, monkeypatch, call_threshold, ctrl=(20.0, 3, 2)))
+
+
+def test_sapbil_with_the_same_seed_repeats(tmp_path, monkeypatch):
+    _assert_same_run(*_run_twice(
+        tmp_path, monkeypatch, call_sapbil, ctrl=(20.0, 0.001, 3, 2)))
+
+
+def test_hspbil_with_the_same_seed_repeats(tmp_path, monkeypatch):
+    # HSPBIL keeps HarmonySearch's defaults for a ctrl tuple, so bound the run
+    # with the control kwargs it does forward.
+    _assert_same_run(*_run_twice(
+        tmp_path, monkeypatch, call_harmony_pbil, max_mem=3, maxiter=4))
+
+
+# ── source guard: a new global draw would bypass the seed entirely ───────────
 
 _CONVERTED_MODULES = ("siman", "threshold", "sapbil", "hspbil", "ordered_logit")
 _GLOBAL_DRAW = re.compile(

@@ -349,15 +349,17 @@ def dominates(sol1, sol2, criterions):
 ''' ---------------------------------------------------------- '''
 ''' Function. Scale solutions according to objective i         '''
 ''' ---------------------------------------------------------- '''
-def scale(solutions, i, maxcrit=False):
+def scale(solutions, i, crit, maximise=False):
 # {
-    # Extract objective i values:
+    """Normalise objective ``i`` of each solution to [0, 1]: best 1, worst 0.
 
-    values = [(solution.obj(i) if hasattr(solution, 'obj') else solution[i])
+    ``solutions`` may hold ``Solution`` objects, which index their objectives
+    by position, or plain mappings, which key them by criterion name.
+    """
+    values = [(solution.obj(i) if hasattr(solution, 'obj') else solution[crit])
               for solution in solutions if solution is not None]
-
-    if maxcrit == 'single':
-        return values
+    if not values:
+        return []
 
     # Find maximum and minimum objective value
     max_obj, min_obj = max(values),  min(values)
@@ -366,7 +368,7 @@ def scale(solutions, i, maxcrit=False):
     denom = max_obj - min_obj
     if denom < 1e-12:
         return [0.0] * len(values)
-    if maxcrit:
+    if maximise:
         normalized = [(value - min_obj) / denom for value in values]
     else:
         normalized = [(max_obj - value) / denom for value in values]
@@ -2360,21 +2362,21 @@ class Search():
                 gen_var = [v for v in redun_vars
                            if v in asvarnames and v not in constrained_merged]
                 if gen_var:
-                    gen_var_select.append(np.random.choice(gen_var))
+                    gen_var_select.append(self.param.generator.choice(gen_var))
                 alspec_redun_vars = [item for item in asvars
                                      if var in item and item not in asvarnames
                                      and item not in constrained_merged]
                 trans_alspec = [item for item in alspec_redun_vars
                                 if any(sub_item in item for sub_item in boxc_l)]
                 lin_alspec = [v for v in alspec_redun_vars if v not in trans_alspec]
-                choice = np.random.randint(2)  # Chooses a 0 or 1
+                choice = self.param.generator.randint(2)  # Chooses a 0 or 1
                 ref = lin_alspec if choice else trans_alspec
                 alspec_final.extend(ref)
             # }
         # }
 
         if len(gen_var_select) != 0 and len(alspec_final) != 0:
-            final_asvars = gen_var_select if np.random.randint(2) else alspec_final
+            final_asvars = gen_var_select if self.param.generator.randint(2) else alspec_final
         elif len(gen_var_select) != 0:
             final_asvars = gen_var_select
         else:
@@ -3471,11 +3473,12 @@ class Search():
     def find_best_sol(self, solns):
     # {
         # Compute and store the scaled solutions.
-        # The scale function produces a list of |solns| values
-        if self.nb_crit >= 2:
-            norm = [scale(solns, self.param.crit(i), self.param.sign_crit(i) == 1) for i in range(self.nb_crit)]
-        else:
-            norm = [scale(solns, self.param.crit(i), 'single') for i in range(self.nb_crit)]
+        # The scale function produces a list of |solns| values. It needs both
+        # keys -- the objective's position for a Solution and the criterion's
+        # name for a plain mapping -- and the sign, so that a minimised
+        # criterion (e.g. bic) scores high when it is small.
+        norm = [scale(solns, i, self.param.crit(i), self.param.sign_crit(i) == 1)
+                for i in range(self.nb_crit)]
         # Square each element in the 2d array
         norm_sqd = np.array(norm) ** 2
 
@@ -5571,7 +5574,7 @@ class Search():
         free_asvars = [v for v in asvars if v not in alt_spec_map]
 
         # Generate a random boolean array for free vars only
-        rand_array = np.random.choice([True, False], len(free_asvars))
+        rand_array = self.param.generator.choice([True, False], len(free_asvars))
 
         asvars_new = []
 
@@ -7575,20 +7578,17 @@ class Search():
         carries no reproducible seed, so it is recorded as ``None``.
         """
         seed = getattr(getattr(self, "param", None), "random_state", None)
-        if isinstance(seed, bool):
-            seed = None
-        elif isinstance(seed, (int, np.integer)):
-            seed = int(seed)
-        elif seed is not None:
-            seed = None
-        return {"random_state": seed}
+        # A live RandomState/Generator has no number to replay, and a bool is
+        # not a seed (Parameters rejects it, so this only guards odd callers).
+        reproducible = (isinstance(seed, (int, np.integer))
+                        and not isinstance(seed, bool))
+        return {"random_state": int(seed) if reproducible else None}
     # }
 
-    def record_run_metadata(self, metadata=None):
+    def record_run_metadata(self):
     # {
         """Publish the run's seed on the solver and on the best solution."""
-        metadata = self.seed_metadata() if metadata is None else metadata
-        self.run_metadata = metadata
+        self.run_metadata = metadata = self.seed_metadata()
         # ``Solution`` is a UserDict, so test the mapping interface, not dict.
         best = getattr(self, "best_sol", None)
         if isinstance(best, MutableMapping):
@@ -7598,11 +7598,9 @@ class Search():
 
     def run(self):
     # {
-        metadata = self.record_run_metadata()
-        logging.info("search: run metadata %s", metadata)
         self.run_search()
         # The best solution is discovered during the search, so stamp it after.
-        self.record_run_metadata(metadata)
+        logging.info("search: run metadata %s", self.record_run_metadata())
 
         # OLD APPROACH
         '''with_latent = self.param.latent_class

@@ -562,7 +562,10 @@ class HarmonySearch(Search):
         for _ in range(n_changes):
             if not small_adjustments:
                 break
-            _, adj_fn = self.param.generator.choice(small_adjustments)
+            # Pick the index: numpy cannot sample from an array of
+            # (name, callable) pairs.
+            adj_fn = small_adjustments[
+                self.param.generator.randint(len(small_adjustments))][1]
             adjusted_solution = adj_fn(adjusted_solution)
 
         adjusted_solution['randvars'] = self.normalize_randvars(
