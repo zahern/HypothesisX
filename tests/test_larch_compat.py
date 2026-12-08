@@ -33,7 +33,18 @@ def _apply():
     assert apply_larch_patches() is True
 
 
-def _toy_datatree(n=80, alts=(1, 2), seed=0):
+def test_unsupported_version_rejected_before_patching(monkeypatch):
+    import larch
+    from SearchLibrium import larch_compat
+
+    monkeypatch.setattr(larch_compat, "_APPLIED", False)
+    monkeypatch.setattr(larch, "__version__", "7.0.0")
+    with pytest.raises(RuntimeError, match="Larch 6.0"):
+        larch_compat.apply_larch_patches()
+    assert not larch_compat._APPLIED
+
+
+def _toy_datatree(n=80, alts=(1, 2), seed=0, case_ids=None):
     """Return an idca Dataset wrapped in a single-node DataTree."""
     import larch as lx
 
@@ -43,12 +54,28 @@ def _toy_datatree(n=80, alts=(1, 2), seed=0):
         x = rng.normal(size=len(alts))
         chosen = int(np.argmax(x + rng.gumbel(size=len(alts))))
         for j, alt in enumerate(alts):
-            rows.append((i, alt, x[j], 1 if j == chosen else 0))
+            case = i if case_ids is None else case_ids[i]
+            rows.append((case, alt, x[j], 1 if j == chosen else 0))
     frame = pd.DataFrame(
         rows, columns=["case", "alt", "x", "ch"]
     ).set_index(["case", "alt"])
     ds = lx.Dataset.construct.from_idca(frame)
     return lx.DataTree(main=ds), ds
+
+
+def test_membership_wiring_preserves_case_ids():
+    _apply()
+    import larch as lx
+
+    tree, ds = _toy_datatree(n=3, case_ids=[101, 205, 307])
+    membership = lx.Model()
+    classes = {1: lx.Model(ds), 2: lx.Model(ds)}
+    latent = lx.LatentClass(membership, classes, datatree=tree)
+    member_ds = latent.class_membership_model.datatree.root_dataset
+    np.testing.assert_array_equal(
+        member_ds[member_ds.dc.CASEID].values,
+        ds[ds.dc.CASEID].values,
+    )
 
 
 def test_larch_latent_class_is_public():
