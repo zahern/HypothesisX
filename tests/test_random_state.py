@@ -128,6 +128,19 @@ def test_run_leaves_the_global_numpy_stream_alone():
     assert np.random.rand() == np.random.RandomState(999).rand()
 
 
+def test_bandit_uses_the_parameters_generator():
+    """Arm selection must draw from the run's seeded source, not a fresh rng."""
+    solver = _bandit_solver(random_state=7)
+    assert solver.bandit.rng is solver.param.generator
+
+
+def test_bandit_arms_repeat_at_the_same_seed():
+    first, second = _bandit_solver(random_state=7), _bandit_solver(random_state=7)
+    arms = [s.bandit.select_arm([0, 1, 2, 3]) for s in (first, second)
+            for _ in range(10)]
+    assert arms[:10] == arms[10:]
+
+
 def test_run_metadata_records_the_seed():
     solver = _bandit_solver(random_state=1234)
     solver.run()
@@ -206,11 +219,14 @@ def test_hspbil_with_the_same_seed_repeats(tmp_path, monkeypatch):
 
 # ── source guard: a new global draw would bypass the seed entirely ───────────
 
-_CONVERTED_MODULES = ("siman", "threshold", "sapbil", "hspbil", "ordered_logit")
+_CONVERTED_MODULES = ("siman", "threshold", "sapbil", "hspbil", "ordered_logit",
+                      "banditsa")
 _GLOBAL_DRAW = re.compile(
     r"np\.random\.(rand|randn|randint|random|random_sample|choice|uniform|"
     r"shuffle|normal|permutation)\s*\("
 )
+# A bare default_rng() is an unseeded private stream: reproducible only by luck.
+_UNSEEDED_SOURCE = re.compile(r"np\.random\.default_rng\(\s*\)")
 
 
 def test_converted_algorithms_do_not_draw_from_the_global_stream():
@@ -218,7 +234,8 @@ def test_converted_algorithms_do_not_draw_from_the_global_stream():
     offenders = {}
     for name in _CONVERTED_MODULES:
         source = inspect.getsource(importlib.import_module(f"SearchLibrium.{name}"))
-        found = sorted(set(_GLOBAL_DRAW.findall(source)))
+        found = [m.group(0) for m in _GLOBAL_DRAW.finditer(source)]
+        found += [m.group(0) for m in _UNSEEDED_SOURCE.finditer(source)]
         if found:
-            offenders[name] = found
+            offenders[name] = sorted(set(found))
     assert not offenders, f"still drawing from np.random: {offenders}"

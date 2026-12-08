@@ -829,6 +829,9 @@ class _GeneratorShim:
     def normal(self, *args, **kwargs):
         return self._gen.normal(*args, **kwargs)
 
+    def beta(self, a, b, size=None):
+        return self._gen.beta(a, b, size=size)
+
     def uniform(self, *args, **kwargs):
         return self._gen.uniform(*args, **kwargs)
 

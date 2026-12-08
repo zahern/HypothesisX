@@ -26,7 +26,14 @@ class PerturbationBandit:
         self.beta = np.full(self.n_arms, float(prior_beta), dtype=float)
         self.counts = np.zeros(self.n_arms, dtype=int)
         self.epsilon = float(epsilon)
-        self.rng = rng if rng is not None else np.random.default_rng()
+        if rng is None:
+            # An unseeded default_rng() here would make arm selection
+            # unreproducible no matter what random_state the run was given.
+            raise ValueError(
+                "PerturbationBandit needs an explicit rng; pass "
+                "param.generator so the run's random_state controls it."
+            )
+        self.rng = rng
 
     def select_arm(self, available_indices):
         if not available_indices:
@@ -85,11 +92,14 @@ class BanditSA(SA):
         super().__init__(param, init_sol, ctrl, idnum=idnum, **kwargs)
 
         self._actions = self._build_action_table()
+        # Arm selection draws from the run's seeded generator, not from the
+        # process-wide np.random stream (issue #5).
         self.bandit = PerturbationBandit(
             arm_names=[name for name, _ in self._actions],
             prior_alpha=bandit_prior_alpha,
             prior_beta=bandit_prior_beta,
             epsilon=bandit_epsilon,
+            rng=self.param.generator,
         )
         # Appended once per perturbation attempt; unbounded list grew to
         # max_iter x max_temp_steps entries (1e6+ on deep searches). Only
