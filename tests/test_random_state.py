@@ -200,10 +200,8 @@ def test_sapbil_with_the_same_seed_repeats(tmp_path, monkeypatch):
 
 
 def test_hspbil_with_the_same_seed_repeats(tmp_path, monkeypatch):
-    # HSPBIL keeps HarmonySearch's defaults for a ctrl tuple, so bound the run
-    # with the control kwargs it does forward.
     _assert_same_run(*_run_twice(
-        tmp_path, monkeypatch, call_harmony_pbil, max_mem=3, maxiter=4))
+        tmp_path, monkeypatch, call_harmony_pbil, ctrl=(3, 4)))
 
 
 # ── source guard: a new global draw would bypass the seed entirely ───────────

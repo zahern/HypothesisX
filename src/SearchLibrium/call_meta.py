@@ -688,8 +688,9 @@ def call_harmony_pbil(parameters, init_sol=None, ctrl=None, **kwargs):
     Solution
         Best solution in the final harmony memory.
     """
+    ctrl_kwarg = kwargs.pop('ctrl', None)
     if ctrl is None:
-        ctrl = kwargs.pop('ctrl', None)
+        ctrl = ctrl_kwarg
 
     id_num = kwargs.pop('id_num', None)
 
@@ -703,16 +704,7 @@ def call_harmony_pbil(parameters, init_sol=None, ctrl=None, **kwargs):
     print(_describe_ctrl(ctrl, 'hs'))
     print()
 
-    solver = HSPBIL(parameters, init_sol, ctrl, idnum=id_num)
-    # Forward remaining kwargs (e.g. generate_plots) via set_control_parameters
-    # instead of the constructor: HSPBIL.__init__ does not accept them and older
-    # callers crash with TypeError.
-    _fwd = {k: v for k, v in kwargs.items() if k != 'ctrl'}
-    if _fwd and hasattr(solver, 'set_control_parameters'):
-        try:
-            solver.set_control_parameters(**_fwd)
-        except TypeError:
-            pass
+    solver = HSPBIL(parameters, init_sol, ctrl, idnum=id_num, **kwargs)
     existing = [init_sol] if init_sol is not None else None
     try:
         solver.run_search(existing_sols=existing)

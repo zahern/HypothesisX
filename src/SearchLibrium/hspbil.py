@@ -72,12 +72,20 @@ class HSPBIL(HarmonySearch):
             if _k in kwargs:
                 _ctrl_kwargs[_k] = kwargs.pop(_k)
 
-        super().__init__(param, idnum=idnum, **kwargs)
+        super().__init__(param, ctrl=ctrl, idnum=idnum, **kwargs)
         if _ctrl_kwargs:
-            try:
-                self.set_control_parameters(**_ctrl_kwargs)
-            except TypeError:
-                pass
+            # set_control_parameters() rewrites every control value from its
+            # defaults, so layer the explicit kwargs over the values ctrl set
+            # instead of letting them reset max_mem/maxiter back to defaults.
+            merged = dict(
+                max_harm=self.max_harm, min_harm=self.min_harm,
+                max_pitch=self.max_pitch, min_pitch=self.min_pitch,
+                max_mem=self.max_mem, maxiter=self.maxiter,
+                threshold=self.threshold, prop_local=self.prop_local,
+                generate_plots=self.generate_plots,
+            )
+            merged.update(_ctrl_kwargs)
+            self.set_control_parameters(**merged)
 
         varnames = list(param.asvarnames or [])
         distributions = list(param.distr or ["n", "ln", "tn", "u", "t"])
