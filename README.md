@@ -342,7 +342,7 @@ The status is on the class itself (`Model.__status__`):
 | `HybridChoiceModel` (`"hybrid_choice"`) | `BETA` — recovery, gradient, inference and prediction tests exist in `tests/test_hybrid_choice.py`, but its limitations are only now documented and it is not in the cross-model validation suite. |
 | `MixedRandomRegret` | `EXPERIMENTAL` — reconciliation with the RRM likelihood is still open (issue #8). |
 | `MixedNested` | `EXPERIMENTAL` — setup and estimation are incomplete. |
-| `ExplodedLogit` | `EXPERIMENTAL` — the rank-ordered likelihood is validated, but `fit` reports convergence incorrectly. |
+| `ExplodedLogit` | `BETA` — exploded-choice construction and parameter recovery are validated in `tests/test_numerical_validation.py`, and `fit` reports convergence honestly; no gradient, probability-invariant or covariance test yet. |
 | `MixedExplodedLogit` | `BETA` — rewritten simulated rank-ordered likelihood; recovery and zero-heterogeneity tests pass in `tests/test_numerical_validation.py`, no gradient check yet. |
 
 ---

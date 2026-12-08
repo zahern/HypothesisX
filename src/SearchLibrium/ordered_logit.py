@@ -1751,9 +1751,11 @@ class ExplodedLogit:
         Names of explanatory variables.
     """
     
-    # The rank-ordered likelihood is validated (recovery and invariants), but
-    # ``fit`` still reports convergence incorrectly, so it is not STABLE.
-    __status__ = "EXPERIMENTAL"
+    # BETA: the exploded-choice construction and parameter recovery are
+    # validated, and ``fit`` now reports convergence honestly, but there is no
+    # gradient/finite-difference check, probability invariant or covariance
+    # test yet.
+    __status__ = "BETA"
 
     def __init__(self, X, y, ids, ranks, alt_var, origin_var=None, avail=None,
                  varnames=None, fit_intercept=False, maxiter=2000,

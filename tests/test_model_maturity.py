@@ -37,6 +37,7 @@ EXPECTED = {
     MixedLogitGSE: BETA,
     HybridChoiceModel: BETA,
     MixedExplodedLogit: BETA,
+    ExplodedLogit: BETA,
 }
 
 
@@ -61,7 +62,7 @@ def test_experimental_models_are_marked_and_warn():
     """
     from SearchLibrium import MixedRandomRegret
 
-    for cls in (ExplodedLogit, MixedRandomRegret, MixedNested):
+    for cls in (MixedRandomRegret, MixedNested):
         assert status_of(cls) == EXPERIMENTAL, cls.__name__
 
 
@@ -92,7 +93,7 @@ def test_stable_models_do_not_warn():
 
 
 def test_experimental_flag_is_reported_by_status_of():
-    _maturity._WARNED.discard(ExplodedLogit)
-    assert status_of(ExplodedLogit) == EXPERIMENTAL
+    _maturity._WARNED.discard(MixedNested)
+    assert status_of(MixedNested) == EXPERIMENTAL
     with pytest.warns(UserWarning, match="EXPERIMENTAL"):
-        assert warn_if_experimental(ExplodedLogit) is True
+        assert warn_if_experimental(MixedNested) is True
