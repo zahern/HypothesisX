@@ -100,6 +100,10 @@ class UpstreamWorkaround(NamedTuple):
     target: str
     upstream_issue: str
     removal_condition: str
+    #: True when the patch may legitimately be absent: it is canary-gated and
+    #: retires itself once upstream fixes the defect, so a missing marker is
+    #: the expected end state rather than a regression.
+    optional: bool = False
 
 
 #: Catalogue of every workaround below: the upstream defect it covers and the
@@ -133,6 +137,7 @@ UPSTREAM_WORKAROUNDS: Tuple[UpstreamWorkaround, ...] = (
         key="latent_class_membership_wiring",
         marker="_qut_membership_wiring",
         target="larch.LatentClass.__init__",
+        optional=True,
         upstream_issue=(
             "larch 6.0.x wires class_membership_model.datatree only when "
             "datatree is a Dataset; every DataTree input takes no branch, so "

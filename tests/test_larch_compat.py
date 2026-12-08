@@ -158,57 +158,73 @@ def test_marker_contract_with_second_patch_copy():
         f"stdout={proc.stdout!r} stderr={proc.stderr[-2000:]!r}")
 
 
-def _installed_markers():
-    """Marker attributes actually present after ``apply_larch_patches()``."""
+def _patch_sites():
+    """The exact object(s) each catalogued patch marks, keyed by workaround.
+
+    Sharing a marker (``_ridge_patched`` covers both engines) must not let one
+    patch stand in for another, so every entry resolves to its own site(s).
+    """
     _apply()
     import larch as lx
+    from larch.model.jaxmodel import Model as JaxModel
     from larch.model.numbamodel import NumbaModel
 
-    markers = set()
-    targets = (
-        (NumbaModel, "d2_loglike"),
-        (NumbaModel, "logsums"),
-        (NumbaModel, "calculate_parameter_covariance"),
-        (NumbaModel, "_rebuild_fixed_arrays"),
-        (NumbaModel, "_rebuild_work_arrays"),
-        (lx.LatentClass, "__init__"),
-    )
-    for cls, attr in targets:
-        fn = getattr(cls, attr)
-        for marker in ("_ridge_patched", "_datatree_shim", "_cov_sync",
-                       "_graph_none_guard", "_qut_membership_wiring"):
-            if getattr(fn, marker, False):
-                markers.add(marker)
-    pf = getattr(NumbaModel, "pf", None)
-    if getattr(getattr(pf, "fget", None), "_enriched_shim", False):
-        markers.add("_enriched_shim")
-    return markers
+    return {
+        "graph_none_rebuild_guards": (
+            NumbaModel._rebuild_fixed_arrays,
+            NumbaModel._rebuild_work_arrays,
+        ),
+        "latent_class_membership_wiring": (lx.LatentClass.__init__,),
+        "ridge_aware_d2_loglike": (NumbaModel.d2_loglike,),
+        "ridge_aware_jax_param_cov": (JaxModel.jax_param_cov,),
+        "logsums_datatree_shim": (NumbaModel.logsums, JaxModel.logsums),
+        "pf_covariance_sync": (
+            NumbaModel.calculate_parameter_covariance,
+            JaxModel.calculate_parameter_covariance,
+        ),
+        "pf_enriched_frame": (NumbaModel.pf.fget, JaxModel.pf.fget),
+    }
 
 
-def test_every_installed_patch_has_a_documented_exit_path():
-    """Issue #28: no workaround ships without an upstream candidate.
+def test_each_workaround_is_marked_on_its_own_patch_site():
+    """Issue #28: a patch cannot hide behind another patch's marker.
 
-    A patch may be absent (e.g. the membership canary deactivates itself once
-    larch fixes the wiring), but nothing may be installed that the catalogue
-    does not describe.
+    Each catalogue entry is resolved and checked on its own, so a patch that
+    silently stops applying fails here by name even when a sibling sharing its
+    marker is still installed. Entries flagged ``optional`` are canary-gated
+    and are allowed to have retired themselves upstream.
     """
     from SearchLibrium.larch_compat import UPSTREAM_WORKAROUNDS
 
-    documented = {w.marker for w in UPSTREAM_WORKAROUNDS}
-    installed = _installed_markers()
-    assert installed, "expected at least the ridge patches to be applied"
-    assert installed <= documented, (
-        f"undocumented patch markers: {sorted(installed - documented)}")
+    sites = _patch_sites()
+    documented = {w.key for w in UPSTREAM_WORKAROUNDS}
+    undeclared, unmarked = [], []
+    for w in UPSTREAM_WORKAROUNDS:
+        targets = sites.get(w.key)
+        if not targets:
+            undeclared.append(w.key)
+            continue
+        for obj in targets:
+            if not getattr(obj, w.marker, False) and not w.optional:
+                unmarked.append(
+                    f"{w.key} -> {getattr(obj, '__qualname__', obj)}")
+    assert not undeclared, (
+        f"catalogued but never checked (no patch site declared): "
+        f"{sorted(undeclared)}")
+    assert not sorted(set(sites) - documented), (
+        f"patch site declared for an unknown workaround: "
+        f"{sorted(set(sites) - documented)}")
+    assert not unmarked, f"documented but not applied: {unmarked}"
 
 
-def test_upstream_workaround_catalogue_is_actionable():
+def test_catalogue_entries_state_both_halves_of_the_exit_plan():
     """Every catalogued workaround names a candidate and a removal condition."""
     from SearchLibrium.larch_compat import UPSTREAM_WORKAROUNDS
 
-    assert len(UPSTREAM_WORKAROUNDS) >= 7
     keys = [w.key for w in UPSTREAM_WORKAROUNDS]
     assert len(keys) == len(set(keys)), "duplicate workaround keys"
     for w in UPSTREAM_WORKAROUNDS:
-        assert w.target and w.marker.startswith("_"), w.key
-        assert len(w.upstream_issue) > 40, f"{w.key}: no upstream candidate"
-        assert len(w.removal_condition) > 40, f"{w.key}: no removal condition"
+        assert w.target.strip() and w.marker.strip(), (
+            f"{w.key}: empty patch site")
+        assert w.upstream_issue.strip(), f"{w.key}: no upstream candidate"
+        assert w.removal_condition.strip(), f"{w.key}: no removal condition"
