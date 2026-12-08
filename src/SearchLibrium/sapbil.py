@@ -286,7 +286,7 @@ class SAPBIL(SA):
         """PBIL-guided SA perturbation — replaces the uniform-random version."""
         baseline_sig    = self.setup_signature(sol)
         curr_score      = [sol.obj(i) for i in range(self.nb_crit)]
-        n_perturbations = np.random.randint(1, 6)
+        n_perturbations = self.param.generator.randint(1, 6)
         max_attempts    = 15
 
         new_sol = sol
@@ -339,7 +339,7 @@ class SAPBIL(SA):
         if not dims:
             return sol
 
-        dim = np.random.choice(dims)
+        dim = self.param.generator.choice(dims)
         if dim == "inclusion":
             return self._pbil_inclusion(sol)
         elif dim == "random":
@@ -405,11 +405,11 @@ class SAPBIL(SA):
         denom = p_bar_out + (1.0 - p_bar_in)
         p_add = p_bar_out / denom if denom > 1e-12 else 0.5
 
-        if np.random.random() < p_add and out_vars:
+        if self.param.generator.random() < p_add and out_vars:
             # Add: sample proportionally to p_inclusion
             probs = np.array([pm.p_inclusion[v] for v in out_vars], dtype=float)
             probs = probs / (probs.sum() + 1e-12)
-            var   = np.random.choice(out_vars, p=probs)
+            var   = self.param.generator.choice(out_vars, p=probs)
             return self.add_asvar(var, sol)
 
         elif in_vars:
@@ -421,7 +421,7 @@ class SAPBIL(SA):
             if probs.sum() < 1e-12:
                 probs = np.ones(len(non_ps), dtype=float)
             probs = probs / probs.sum()
-            var   = np.random.choice(non_ps, p=probs)
+            var   = self.param.generator.choice(non_ps, p=probs)
             return self.remove_asvar(var, sol)
 
         return sol
@@ -443,11 +443,11 @@ class SAPBIL(SA):
         denom = p_bar_out + (1.0 - p_bar_in)
         p_add = p_bar_out / denom if denom > 1e-12 else 0.5
 
-        if np.random.random() < p_add and out_rand:
+        if self.param.generator.random() < p_add and out_rand:
             # Add a random coefficient
             probs = np.array([pm.p_random[v] for v in out_rand], dtype=float)
             probs = probs / (probs.sum() + 1e-12)
-            var   = np.random.choice(out_rand, p=probs)
+            var   = self.param.generator.choice(out_rand, p=probs)
             self.add_randvar(var, sol)
             # Override with PBIL-guided distribution
             if var in sol.get("randvars", {}):
@@ -461,7 +461,7 @@ class SAPBIL(SA):
                 if probs.sum() < 1e-12:
                     probs = np.ones(len(non_ps), dtype=float)
                 probs = probs / probs.sum()
-                var   = np.random.choice(non_ps, p=probs)
+                var   = self.param.generator.choice(non_ps, p=probs)
                 self.remove_randvar(var, sol)
 
         return sol
@@ -478,7 +478,7 @@ class SAPBIL(SA):
             return sol
 
         # Uniform selection of which variable to change
-        var       = np.random.choice(candidates)
+        var       = self.param.generator.choice(candidates)
         new_distr = self._pbil_sample_distribution(var, sol)
         if new_distr != randvars.get(var):
             self.change_distribution(var, new_distr, sol)
@@ -505,7 +505,7 @@ class SAPBIL(SA):
         if probs.sum() < 1e-12:
             probs = np.ones(len(distrs), dtype=float)
         probs = probs / probs.sum()
-        return np.random.choice(distrs, p=probs)
+        return self.param.generator.choice(distrs, p=probs)
 
     # ------------------------------------------------------------------
     # Correlation dimension
@@ -525,7 +525,7 @@ class SAPBIL(SA):
         denom = p_bar_out + (1.0 - p_bar_in)
         p_add = p_bar_out / denom if denom > 1e-12 else 0.5
 
-        if np.random.random() < p_add and len(out_cor) >= 1:
+        if self.param.generator.random() < p_add and len(out_cor) >= 1:
             # Add correlation: follow the same logic as perturb_add_corfeature
             new_corvars = sorted(set(sol.get("corvars", [])).union(eligible))
             sol["corvars"] = new_corvars if len(new_corvars) >= 2 else []
@@ -540,7 +540,7 @@ class SAPBIL(SA):
                 if probs.sum() < 1e-12:
                     probs = np.ones(len(non_ps), dtype=float)
                 probs = probs / probs.sum()
-                var   = np.random.choice(non_ps, p=probs)
+                var   = self.param.generator.choice(non_ps, p=probs)
                 self.remove_corvar(var, sol)
 
         return sol
@@ -564,10 +564,10 @@ class SAPBIL(SA):
         denom = p_bar_out + (1.0 - p_bar_in)
         p_add = p_bar_out / denom if denom > 1e-12 else 0.5
 
-        if np.random.random() < p_add and out_bc:
+        if self.param.generator.random() < p_add and out_bc:
             probs = np.array([pm.p_bc[v] for v in out_bc], dtype=float)
             probs = probs / (probs.sum() + 1e-12)
-            var   = np.random.choice(out_bc, p=probs)
+            var   = self.param.generator.choice(out_bc, p=probs)
             self.add_bcvar(var, sol)
 
         elif in_bc:
@@ -577,7 +577,7 @@ class SAPBIL(SA):
                 if probs.sum() < 1e-12:
                     probs = np.ones(len(non_ps), dtype=float)
                 probs = probs / probs.sum()
-                var   = np.random.choice(non_ps, p=probs)
+                var   = self.param.generator.choice(non_ps, p=probs)
                 self.remove_bcvar(var, sol)
 
         return sol

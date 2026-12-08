@@ -603,12 +603,12 @@ class SA(Search):
             if not choices:
                 return None
 
-            perturbations = np.random.randint(1, 6)
+            perturbations = self.param.generator.randint(1, 6)
             max_attempts = 15
             for _ in range(max_attempts):
                 candidate = self.copy_solution(solution)
                 for _ in range(perturbations):
-                    choice = np.random.choice(choices)
+                    choice = self.param.generator.choice(choices)
                     result = choice(candidate)
                     if result is not None:
                         candidate = result
@@ -841,7 +841,7 @@ class SA(Search):
             return bool(np.all(np.isfinite(after)))
 
         # Note: crit[1] is the sign and equivalent to crits[i][1]
-        rn = np.random.rand()
+        rn = self.param.generator.rand()
 
         try:
 
@@ -901,7 +901,7 @@ class SA(Search):
             return True # Accept as no dominance relationship exists, i.e. new solution is not worse
 
         # Solution is dominated - Accept 10% of the time
-        return (np.random.rand() < 0.10)
+        return (self.param.generator.rand() < 0.10)
     # }
 
     def accept_change_single(self, before, after):
@@ -929,7 +929,7 @@ class SA(Search):
     ''' ---------------------------------------------------------- '''
     def improve(self, sol):
     # {
-        if np.random.rand() < 0.25:
+        if self.param.generator.rand() < 0.25:
             sol = self.local_search_distribution(sol, 0)
         else:
         # {
@@ -937,8 +937,8 @@ class SA(Search):
             choices.append(self.local_search_asfeature)
             choices.append(self.local_search_isfeature)
             choices.append(self.local_search_randfeature)
-            choice = np.random.choice(choices) # Make a choice
-            add = np.random.randint(2)  # Choose to add or remove feature
+            choice = self.param.generator.choice(choices) # Make a choice
+            add = self.param.generator.randint(2)  # Choose to add or remove feature
             sol = choice(sol, 0, add)
         # }
         return sol
@@ -955,7 +955,7 @@ class SA(Search):
     def perturb_multi(self):
     #{
         num_par = len(self.archive)         # Number of Pareto-optimal solutions
-        chosen = np.random.choice(num_par)  # Choose one solution
+        chosen = self.param.generator.choice(num_par)  # Choose one solution
         chosen_sol = self.archive[chosen]   # Reference to chosen solution
         self.perturb_solution(chosen_sol)   # Perturb chosen solution
     # }
@@ -970,7 +970,7 @@ class SA(Search):
         choices = []
         max_attempts = 15
         # Use 1-5 perturbations; larger budgets risk cancellation
-        perturbations = np.random.randint(1, 6)
+        perturbations = self.param.generator.randint(1, 6)
 
         # ~~~~~~~~~~~~
 
@@ -1057,7 +1057,7 @@ class SA(Search):
             new_sol = self.copy_solution(sol)
 
             for _ in range(perturbations):
-                choice = np.random.choice(choices)
+                choice = self.param.generator.choice(choices)
                 result = choice(new_sol)
                 if result is not None:
                     new_sol = result
@@ -1209,7 +1209,7 @@ class SA(Search):
         if self.no_impr > self.max_no_impr:  # Key step enabling performance
         # {
             print("ARCHIVE STATIC. RESTORE A NON DOMINATED SOLUTION.")
-            choice = np.random.randint(len(self.archive))
+            choice = self.param.generator.randint(len(self.archive))
             self.current_sol = self.copy_solution(self.archive[choice])  # Deep copy to avoid aliasing archive entry
             self.no_impr = 0
         # }
@@ -1627,10 +1627,10 @@ class PARSA():
     # {
         if options == None or len(options) == 0:
             for _, solver in enumerate(self.solvers):
-                solver.revise_tI(np.random.randint(1, 10000))
+                solver.revise_tI(solver.param.generator.randint(1, 10000))
         else:
             for _, solver in enumerate(self.solvers):
-                solver.revise_tI(np.random.choice(options))
+                solver.revise_tI(solver.param.generator.choice(options))
     # }
 # }
 

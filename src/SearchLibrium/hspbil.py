@@ -250,10 +250,10 @@ class HSPBIL(HarmonySearch):
         denom = p_bar_out + (1.0 - p_bar_in)
         p_add = p_bar_out / denom if denom > 1e-12 else 0.5
 
-        if np.random.random() < p_add and out_vars:
+        if self.param.generator.random() < p_add and out_vars:
             probs = np.array([pm.p_inclusion[v] for v in out_vars], dtype=float)
             probs = probs / (probs.sum() + 1e-12)
-            var = np.random.choice(out_vars, p=probs)
+            var = self.param.generator.choice(out_vars, p=probs)
             return self.add_asvar(var, sol)
         elif in_vars:
             non_ps = [v for v in in_vars if v not in self._ps_asvars]
@@ -263,7 +263,7 @@ class HSPBIL(HarmonySearch):
             if probs.sum() < 1e-12:
                 probs = np.ones(len(non_ps), dtype=float)
             probs = probs / probs.sum()
-            var = np.random.choice(non_ps, p=probs)
+            var = self.param.generator.choice(non_ps, p=probs)
             return self.remove_asvar(var, sol)
         return sol
 
@@ -274,7 +274,7 @@ class HSPBIL(HarmonySearch):
     def perturb_asfeature(self, sol):
         if sol['asvars'] is None or len(sol['asvars']) == 0:
             return self.perturb_add_asfeature(sol)
-        if np.random.random() < 0.5:
+        if self.param.generator.random() < 0.5:
             return self._pbil_inclusion(sol)
         return super().perturb_asfeature(sol)
 

@@ -36,6 +36,7 @@ except ImportError:
     from .sparseea_agds import SparseEAAGDS
 
 import numpy as np
+from collections.abc import MutableMapping
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -196,6 +197,24 @@ def estimate_ctrl(parameters, algorithm='sa', thorough=False, deep=False):
         raise ValueError(f"Unknown algorithm '{algorithm}'. Use 'sa', 'hs', 'agds', or 'ta'.")
 
     return ctrl
+
+
+def _with_seed_metadata(best, solver):
+    """Attach the seed the run was produced with to the returned result.
+
+    Algorithms that run through ``Search.run`` already stamp their own
+    metadata; this covers the entry points that call ``run_search`` directly
+    (Harmony Search, SparseEA-AGDS) and keeps the returned dict consistent for
+    every algorithm.
+    """
+    metadata = {}
+    if hasattr(solver, 'seed_metadata'):
+        metadata = solver.seed_metadata()
+        solver.run_metadata = metadata
+    # ``Solution`` is a UserDict, so test the mapping interface, not dict.
+    if isinstance(best, MutableMapping):
+        best.update(metadata)
+    return best
 
 
 def _describe_ctrl(ctrl, algorithm):
@@ -404,7 +423,7 @@ def call_siman(parameters, init_sol=None, ctrl=None, thorough=False, deep=False,
         solver.close_files()
     best = solver.return_best()
     _print_dashboard(solver, best, algorithm='SA')
-    return best
+    return _with_seed_metadata(best, solver)
 
 
 def call_sapbil(parameters, init_sol=None, ctrl=None, **kwargs):
@@ -459,7 +478,7 @@ def call_sapbil(parameters, init_sol=None, ctrl=None, **kwargs):
         solver.close_files()
     best = solver.return_best()
     _print_dashboard(solver, best, algorithm="SA+PBIL")
-    return best
+    return _with_seed_metadata(best, solver)
 
 
 def call_banditsa(parameters, init_sol=None, ctrl=None, **kwargs):
@@ -509,7 +528,7 @@ def call_banditsa(parameters, init_sol=None, ctrl=None, **kwargs):
         solver.close_files()
     best = solver.return_best()
     _print_dashboard(solver, best, algorithm='BanditSA')
-    return best
+    return _with_seed_metadata(best, solver)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -575,7 +594,7 @@ def call_harmony(parameters, init_sol=None, ctrl=None, thorough=False, deep=Fals
         solver.close_files()
     best = solver.return_best()
     _print_dashboard(solver, best, algorithm='HS')
-    return best
+    return _with_seed_metadata(best, solver)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -637,7 +656,7 @@ def call_agds(parameters, init_sol=None, ctrl=None, thorough=False, deep=False, 
         solver.close_files()
     best = solver.return_best()
     _print_dashboard(solver, best, algorithm='AGDS')
-    return best
+    return _with_seed_metadata(best, solver)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -704,7 +723,7 @@ def call_harmony_pbil(parameters, init_sol=None, ctrl=None, **kwargs):
         solver.close_files()
     best = solver.return_best()
     _print_dashboard(solver, best, algorithm='HS+PBIL')
-    return best
+    return _with_seed_metadata(best, solver)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -827,7 +846,7 @@ def call_threshold(parameters, init_sol=None, ctrl=None, **kwargs):
     # TA stores the incumbent on ``best_sol`` (it has no ``return_best``).
     best = solver.copy_solution(solver.best_sol)
     _print_dashboard(solver, best, algorithm='TA')
-    return best
+    return _with_seed_metadata(best, solver)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -9,10 +9,16 @@ Two contracts are tested here:
    being silently ignored -- the failure mode that made
    ``Parameters(random_state=42)`` a no-op.
 
-The end-to-end test additionally pins the legacy ``np.random`` bridge that
-``Search.run`` applies for the algorithms not yet converted to
-``param.generator``.
+Every algorithm now draws from ``param.generator`` -- either directly or
+through the search helpers -- so the module-level ``np.random`` stream is no
+longer part of a run: a run must leave it untouched, and the seed it used is
+recorded on the solver (``run_metadata``) and on the returned solution
+(``best["random_state"]``).
 """
+
+import importlib
+import inspect
+import re
 
 import numpy as np
 import pytest
@@ -99,29 +105,42 @@ def test_nonsense_random_state_raises():
         _travel_mode_parameters(random_state="forty-two")
 
 
-def test_run_seeds_the_legacy_global_stream_before_searching():
-    """The bridge has to fire before the search body runs, not after.
-
-    ``siman``/``threshold``/``sapbil`` still draw from ``np.random``, so a run
-    is only reproducible if that stream is reseeded from ``random_state``. This
-    asserts the seeding happens first, without depending on what the search
-    then does with it.
-    """
+def _bandit_solver(random_state):
     from SearchLibrium.banditsa import BanditSA
 
-    params = _travel_mode_parameters(random_state=1234)
+    params = _travel_mode_parameters(random_state=random_state)
     solver = BanditSA(params, None, ctrl=(0.5, 0.05, 2, 2), idnum=1)
+    solver.run_search = lambda: None
+    return solver
 
-    observed = {}
 
-    def fake_run_search():
-        observed["draw"] = np.random.rand()
+def test_run_leaves_the_global_numpy_stream_alone():
+    """No algorithm may consume or reseed the process-wide ``np.random`` stream.
 
-    solver.run_search = fake_run_search
-    np.random.seed(999)          # a deliberately different stream
+    While the algorithms drew from that stream, reproducing a run meant
+    seeding it from ``Search.run``. They now own their randomness, so the
+    stream must be exactly where the caller left it.
+    """
+    solver = _bandit_solver(random_state=1234)   # building may draw
+    np.random.seed(999)
     solver.run()
 
-    assert observed["draw"] == np.random.RandomState(1234).rand()
+    assert np.random.rand() == np.random.RandomState(999).rand()
+
+
+def test_run_metadata_records_the_seed():
+    solver = _bandit_solver(random_state=1234)
+    solver.run()
+
+    assert solver.run_metadata == {"random_state": 1234}
+
+
+def test_a_generator_is_recorded_as_having_no_reproducible_seed():
+    """A live generator cannot be replayed from a number, so do not fake one."""
+    solver = _bandit_solver(random_state=np.random.default_rng(3))
+    solver.run()
+
+    assert solver.run_metadata == {"random_state": None}
 
 
 def test_search_with_the_same_seed_repeats(tmp_path, monkeypatch):
@@ -142,6 +161,26 @@ def test_search_with_the_same_seed_repeats(tmp_path, monkeypatch):
     second = run("b")
 
     assert first is not None and second is not None
+    assert first["random_state"] == 2024
+    assert second["random_state"] == 2024
     assert first["asvars"] == second["asvars"]
     assert first["isvars"] == second["isvars"]
     assert np.isclose(first["bic"], second["bic"], rtol=1e-9, atol=1e-9)
+
+
+_CONVERTED_MODULES = ("siman", "threshold", "sapbil", "hspbil", "ordered_logit")
+_GLOBAL_DRAW = re.compile(
+    r"np\.random\.(rand|randn|randint|random|random_sample|choice|uniform|"
+    r"shuffle|normal|permutation)\s*\("
+)
+
+
+def test_converted_algorithms_do_not_draw_from_the_global_stream():
+    """Guards the bridge removal: a global draw would silently ignore the seed."""
+    offenders = {}
+    for name in _CONVERTED_MODULES:
+        source = inspect.getsource(importlib.import_module(f"SearchLibrium.{name}"))
+        found = sorted(set(_GLOBAL_DRAW.findall(source)))
+        if found:
+            offenders[name] = found
+    assert not offenders, f"still drawing from np.random: {offenders}"

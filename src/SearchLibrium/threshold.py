@@ -247,7 +247,7 @@ class TA(Search):
             return True # Accept as no dominance relationship exists, i.e. new solution is not worse
 
         # Solution is dominated - Accept 10% of the time
-        return (np.random.rand() < 0.10)
+        return (self.param.generator.rand() < 0.10)
     # }
 
     def accept_change_single(self, before, after):
@@ -275,7 +275,7 @@ class TA(Search):
     ''' ---------------------------------------------------------- '''
     def improve(self, sol):
     # {
-        if np.random.rand() < 0.25:
+        if self.param.generator.rand() < 0.25:
             sol = self.local_search_distribution(sol, 0)
         else:
         # {
@@ -283,8 +283,8 @@ class TA(Search):
             choices.append(self.local_search_asfeature)
             choices.append(self.local_search_isfeature)
             choices.append(self.local_search_randfeature)
-            choice = np.random.choice(choices) # Make a choice
-            add = np.random.randint(2)  # Choose to add or remove feature
+            choice = self.param.generator.choice(choices) # Make a choice
+            add = self.param.generator.randint(2)  # Choose to add or remove feature
             sol = choice(sol, 0, add)
         # }
         return sol
@@ -301,7 +301,7 @@ class TA(Search):
     def perturb_multi(self):
     #{
         num_par = len(self.archive)
-        chosen = np.random.choice(num_par)
+        chosen = self.param.generator.choice(num_par)
         chosen_sol = self.archive[chosen]
         self.perturb_solution(chosen_sol)
     # }
@@ -346,7 +346,7 @@ class TA(Search):
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # Call the chosen perturbation strategy
-        choice = np.random.choice(choices)
+        choice = self.param.generator.choice(choices)
         new_sol = choice(new_sol)
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -444,7 +444,7 @@ class TA(Search):
         if self.no_impr > self.max_no_impr:  # Key step enabling performance
         # {
             print("ARCHIVE STATIC. RESTORE A NON DOMINATED SOLUTION.")
-            choice = np.random.randint(len(self.archive))
+            choice = self.param.generator.randint(len(self.archive))
             self.current_sol = self.archive[choice]
             self.no_impr = 0
         # }
@@ -726,10 +726,10 @@ class PARTA():
     # {
         if len(options) > 0:
             for _, solver in enumerate(self.solvers):
-                solver.revise_threshold(np.random.choice(options))
+                solver.revise_threshold(solver.param.generator.choice(options))
         else:
             for _, solver in enumerate(self.solvers):
-                solver.revise_threshold(np.random.randint(100, 10000))
+                solver.revise_threshold(solver.param.generator.randint(100, 10000))
     # }
 # }
 

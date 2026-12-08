@@ -1590,23 +1590,56 @@ class MixedOrderedLogit(OrderedLogitLong, MixedLogit):
 ''' ---------------------------------------------------------- '''
 ''' METAH                                                      '''
 ''' ---------------------------------------------------------- '''
+# Fallback stream for callers that hand in no ``rng``. It is private to this
+# module: the annealers here never draw from the process-wide ``np.random``
+# stream, so seeding that stream cannot (and must not) make a run repeatable.
+_DEFAULT_RNG = np.random.RandomState()
+
+
+def _make_rng(rng=None):
+    """Normalise a user-supplied random source into a legacy-style rng.
+
+    Accepts ``None`` (module-private stream), an int seed, a
+    ``numpy.random.RandomState`` or a ``numpy.random.Generator`` (wrapped in
+    the legacy ``rand``/``randint`` shim).
+    """
+    if rng is None:
+        return _DEFAULT_RNG
+    if isinstance(rng, bool):
+        raise TypeError(
+            "rng must be None, an int seed or a numpy generator, not a bool"
+        )
+    if isinstance(rng, (int, np.integer)):
+        return np.random.RandomState(int(rng))
+    if isinstance(rng, np.random.Generator):
+        # Imported lazily: search.py imports this module, so a module-level
+        # import would be circular.
+        try:
+            from .search import _GeneratorShim
+        except ImportError:  # loose-script import
+            from search import _GeneratorShim
+        return _GeneratorShim(rng)
+    return rng
+
+
 # Maximize objective assumed!
-def accept_change(current: float, proposed: float, t: float):
+def accept_change(current: float, proposed: float, t: float, rng=None):
     if proposed > current:
         return True
     else:
         delta = proposed - current  # delta > 0 => How much better the solution is
         ln_prob = delta / t
-        return np.log(np.random.random()) < ln_prob
+        return np.log(_make_rng(rng).random()) < ln_prob
 # }
 
 
 # MAY NOT BE VALID FOR NEW THRESHOLDING APPROACH - TO CHECK !!!!!!!!
 class SA_ORDLOG_FIT():
 # {
-    def __init__(self, mod: OrderedLogit, maxiter: int):
+    def __init__(self, mod: OrderedLogit, maxiter: int, rng=None):
     # {
         self.mod = mod
+        self.rng = _make_rng(rng)
         self.step = 0
         self.tI = 10
         self.tF = 0.001
@@ -1641,11 +1674,11 @@ class SA_ORDLOG_FIT():
     # {
         cand = np.copy(self.current)
         ub = 1 + self.mod.K
-        index = np.random.randint(0, ub)
-        delta = np.random.uniform(-2,2)
+        index = self.rng.randint(0, ub)
+        delta = self.rng.uniform(-2,2)
         cand[index] += delta
         candidate_score = self.evaluate(cand)
-        if accept_change(self.current_score, candidate_score, self.t):
+        if accept_change(self.current_score, candidate_score, self.t, self.rng):
             self.current = np.copy(cand)
             self.current_score = candidate_score
             self.update_best()
@@ -1656,8 +1689,8 @@ class SA_ORDLOG_FIT():
         cand = np.copy(self.current)
         ub = len(cand)
         lb = ub - self.mod.J + 1
-        index = np.random.randint(lb, ub)
-        delta = np.random.uniform(-1,1)
+        index = self.rng.randint(lb, ub)
+        delta = self.rng.uniform(-1,1)
         cand[index] += delta
 
         # Perform correction:
@@ -1670,7 +1703,7 @@ class SA_ORDLOG_FIT():
         # }
 
         score = self.evaluate(cand)
-        if accept_change(self.current_score, score, self.t):
+        if accept_change(self.current_score, score, self.t, self.rng):
         # {
             self.current = cand
             self.current_score = score
@@ -2416,7 +2449,7 @@ class MixedExplodedLogit(ExplodedLogit):
 ''' ---------------------------------------------------------- '''
 class SA_ORDLOG():
 # {
-    def __init__(self, X, y, J, maxiter: int):
+    def __init__(self, X, y, J, maxiter: int, rng=None):
     # {
         # Ordered logit parameters
         self.varnames = X.columns.tolist()
@@ -2425,6 +2458,7 @@ class SA_ORDLOG():
         self.J = J
         self.N = X.shape[0]  # Total number of observations (samples)
         self.K = X.shape[1]  # Total number of predictors
+        self.rng = _make_rng(rng)
         self.mod = OrderedLogit(X=X, y=y, J=J, distr='logit', start=None, fit_intercept=True)
 
         # SA specific parameters
@@ -2472,21 +2506,21 @@ class SA_ORDLOG():
     # {
         cand = np.copy(self.current)
 
-        pert = np.random.randint(3) # Choose a perturbation type
+        pert = self.rng.randint(3) # Choose a perturbation type
         if pert == 0: # FLip
-            i = np.random.randint(0, self.K)
+            i = self.rng.randint(0, self.K)
             cand[i] = 1 - cand[i] # Flip 0 to 1 or 1 to 0
 
         if pert == 1: # Add
             options = [i for i in range(self.K) if cand[i] == 0]
             if len(options) > 0:
-                i = np.random.randint(0, len(cand))
+                i = self.rng.randint(0, len(cand))
                 cand[i] = 1
 
         if pert ==2: # Remove
             options = [i for i in range(self.K) if cand[i] == 1]
             if len(options) > 0:
-                i = np.random.randint(0, len(cand))
+                i = self.rng.randint(0, len(cand))
                 cand[i] = 0
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -2507,7 +2541,7 @@ class SA_ORDLOG():
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-        if accept_change(self.current_score, candidate_score, self.t):
+        if accept_change(self.current_score, candidate_score, self.t, self.rng):
         # {
             self.current = np.copy(cand)
             self.current_score = candidate_score

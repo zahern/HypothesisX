@@ -4,6 +4,7 @@ IMPLEMENTATION: BASE CLASS FOR DISCRETE CHOICE MODEL SELECTION
 import math
 import logging
 import hashlib
+from collections.abc import MutableMapping
 import json
 
 #from akshay_test import member_params_spec
@@ -1496,6 +1497,10 @@ class Solution(UserDict):
         # need to get the coefficients.
         self.data.setdefault('coeff', [])
 
+
+        # Reproducibility metadata: the seed this result was produced with.
+        # Stamped by Search.record_run_metadata / the call_*() entry points.
+        self.data.setdefault('random_state', None)
 
         self.data.setdefault('nests', {})  # dictionary of nest→indices/variables
         self.data.setdefault('lambdas', {})  # lambda parameter mapping
@@ -7560,28 +7565,44 @@ class Search():
     ''' ---------------------------------------------------------- '''
     ''' Function. Activate a search algorithm                      '''
     ''' ---------------------------------------------------------- '''
-    def _seed_legacy_global_rng(self):
+    def seed_metadata(self):
     # {
-        # Migration bridge for the algorithms that still draw from the
-        # module-level ``np.random`` (siman, threshold, sapbil, hspbil,
-        # ordered_logit) rather than ``param.generator``. Without this a run
-        # with ``random_state`` set would still be non-reproducible, which is
-        # exactly the silent failure issue #5 is about. Code that reads
-        # ``param.generator`` is already independent of this stream.
+        """The seed a run was produced with, as result metadata.
+
+        Every algorithm draws from ``param.generator``, which
+        ``Parameters(random_state=...)`` builds, so the recorded value is the
+        seed that actually drove the search. A live ``RandomState``/``Generator``
+        carries no reproducible seed, so it is recorded as ``None``.
+        """
         seed = getattr(getattr(self, "param", None), "random_state", None)
         if isinstance(seed, bool):
-            return
-        if isinstance(seed, (int, np.integer)):
-            np.random.seed(int(seed))
-            logging.info(
-                "search: seeded the global RNG bridge with %d for algorithms "
-                "not yet on param.generator", int(seed))
+            seed = None
+        elif isinstance(seed, (int, np.integer)):
+            seed = int(seed)
+        elif seed is not None:
+            seed = None
+        return {"random_state": seed}
+    # }
+
+    def record_run_metadata(self, metadata=None):
+    # {
+        """Publish the run's seed on the solver and on the best solution."""
+        metadata = self.seed_metadata() if metadata is None else metadata
+        self.run_metadata = metadata
+        # ``Solution`` is a UserDict, so test the mapping interface, not dict.
+        best = getattr(self, "best_sol", None)
+        if isinstance(best, MutableMapping):
+            best.update(metadata)
+        return metadata
     # }
 
     def run(self):
     # {
-        self._seed_legacy_global_rng()
+        metadata = self.record_run_metadata()
+        logging.info("search: run metadata %s", metadata)
         self.run_search()
+        # The best solution is discovered during the search, so stamp it after.
+        self.record_run_metadata(metadata)
 
         # OLD APPROACH
         '''with_latent = self.param.latent_class
