@@ -49,18 +49,188 @@ differ (every patch site is guarded by ``hasattr``). Patches 5 and 6 share
 the marker attributes ``_graph_none_guard`` / ``_qut_membership_wiring``
 with the tour pipeline's own ``larch_patches.py``, so applying either copy
 first makes the other a no-op (no double wrapping).
+
+Upstream issue candidates and removal conditions
+-----------------------------------------------
+Every workaround above is catalogued in :data:`UPSTREAM_WORKAROUNDS` with the
+upstream defect it covers and the observable condition under which it can be
+deleted. The catalogue is data, not prose: ``tests/test_larch_compat.py``
+asserts that every marker :func:`apply_larch_patches` installs has an entry,
+and that every entry states both a candidate and a removal condition, so a new
+patch cannot land without an exit plan.
+
+**File upstream first:** patches 5 and 6 (``_graph_none_guard``,
+``_qut_membership_wiring``). Both reproduce on stock larch with no
+SearchLibrium code in the picture, both fail loudly on the first
+``loglike()``/rebuild, and both are unconditional defects rather than
+missing conveniences. Patches 1-4 and 7 depend on SearchLibrium's own ridge
+objective or are call-compatibility shims, so they are ours to retire.
+
+**Removal order:** the ridge pair (``_ridge_patched``) and the two ``pf``
+shims (``_cov_sync``, ``_enriched_shim``) are one unit - they only come out
+together. The graph guard and the membership wiring are independent and
+each has its own trigger. The ``logsums`` shim is independent of larch
+entirely.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+from typing import NamedTuple, Tuple
 
 import numpy as np
 
 logger = logging.getLogger(__name__)
 
 _APPLIED = False
+
+
+class UpstreamWorkaround(NamedTuple):
+    """One compatibility workaround: what it covers and how it goes away.
+
+    ``marker`` is the attribute stamped on the patched object. The regression
+    tests use it to prove that every marker :func:`apply_larch_patches`
+    installs has an entry here, so a new patch cannot be added without naming
+    the upstream defect and the condition under which it can be deleted.
+    """
+
+    key: str
+    marker: str
+    target: str
+    upstream_issue: str
+    removal_condition: str
+
+
+#: Catalogue of every workaround below: the upstream defect it covers and the
+#: observable condition under which the patch can be removed. Kept as data
+#: (not prose) so ``tests/test_larch_compat.py`` can assert that the code and
+#: the documentation do not drift apart.
+UPSTREAM_WORKAROUNDS: Tuple[UpstreamWorkaround, ...] = (
+    UpstreamWorkaround(
+        key="graph_none_rebuild_guards",
+        marker="_graph_none_guard",
+        target="NumbaModel._rebuild_fixed_arrays / _rebuild_work_arrays",
+        upstream_issue=(
+            "larch 6.0.x rebuilds fixed/work arrays from graph slots on every "
+            "unmangle/reflow, so a graphless (datatreeless) sub-model dies "
+            "with AttributeError: 'NoneType' object has no attribute "
+            "'node_slot_arrays'. Candidate report: 'NumbaModel rebuilds raise "
+            "on a graphless sub-model'; stock-larch repro is "
+            "larch.Model() (no dataset) followed by "
+            "_rebuild_fixed_arrays()."
+        ),
+        removal_condition=(
+            "Remove when larch no-ops both rebuilds for graph is None. Check "
+            "by disabling the patch: if a bare larch.Model() survives "
+            "_rebuild_fixed_arrays() and "
+            "_rebuild_work_arrays(on_missing_data=...), the guard is dead "
+            "weight (see "
+            "test_graph_none_rebuild_guards_installed)."
+        ),
+    ),
+    UpstreamWorkaround(
+        key="latent_class_membership_wiring",
+        marker="_qut_membership_wiring",
+        target="larch.LatentClass.__init__",
+        upstream_issue=(
+            "larch 6.0.x wires class_membership_model.datatree only when "
+            "datatree is a Dataset; every DataTree input takes no branch, so "
+            "the membership model stays datatreeless and the first loglike() "
+            "dies inside LatentClass.jax_probability with 'NoneType' object "
+            "has no attribute 'av'. Candidate report: 'LatentClass ignores "
+            "DataTree input when wiring the membership model'."
+        ),
+        removal_condition=(
+            "Already canary-gated: _lc_membership_needs_wiring() deactivates "
+            "the patch as soon as stock larch leaves "
+            "class_membership_model.datatree non-None for a DataTree input. "
+            "Delete the patch and its canary once a supported larch release "
+            "makes that canary return False."
+        ),
+    ),
+    UpstreamWorkaround(
+        key="ridge_aware_d2_loglike",
+        marker="_ridge_patched",
+        target="NumbaModel.d2_loglike",
+        upstream_issue=(
+            "larch differentiates the pure log-likelihood, so an "
+            "elastic-net/ridge penalty applied during estimation is invisible "
+            "to the Hessian: collinear directions keep ~0 curvature and the "
+            "covariance goes singular (NaN standard errors). Candidate "
+            "report: 'second derivatives ignore the estimation objective's "
+            "penalty'."
+        ),
+        removal_condition=(
+            "Remove when d2_loglike accepts the estimation objective, or a "
+            "documented penalty-curvature hook, so the "
+            "2*alpha*(1-l1_ratio)*w diagonal no longer has to be added by "
+            "hand (_penalty_diag)."
+        ),
+    ),
+    UpstreamWorkaround(
+        key="ridge_aware_jax_param_cov",
+        marker="_ridge_patched",
+        target="larch.model.jaxmodel.Model.jax_param_cov",
+        upstream_issue=(
+            "Same upstream cause as ridge_aware_d2_loglike, on the JAX "
+            "engine: jax_param_cov inverts the unpenalised information matrix, "
+            "so ridge-regularised fits report standard errors that ignore the "
+            "penalty."
+        ),
+        removal_condition=(
+            "Remove together with ridge_aware_d2_loglike, once the JAX "
+            "covariance path sees the penalty curvature natively."
+        ),
+    ),
+    UpstreamWorkaround(
+        key="logsums_datatree_shim",
+        marker="_datatree_shim",
+        target="NumbaModel.logsums / JaxModel.logsums",
+        upstream_issue=(
+            "Not an upstream bug: larch 6 moved the tree from the call "
+            "argument onto the model, so legacy logsums(datatree=...) calls "
+            "(the larch 5 signature) raise TypeError. The shim attaches the "
+            "tree and re-mangles before delegating."
+        ),
+        removal_condition=(
+            "Remove when no caller passes datatree= to logsums. Grep for "
+            "'logsums(' across src/, scripts/ and the tour/HPC pipelines; "
+            "delete the shim once every call site uses the larch 6 signature."
+        ),
+    ),
+    UpstreamWorkaround(
+        key="pf_covariance_sync",
+        marker="_cov_sync",
+        target="NumbaModel/JaxModel.calculate_parameter_covariance",
+        upstream_issue=(
+            "Not an upstream bug: larch's parameter frame carries the "
+            "historical inverted t_stat form and no ridge-aware standard "
+            "errors, so the covariance results have to be written back into pf "
+            "as std_err / t_stat (value/se) / p_value after estimation."
+        ),
+        removal_condition=(
+            "Remove together with the two ridge patches, and only once "
+            "larch's own pf already reports std_err, t_stat as value/se and "
+            "p_value without enrichment."
+        ),
+    ),
+    UpstreamWorkaround(
+        key="pf_enriched_frame",
+        marker="_enriched_shim",
+        target="NumbaModel.pf / JaxModel.pf (property)",
+        upstream_issue=(
+            "Not an upstream bug: exposes the frame produced by "
+            "pf_covariance_sync. Deliberately fail-safe - it only returns the "
+            "enriched frame when the values match larch's own to 1e-9, so a "
+            "stale frame can never mask the real parameter table."
+        ),
+        removal_condition=(
+            "Remove with pf_covariance_sync once larch's own pf carries the "
+            "inference columns; the shim has nothing left to expose."
+        ),
+    ),
+)
 
 
 def _reg_terms(model):
@@ -428,4 +598,5 @@ def apply() -> bool:
     return apply_larch_patches()
 
 
-__all__ = ["apply_larch_patches", "apply"]
+__all__ = ["apply_larch_patches", "apply", "UPSTREAM_WORKAROUNDS",
+           "UpstreamWorkaround"]

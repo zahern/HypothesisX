@@ -156,3 +156,59 @@ def test_marker_contract_with_second_patch_copy():
         env=env, timeout=300)
     assert "REVERSE_OK" in proc.stdout, (
         f"stdout={proc.stdout!r} stderr={proc.stderr[-2000:]!r}")
+
+
+def _installed_markers():
+    """Marker attributes actually present after ``apply_larch_patches()``."""
+    _apply()
+    import larch as lx
+    from larch.model.numbamodel import NumbaModel
+
+    markers = set()
+    targets = (
+        (NumbaModel, "d2_loglike"),
+        (NumbaModel, "logsums"),
+        (NumbaModel, "calculate_parameter_covariance"),
+        (NumbaModel, "_rebuild_fixed_arrays"),
+        (NumbaModel, "_rebuild_work_arrays"),
+        (lx.LatentClass, "__init__"),
+    )
+    for cls, attr in targets:
+        fn = getattr(cls, attr)
+        for marker in ("_ridge_patched", "_datatree_shim", "_cov_sync",
+                       "_graph_none_guard", "_qut_membership_wiring"):
+            if getattr(fn, marker, False):
+                markers.add(marker)
+    pf = getattr(NumbaModel, "pf", None)
+    if getattr(getattr(pf, "fget", None), "_enriched_shim", False):
+        markers.add("_enriched_shim")
+    return markers
+
+
+def test_every_installed_patch_has_a_documented_exit_path():
+    """Issue #28: no workaround ships without an upstream candidate.
+
+    A patch may be absent (e.g. the membership canary deactivates itself once
+    larch fixes the wiring), but nothing may be installed that the catalogue
+    does not describe.
+    """
+    from SearchLibrium.larch_compat import UPSTREAM_WORKAROUNDS
+
+    documented = {w.marker for w in UPSTREAM_WORKAROUNDS}
+    installed = _installed_markers()
+    assert installed, "expected at least the ridge patches to be applied"
+    assert installed <= documented, (
+        f"undocumented patch markers: {sorted(installed - documented)}")
+
+
+def test_upstream_workaround_catalogue_is_actionable():
+    """Every catalogued workaround names a candidate and a removal condition."""
+    from SearchLibrium.larch_compat import UPSTREAM_WORKAROUNDS
+
+    assert len(UPSTREAM_WORKAROUNDS) >= 7
+    keys = [w.key for w in UPSTREAM_WORKAROUNDS]
+    assert len(keys) == len(set(keys)), "duplicate workaround keys"
+    for w in UPSTREAM_WORKAROUNDS:
+        assert w.target and w.marker.startswith("_"), w.key
+        assert len(w.upstream_issue) > 40, f"{w.key}: no upstream candidate"
+        assert len(w.removal_condition) > 40, f"{w.key}: no removal condition"
