@@ -89,3 +89,7 @@ siman_*.txt
 
 # IDE metadata
 .idea/
+
+# QUT23501 MaaS survey exports: respondent-level data, kept local only
+# (issue #32). The code and the synthetic fixtures are tracked instead.
+data/QUT23501-*
