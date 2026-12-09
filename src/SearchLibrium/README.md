@@ -977,11 +977,13 @@ Every push to `main` publishes a new version. You do not bump, tag or dispatch a
 
 1. **Push to `main`.** The `version-bump.yml` workflow runs `bumpver update --patch --no-commit` and writes the new version to `pyproject.toml` and `src/SearchLibrium/version.txt`. It then commits `[skip ci] Bump version X -> Y` and pushes that commit.
 
-2. **The same workflow makes the tag `vX.Y.Z`** on the bump commit. The tag push is retried, and the workflow can create the tag with the GitHub API if the push fails. The workflow then checks that the tag points at the bump commit before it goes on.
+2. **The `heal` job in the same workflow makes the tag `vX.Y.Z`** on the bump commit. The tag push is retried, and the workflow can create the tag with the GitHub API if the push fails. The workflow then checks that the tag points at the bump commit before it goes on.
 
-3. **The workflow starts `publish.yml` for the tag.** A tag pushed with the workflow token does not start a workflow by itself, so the bump job starts `publish.yml` on purpose.
+3. **The workflow starts `publish.yml` for the tag.** A tag pushed with the workflow token does not start a workflow by itself, so the `heal` job starts `publish.yml` on purpose.
 
 4. **`publish.yml` builds the wheel and the source archive** and publishes them to PyPI with **Trusted Publishing (OIDC)** — no API token is stored.
+
+The `heal` job also repairs a failed release. It looks for `[skip ci] Bump version X -> Y` commits on `main` that have no tag yet. It tags each one and starts `publish.yml` for it. So if a run fails after it commits, or the tag push fails, the next push finishes the release with no manual step.
 
 The bump commit carries `[skip ci]`, so the bump job does not run again for its own commit.
 
