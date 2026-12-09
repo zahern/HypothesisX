@@ -139,7 +139,7 @@ realpython = "SearchLibrium.__main__:main"
 testpaths = ["tests"]
 
 [tool.bumpver]
-current_version = "0.0.308"
+current_version = "0.0.309"
 version_pattern = "MAJOR.MINOR.PATCH"
 commit_message = "[skip ci] Bump version {old_version} -> {new_version}"
 commit = true
