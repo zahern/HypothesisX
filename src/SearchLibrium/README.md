@@ -973,33 +973,30 @@ Complexity buckets:
 
 ## Publishing a new version to PyPI
 
-Releases are published automatically via GitHub Actions when a version tag is pushed.  Steps:
+Every push to `main` publishes a new version. You do not bump, tag or dispatch anything by hand.
 
-1. **Bump the version** in `pyproject.toml` (update both `version =` and `current_version =` under `[tool.bumpver]`), or use bumpver:
+1. **Push to `main`.** The `version-bump.yml` workflow runs `bumpver update --patch --no-commit` and writes the new version to `pyproject.toml` and `src/SearchLibrium/version.txt`. It then commits `[skip ci] Bump version X -> Y` and pushes that commit.
 
-   ```bash
-   pip install bumpver
-   bumpver update --patch   # 0.0.71 → 0.0.72
-   ```
+2. **The same workflow makes the tag `vX.Y.Z`** on the bump commit. The tag push is retried, and the workflow can create the tag with the GitHub API if the push fails. The workflow then checks that the tag points at the bump commit before it goes on.
 
-2. **Commit and tag** (bumpver does this automatically with `commit = true` and `tag = true` in `pyproject.toml`):
+3. **The workflow starts `publish.yml` for the tag.** A tag pushed with the workflow token does not start a workflow by itself, so the bump job starts `publish.yml` on purpose.
 
-   ```bash
-   git push origin main --tags
-   ```
+4. **`publish.yml` builds the wheel and the source archive** and publishes them to PyPI with **Trusted Publishing (OIDC)** — no API token is stored.
 
-3. The `publish.yml` GitHub Action builds the wheel and publishes to PyPI via **Trusted Publishing (OIDC)** — no API token needed.
+The bump commit carries `[skip ci]`, so the bump job does not run again for its own commit.
 
 **One-time PyPI setup** (only required once):
 
 - Go to <https://pypi.org/manage/project/SearchLibrium/settings/publishing/>
 - Add a Trusted Publisher: owner `zahern`, repo `HypothesisX`, workflow `publish.yml`, environment `pypi`
 
-**Manual trigger** (dry run — build only, no publish):
+**Manual publish** (for a failed release, or to publish an older tag):
 
 ```text
-GitHub → Actions → "Publish to PyPI" → Run workflow → dry_run: true
+GitHub → Actions → "Publish to PyPI" → Run workflow → choose the tag (for example v0.0.308)
 ```
+
+`publish.yml` has no dry-run input. To build without publishing, run `python -m build` locally.
 
 ---
 
