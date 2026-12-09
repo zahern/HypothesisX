@@ -5,6 +5,8 @@ try:
 except ImportError:
     from .multinomial_logit import *
 
+import numpy as np
+
 from addicty import Dict
 class NestedLogit(MultinomialLogit):
     """
@@ -1604,6 +1606,11 @@ class CrossNestedLogit(MultinomialLogit):
         self.cross_names = []  # Names for cross-nested parameters
 
     def setup(self, X, y, varnames=None, alts=None, ids=None, nests=None, fit_intercept=False, **kwargs):
+        # Starting betas are a draw: take the caller's seed when it has one so a
+        # search's ``random_state`` pins them too (issue #5).
+        _seed = kwargs.pop("random_state", None)
+        _seed = (int(_seed) if isinstance(_seed, (int, np.integer))
+                 and not isinstance(_seed, bool) else 0)
         super().setup(X, y, varnames=varnames, alts=alts, ids=ids, fit_intercept=fit_intercept, **kwargs)
         #overide method
         self.method = 'L-BFGS-B'
@@ -1626,12 +1633,14 @@ class CrossNestedLogit(MultinomialLogit):
             self.cross_names.append(f'lamba {i}')
         self.cross_names.append('lambda_mu')
 
-        # Initialize betas: features + lambdas + alpha
+        # Initialize betas: features + lambdas + alpha, from this fit's own
+        # seeded source instead of the process-wide np.random stream.
+        rng = np.random.default_rng(_seed)
         self.betas = self.np.concatenate(
             [
-                self.np.random.random(num_features) * 0.01,  # Small random values for features,  # Feature coefficients (initialized to 0)
-                self.np.random.random(num_lambdas)+1,   # Lambdas (initialized to 1)
-                [0.5],                  # Shared alpha (initialized to 0.5)
+                rng.random(num_features) * 0.01,  # Small random values for features
+                rng.random(num_lambdas) + 1,      # Lambdas (initialized near 1)
+                [0.5],                            # Shared alpha (initialized to 0.5)
             ]
         )
         feature_bounds = [(None, None)] * num_features

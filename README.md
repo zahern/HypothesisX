@@ -259,6 +259,8 @@ no longer be dropped without a message.
 | SA, Threshold Accepting, SA+PBIL, Harmony Search, HS+PBIL | `params.generator` | yes |
 | Bandit SA (which perturbation move to try) | `params.generator` | yes |
 | First specification, perturbation moves, acceptance draws | `params.generator` | yes |
+| Train/test split (a `mae` objective) | `params.generator` | yes |
+| Latent-class starting class/membership specs | `params.generator` | yes |
 | Halton / Sobol draw banks for mixed models | `draw_seed` (default `0`) | no — separate seed |
 | Bootstrap standard errors | `model.bootstrap_rng` (no default) | no — separate source |
 | A run built with `random_state=None` | the `Parameters` object's own `np.random.RandomState()` | no — different every run |
@@ -286,6 +288,9 @@ model.bootstrap_rng = params.generator     # an int, a numpy generator, or the r
 Without `seed` or `rng`, a shuffled draw bank raises `ValueError` instead of
 drawing from the global stream. Without `bootstrap_rng`, bootstrap standard
 errors raise `ValueError`.
+
+A nested-logit fit takes `random_state` in `model.setup(...)` for its starting
+betas. A search passes `params.random_state` there for you.
 
 #### What gets recorded
 

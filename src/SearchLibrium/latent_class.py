@@ -1048,6 +1048,10 @@ class LatentClassMixedLogit(DiscreteChoiceModel):
         -------
         betas0 : list of ndarrays, one per class, or ndarray shape (n_classes, K)
         """
+        # An unseeded warm start cannot be replayed. Fall back to the model's
+        # own seed so ``random_state`` pins differential evolution too.
+        if seed is None:
+            seed = self.random_state
         n_params = sum(self._Ks)
         # Allow an env override of the DE search box on the class betas so a
         # strong taste coefficient (e.g. distance decay) is not pinned at the

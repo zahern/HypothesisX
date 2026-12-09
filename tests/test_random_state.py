@@ -105,6 +105,155 @@ def test_nonsense_random_state_raises():
         _travel_mode_parameters(random_state="forty-two")
 
 
+def test_validation_split_is_drawn_from_the_passed_source():
+    """The train/test split is a draw, so it must not touch the global stream."""
+    import pandas as pd
+
+    from SearchLibrium.search import setup_df
+
+    df = pd.DataFrame({"id": np.repeat(np.arange(40), 3)})
+    ids = df["id"].values
+
+    def once(global_seed, seed):
+        np.random.seed(global_seed)
+        _, test_df, _, _ = setup_df(df, ids, 0.5,
+                                    rng=np.random.RandomState(seed))
+        untouched = np.random.rand() == np.random.RandomState(global_seed).rand()
+        return list(test_df.index), untouched
+
+    first, first_ok = once(1, 7)
+    second, second_ok = once(2, 7)
+    other, _ = once(1, 8)
+
+    assert first_ok and second_ok, (
+        "the validation split used the process-wide np.random stream"
+    )
+    assert first == second
+    assert first != other
+
+    # No implicit fallback to the global stream.
+    with pytest.raises(ValueError, match="rng"):
+        setup_df(df, ids, 0.5)
+
+
+def test_parameters_split_uses_its_own_generator(monkeypatch):
+    """``Parameters`` must hand the split its own source, not ``np.random``."""
+    import SearchLibrium.search as search_mod
+
+    seen = {}
+    real_setup = search_mod.setup_df
+
+    def spy(df, ind_id, val_share, rng=None):
+        seen["rng"] = rng
+        return real_setup(df.reset_index(drop=True), ind_id, val_share, rng=rng)
+
+    monkeypatch.setattr(search_mod, "setup_df", spy)
+    params = _travel_mode_parameters(
+        random_state=21, criterions=[("mae", -1)], val_share=0.5)
+    assert seen["rng"] is params.generator
+
+
+def test_differential_evolution_warm_start_uses_the_model_seed(monkeypatch):
+    """A latent-class DE warm start must replay from ``random_state``."""
+    from SearchLibrium import latent_class as lc
+
+    seen = []
+
+    class _Result:
+        x = np.array([0.1, 0.2])
+        fun = 0.5
+        success = True
+        nit = 1
+
+    def fake_de(func, bounds, popsize, maxiter, tol, seed, polish):
+        seen.append(seed)
+        return _Result()
+
+    monkeypatch.setattr(lc, "differential_evolution", fake_de)
+
+    model = object.__new__(lc.LatentClassMixedLogit)
+    model.random_state = 17
+    model._jax_enabled = False
+    model._Ks = [2]
+    model.n_classes = 2
+
+    model._de_warm_start()
+    model._de_warm_start(seed=99)
+    assert seen == [17, 99]
+
+
+def test_ml_membership_discovery_repeats_at_the_same_seed():
+    import pandas as pd
+
+    from SearchLibrium.lc_ml import discover_membership
+
+    rng = np.random.default_rng(0)
+    posterior = rng.dirichlet([1.0, 1.0], size=120)
+    persons = pd.DataFrame(rng.normal(size=(120, 3)), columns=["z1", "z2", "z3"])
+
+    def once(global_seed):
+        np.random.seed(global_seed)
+        disc = discover_membership(
+            posterior=posterior, person_frame=persons,
+            candidate_vars=["z1", "z2", "z3"], top_k=2, cv=2,
+            n_estimators=20, importance_repeats=2, random_state=7,
+            n_jobs=1)
+        untouched = np.random.rand() == np.random.RandomState(global_seed).rand()
+        return disc.importance, untouched
+
+    first, first_ok = once(1)
+    second, second_ok = once(2)
+    assert first_ok and second_ok, (
+        "the ML membership stage drew from the process-wide np.random stream"
+    )
+    assert list(first["variable"]) == list(second["variable"])
+    assert np.allclose(first["importance_mean"], second["importance_mean"])
+    assert np.allclose(first["importance_std"], second["importance_std"])
+
+
+def test_initial_specification_follows_the_seed():
+    """Building the starting model draws from the seed, not the global stream."""
+    from SearchLibrium.search import Search
+
+    def once(global_seed):
+        solver = Search(_travel_mode_parameters(random_state=5))
+        np.random.seed(global_seed)
+        sol = dict(solver.generate_solution())
+        untouched = np.random.rand() == np.random.RandomState(global_seed).rand()
+        sol.pop("sol_num", None)   # bookkeeping counter, not a draw
+        return sol, untouched
+
+    first, first_ok = once(1)
+    second, second_ok = once(2)
+    assert first_ok and second_ok, (
+        "initial specification generation used the process-wide np.random stream"
+    )
+    assert first == second
+
+
+def test_latent_class_starting_specification_follows_the_seed():
+    from SearchLibrium.search import Search
+
+    def once(global_seed):
+        params = _travel_mode_parameters(
+            random_state=5, latent_class=True, num_classes=2,
+            models=["multinomial"], optimise_class=True,
+            asvarnames=["gcost", "wait", "income"], isvarnames=[])
+        solver = Search(params)
+        np.random.seed(global_seed)
+        sol = dict(solver.generate_solution())
+        untouched = np.random.rand() == np.random.RandomState(global_seed).rand()
+        return sol.get("class_params_spec"), untouched
+
+    first, first_ok = once(1)
+    second, second_ok = once(2)
+    assert first_ok and second_ok, (
+        "latent-class starting specs used the process-wide np.random stream"
+    )
+    assert first is not None
+    assert first == second
+
+
 def _bandit_solver(random_state):
     from SearchLibrium.banditsa import BanditSA
 
@@ -393,7 +542,7 @@ def test_different_seeds_take_different_paths():
 
 _CONVERTED_MODULES = ("siman", "threshold", "sapbil", "hspbil", "ordered_logit",
                       "banditsa", "Halton", "multinomial_logit", "mixed_logit",
-                      "MixedLogit", "BEHier")
+                      "MixedLogit", "BEHier", "search", "multinomial_nested")
 _GLOBAL_DRAW = re.compile(
     r"np\.random\.(rand|randn|randint|random|random_sample|choice|uniform|"
     r"shuffle|normal|permutation)\s*\("

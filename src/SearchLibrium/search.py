@@ -605,8 +605,14 @@ def get_unique_spec(solutions, key=0):
 ''' ---------------------------------------------------------- '''
 ''' FUNCTION.  CREATE TEST DATASET                             '''
 ''' ---------------------------------------------------------- '''
-def setup_df(df, ind_id, val_share):
+def setup_df(df, ind_id, val_share, rng=None):
 # {
+    # The split is a draw like any other: it must come from the caller's
+    # source, or ``Parameters(random_state=...)`` would not pin it.
+    if rng is None:
+        raise ValueError(
+            "setup_df needs a random source: pass rng=<numpy generator>"
+        )
     if ind_id is None:
     # {
         if 'id' in df.columns: key = 'id'
@@ -625,12 +631,14 @@ def setup_df(df, ind_id, val_share):
         ref = ind_id
     # }
     # Sample actual ID values (not positions) so membership tests below are meaningful
-    ids = uniq[np.random.choice(len(uniq), training_size, replace=False)]
+    ids = uniq[rng.choice(len(uniq), training_size, replace=False)]
     ids_set = set(np.asarray(ids).tolist())
     train_idx = [i for i, val in enumerate(ref) if val in ids_set]
     test_idx = [i for i, val in enumerate(ref) if val not in ids_set]
-    df_train = df.loc[train_idx, :]
-    df_test = df.loc[test_idx, :]
+    # ``train_idx``/``test_idx`` are row positions, so select by position:
+    # ``.loc`` needs labels and fails on a dataframe whose index is not 0-based.
+    df_train = df.iloc[train_idx, :]
+    df_test = df.iloc[test_idx, :]
     return df_train, df_test, train_idx, test_idx
 # }
 
@@ -1192,7 +1200,8 @@ class Parameters:
         # OPTIONS: Only test if df_test is None
         if df_test is None and self.mae_is_an_objective():
         # {
-            df_train, self.df_test, train_idx, test_idx = setup_df(self.df, self.ind_id, self.val_share)
+            df_train, self.df_test, train_idx, test_idx = setup_df(
+                self.df, self.ind_id, self.val_share, rng=self.generator)
             self.df = df_train  # Update the data frame reference variable
 
             if self.avail is not None:
@@ -2813,11 +2822,11 @@ class Search():
                     if len(pool) <= 1:
                         spec = list(pool)
                     else:
-                        k = int(np.random.randint(1, len(pool) + 1))
-                        spec = list(np.random.choice(pool, size=k, replace=False))
+                        k = int(self.param.generator.randint(1, len(pool) + 1))
+                        spec = list(self.random_choice(pool, size=k, replace=False))
                     spec = list(dict.fromkeys(forced + spec))
                     if not spec and pool:
-                        spec = [str(np.random.choice(pool))]
+                        spec = [str(self.random_choice(pool))]
                     class_params_spec.append(spec)
             if member_params_spec is not None:
                 if hasattr(member_params_spec, 'shape'):
@@ -2833,8 +2842,8 @@ class Search():
                     n_classes = max(2, int(getattr(self.param, 'num_classes', 2)))
                     blocks = []
                     for _c in range(n_classes - 1):
-                        k = int(np.random.randint(1, len(mem_pool) + 1))
-                        blocks.append(list(np.random.choice(
+                        k = int(self.param.generator.randint(1, len(mem_pool) + 1))
+                        blocks.append(list(self.random_choice(
                             mem_pool, size=k, replace=False)))
                     member_params_spec = np.array(blocks, dtype=object)
 
@@ -3027,7 +3036,7 @@ class Search():
                 continue
             available = list(pool - current)
             if available:
-                to_add = np.random.choice(
+                to_add = self.random_choice(
                     available, size=min(deficit, len(available)), replace=False
                 ).tolist()
                 if 'asvars' in solution:
@@ -4141,7 +4150,7 @@ class Search():
                     member_params_spec, new_param, new_param
                 )
             else:
-                choose_add = np.random.choice(available_arrays)
+                choose_add = self.random_choice(available_arrays)
                 base_string = ''.join(filter(str.isalpha, str(new_param)))
                 converted_list = [
                     ''.join(filter(str.isalpha, str(item)))
@@ -4168,13 +4177,13 @@ class Search():
             all_vars = getattr(self.param, 'mem_vars', None)
             if all_vars is None:
                 all_vars = list(self.param.varnames)
-            candidate = np.random.choice(all_vars)
+            candidate = self.random_choice(all_vars)
             self.add_member_paramfeature(candidate, solution)
             return solution
 
         if len(member_params_spec) > 1:
             for _ in range(4):
-                pick = np.random.choice(range(len(member_params_spec)))
+                pick = self.random_choice(range(len(member_params_spec)))
                 all_vars = getattr(self.param, 'mem_vars', None)
                 if all_vars is None:
                     all_vars = list(self.param.varnames)
@@ -4183,7 +4192,7 @@ class Search():
                     if var not in member_params_spec[pick]
                 ]
                 if len(candidates) > 0:
-                    member_param = np.random.choice(candidates)
+                    member_param = self.random_choice(candidates)
                     self.add_member_paramfeature(member_param, solution)
                     break
         return solution
@@ -4219,7 +4228,7 @@ class Search():
         if len(removable) == 0:
             return solution
 
-        remove_member = np.random.choice(removable)
+        remove_member = self.random_choice(removable)
         self.remove_member_paramfeature(remove_member, solution)
         return solution
 
@@ -4234,7 +4243,7 @@ class Search():
         for arr in member_params_spec:
             flat.extend(list(arr))
         removable = [v for v in flat if v not in forced]
-        if np.random.rand() <= 0.5 or len(set(removable)) <= 1:
+        if self.random_uniform() <= 0.5 or len(set(removable)) <= 1:
             return self.perturb_add_member_paramfeature(solution)
         else:
             return self.perturb_remove_member_paramfeature(solution)
@@ -4257,7 +4266,7 @@ class Search():
                 class_params_spec, new_param, new_param
             )
         else:
-            choose = np.random.choice(available)
+            choose = self.random_choice(available)
             base = ''.join(filter(str.isalpha, str(new_param)))
             converted = [''.join(filter(str.isalpha, str(item))) for item in class_params_spec[choose]]
             if base in converted:
@@ -4273,16 +4282,16 @@ class Search():
         """Randomly add a variable to a class specification."""
         class_params_spec = solution.get('class_params_spec', None)
         if class_params_spec is None:
-            candidate = np.random.choice(list(self.param.varnames))
+            candidate = self.random_choice(list(self.param.varnames))
             self.add_class_paramfeature(candidate, solution)
             return solution
 
         for _ in range(4):
-            pick = np.random.choice(range(len(class_params_spec)))
+            pick = self.random_choice(range(len(class_params_spec)))
             all_vars = list(self.param.varnames)
             candidates = [v for v in all_vars if v not in class_params_spec[pick]]
             if candidates:
-                self.add_class_paramfeature(np.random.choice(candidates), solution)
+                self.add_class_paramfeature(self.random_choice(candidates), solution)
                 break
         return solution
 
@@ -4300,7 +4309,7 @@ class Search():
         rem_from = [i for i, arr in enumerate(class_params_spec) if rem_var in arr]
         if not rem_from:
             return
-        choose = np.random.choice(rem_from)
+        choose = self.random_choice(rem_from)
         arr = class_params_spec[choose]
         if len(arr) > 1:
             class_params_spec[choose] = np.sort(
@@ -4327,7 +4336,7 @@ class Search():
         if not removable:
             return solution
 
-        self.remove_class_paramfeature(np.random.choice(removable), solution)
+        self.remove_class_paramfeature(self.random_choice(removable), solution)
         return solution
 
     def perturb_class_paramfeature(self, solution):
@@ -4344,7 +4353,7 @@ class Search():
         counts = {v: sum(1 for arr in class_params_spec if v in arr) for v in all_vars}
         removable = [v for v, c in counts.items() if c < len(class_params_spec) and v not in forced]
 
-        if not removable or np.random.rand() <= 0.5:
+        if not removable or self.random_uniform() <= 0.5:
             return self.perturb_add_class_paramfeature(solution)
         else:
             return self.perturb_remove_class_paramfeature(solution)
@@ -5112,7 +5121,7 @@ class Search():
             if var in rem_asvars and var not in rem_rand_vars.keys():
                 # Assign a valid distribution (remove_rv holds variable NAMES, not codes)
                 available_distr = [d for d in self.param.distr if d != 'f']
-                rem_rand_vars.update({var: np.random.choice(available_distr)})
+                rem_rand_vars.update({var: self.random_choice(available_distr)})
         # }
 
         return rem_rand_vars
@@ -6815,6 +6824,7 @@ class Search():
                     alts=self.param.alt_var, ids=self.param.choice_id,
                     nests=nests, lambdas=lambdas, fit_intercept=asc_ind,
                     transvars=bc_vars,
+                    random_state=getattr(self.param, 'random_state', None),
                     return_grad=self.param.grad, return_hess=self.param.hess,
                     l2_penalty=getattr(self.param, 'l2_penalty', 0.5),
                     l1_penalty=getattr(self.param, 'l1_penalty', 0.1))
