@@ -3,17 +3,18 @@ name: Auto version bump
 # Runs on every push to main.
 # Uses bumpver (already configured in pyproject.toml) to increment the patch
 # version, writes the new version to pyproject.toml and
-# src/SearchLibrium/version.txt, commits "[skip ci] Bump version X → Y",
-# pushes the commit + a vX.Y.Z tag, then dispatches publish.yml for that tag.
+# src/SearchLibrium/version.txt, then commits and pushes
+# "[skip ci] Bump version X → Y". The bump job does nothing else.
 #
 # Guard: if the HEAD commit message already starts with "[skip ci]"
 # (i.e. this workflow triggered itself) the bump job exits immediately to
 # prevent an infinite loop.
 #
-# Heal job: a bump commit can land on main and then lose its tag step (see
-# run 48235089238). That version would never be tagged or published. The
-# "heal" job runs on every push, after the bump job, and tags and publishes
-# any bump commit on main that has no tag yet.
+# The "heal" job owns all tagging and publishing. It runs on every push to
+# main, after the bump job, and tags and publishes any bump commit on main
+# that has no tag yet. That covers the new bump commit, and it also repairs a
+# bump commit that lost its tag step (see run 48235089238). One copy of the
+# tag-and-publish logic means one publish run per version.
 
 on:
   push:
@@ -21,10 +22,6 @@ on:
     # Do NOT create version bumps for tag pushes.
     tags-ignore:
       - "**"
-
-permissions:
-  contents: write    # needed to push the version-bump commit and tag
-  actions: write     # needed to dispatch publish.yml for the new tag
 
 jobs:
   bump:
@@ -34,6 +31,9 @@ jobs:
     # Skip if the commit was made by this workflow (contains "[skip ci]")
     if: "!startsWith(github.event.head_commit.message, '[skip ci]')"
 
+    permissions:
+      contents: write    # push the version-bump commit
+
     steps:
       # ── 1. Checkout with write access ──────────────────────────────────────
       - name: Checkout repository
@@ -41,8 +41,7 @@ jobs:
         with:
           fetch-depth: 0
           # GH_PAT is optional and only needed if branch protection blocks
-          # github.token. Publishing is dispatched separately below, so it
-          # does not depend on the tag push triggering publish.yml.
+          # github.token.
           token: ${{ secrets.GH_PAT || github.token }}
 
       # ── 2. Set up Python ───────────────────────────────────────────────────
@@ -95,13 +94,15 @@ jobs:
           echo "Bumping $OLD → $NEW"
 
       # ── 6. Commit and push the bump to main ────────────────────────────────
-      #    The tag is made in step 7, on purpose. Run 48235089238 pushed main
-      #    and the tag in one step and lost a race with the server's object
-      #    store: "remote: fatal: unable to rename temporary '*.pack' file",
-      #    then "! [remote rejected] v0.0.307 -> v0.0.307 (missing necessary
-      #    objects)". The commit landed, the tag did not, and nothing published.
+      #    The tag is not made here. The heal job tags and publishes every
+      #    untagged bump commit, so this job has one copy of that logic to
+      #    keep working, and a version can never be published twice.
+      #    Run 48235089238 pushed main and the tag in one step and lost a race
+      #    with the server's object store: "remote: fatal: unable to rename
+      #    temporary '*.pack' file", then "! [remote rejected] v0.0.307 ->
+      #    v0.0.307 (missing necessary objects)". The commit landed, the tag
+      #    did not, and nothing published. The heal job repairs that case.
       - name: Commit and push version bump
-        id: commit
         run: |
           OLD="${{ steps.current.outputs.version }}"
           NEW="${{ steps.bump.outputs.new_version }}"
@@ -121,85 +122,15 @@ jobs:
             fi
             sleep $((attempt * 5))
           done
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      # ── 7. Tag the bump commit ─────────────────────────────────────────────
-      #    Two ways, both retried: (a) git push of the tag, (b) the REST API
-      #    creating the ref. The API path uploads no pack, because the commit
-      #    already lives on the server after step 6, so it survives the pack
-      #    error above. The tag is verified before the publish is dispatched.
-      - name: Create and push tag
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          NEW="${{ steps.bump.outputs.new_version }}"
-          TAG="v${NEW}"
-          SHA="${{ steps.commit.outputs.sha }}"
-          PUSHED=""
-
-          for attempt in 1 2 3 4 5; do
-            git tag -f "${TAG}" "${SHA}"
-            if git push origin "${TAG}" --force; then
-              PUSHED="git push"
-              break
-            fi
-            echo "git push of ${TAG} failed (attempt ${attempt}); trying the API"
-
-            if gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
-                 -f ref="refs/tags/${TAG}" -f sha="${SHA}" >/dev/null 2>&1; then
-              PUSHED="API create"
-              break
-            fi
-            # The tag may already exist on the remote from an earlier attempt.
-            if gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
-                 -f sha="${SHA}" -F force=true >/dev/null 2>&1; then
-              PUSHED="API update"
-              break
-            fi
-            sleep $((attempt * 5))
-          done
-
-          if [ -z "${PUSHED}" ]; then
-            echo "::error::could not push or create ${TAG} after 5 attempts"
-            exit 1
-          fi
-          echo "${TAG} created with ${PUSHED}"
-
-          # Verify on the remote before publish.yml is dispatched.
-          REMOTE=$(git ls-remote --tags origin "refs/tags/${TAG}" | awk '{print $1}')
-          if [ "${REMOTE}" != "${SHA}" ]; then
-            echo "::error::${TAG} is not at ${SHA} on the remote (found '${REMOTE}')"
-            exit 1
-          fi
-          echo "${TAG} is at ${SHA} on the remote"
-
-      # A tag pushed with the repository GITHUB_TOKEN does not start another
-      # workflow. Dispatch publish.yml explicitly so a version bump always
-      # publishes, even when GH_PAT is not configured.
-      - name: Dispatch PyPI publish for the new tag
-        env:
-          # Use github.token here, not GH_PAT: the workflow-level actions:
-          # write permission authorizes workflow_dispatch, while a future
-          # Contents-only PAT may not have Actions write.
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          NEW="${{ steps.bump.outputs.new_version }}"
-          for attempt in 1 2 3; do
-            if gh workflow run publish.yml --ref "v${NEW}" --repo "${{ github.repository }}"; then
-              echo "Dispatched publish.yml for v${NEW}"
-              exit 0
-            fi
-            echo "dispatch failed (attempt ${attempt}); retrying"
-            sleep $((attempt * 5))
-          done
-          echo "::error::could not dispatch publish.yml for v${NEW}"
-          exit 1
+          echo "Pushed the bump commit; the heal job tags and publishes it"
 
   # ── Heal: tag and publish bump commits that have no tag ──────────────────
-  # A bump commit can reach main and then lose its tag step, for example on a
-  # server-side pack error. That version is then never tagged or published.
-  # This job runs on every push to main and repairs such commits, so a failed
-  # run heals on the next push.
+  # This job is the only place that tags and publishes. It runs on every push
+  # to main and handles two cases:
+  #   1. the bump commit that the bump job just pushed, and
+  #   2. a bump commit that reached main but lost its tag step, for example on
+  #      a server-side pack error. That version is then never tagged or
+  #      published, and this job repairs it on the next push.
   heal:
     name: Tag and publish untagged bump commits
     needs: bump
