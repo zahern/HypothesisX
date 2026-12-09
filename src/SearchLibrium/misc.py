@@ -264,16 +264,20 @@ def setup_logit(i, logit, X, y, varnames, class_params_spec, class_params_spec_i
 ''' -------------------------------------------------------------------- '''
 ''' Function.                                                            '''
 ''' -------------------------------------------------------------------- '''
-def revise_betas(i, logit, betas, intercept_opts, alts):
+def revise_betas(i, logit, betas, intercept_opts, alts, rng=None):
 # {
-    coefs = logit.coeff_est + np.random.normal(0, 0.01, len(logit.coeff_est))  # Add some random noise
+    # Seeded by default: a legacy helper must not draw from np.random, or a
+    # search that calls it could not be replayed from random_state.
+    if rng is None:
+        rng = np.random.RandomState(0)
+    coefs = logit.coeff_est + rng.normal(0, 0.01, len(logit.coeff_est))  # Add some random noise
     if 'class_intercept_alts' in intercept_opts:
     # {
         intercept_idx = np.array(intercept_opts['class_intercept_alts'][i]) - 2
         J = len(np.unique(alts))  # Code shortcut
         coefs = np.concatenate((coefs[intercept_idx], coefs[(J - 1):]))
     # }
-    betas[i] = coefs + np.random.normal(0, 0.01, len(coefs))  # Add small amounts of noise
+    betas[i] = coefs + rng.normal(0, 0.01, len(coefs))  # Add small amounts of noise
     return betas
 # }
 def rearrage_varnames(varnames, member_params_spec):

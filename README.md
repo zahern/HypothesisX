@@ -269,7 +269,8 @@ Two runs with the same `random_state` give the same specification and the same
 objective values. Two runs with different seeds take different paths. A search
 never draws from the process-wide `np.random` stream, so seeding that stream
 does not change a run, and a run leaves the stream as it found it. CI checks
-both: a source guard over the algorithm modules, and repeat-run tests.
+both: a source guard over the algorithm, search and model modules, and
+repeat-run tests.
 
 #### Seeds that belong to the model, not to the search
 

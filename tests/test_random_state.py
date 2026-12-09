@@ -182,6 +182,19 @@ def test_differential_evolution_warm_start_uses_the_model_seed(monkeypatch):
     assert seen == [17, 99]
 
 
+def test_choice_set_sampling_needs_an_explicit_source():
+    """A choice-set sample must not come from a private unseeded stream."""
+    import pandas as pd
+
+    from SearchLibrium.mh_choice_estimator import HHTSCompetingPrior
+
+    prior = HHTSCompetingPrior({"A": 0.5, "B": 0.5})
+    observations = pd.DataFrame({"DTAZ": ["A"], "ptour_id": [1]})
+
+    with pytest.raises(ValueError, match="rng"):
+        prior.sample_choice_sets(observations, ["A", "B"], 2)
+
+
 def test_ml_membership_discovery_repeats_at_the_same_seed():
     import pandas as pd
 
@@ -542,10 +555,16 @@ def test_different_seeds_take_different_paths():
 
 _CONVERTED_MODULES = ("siman", "threshold", "sapbil", "hspbil", "ordered_logit",
                       "banditsa", "Halton", "multinomial_logit", "mixed_logit",
-                      "MixedLogit", "BEHier", "search", "multinomial_nested")
+                      "MixedLogit", "MixedLogitGSE", "BEHier", "search",
+                      "multinomial_nested", "latent_class", "lc_ml",
+                      "hybrid_choice", "mdcev", "mixed_nested", "delphos",
+                      "delphos_q", "rrm", "sparseea_agds",
+                      "mh_choice_estimator", "misc")
+# ``self.np`` is the module-level numpy (or jnp) handle some estimators keep;
+# a draw through it is just as global as ``np.random``.
 _GLOBAL_DRAW = re.compile(
-    r"np\.random\.(rand|randn|randint|random|random_sample|choice|uniform|"
-    r"shuffle|normal|permutation)\s*\("
+    r"(?:np|self\.np)\.random\.(rand|randn|randint|random|random_sample|choice|"
+    r"uniform|shuffle|normal|permutation)\s*\("
 )
 # A bare default_rng() is an unseeded private stream: reproducible only by luck.
 _UNSEEDED_SOURCE = re.compile(r"np\.random\.default_rng\(\s*\)")

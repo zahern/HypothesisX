@@ -661,7 +661,13 @@ class HHTSCompetingPrior:
         """Sample each case and emit McFadden corrections from the actual q."""
         if int(sample_size) < 2:
             raise ValueError("sample_size must be at least two")
-        generator = rng or np.random.default_rng()
+        if rng is None:
+            # A private unseeded stream made the sample impossible to replay.
+            raise ValueError(
+                "sample_choice_sets needs an explicit random source: pass "
+                "rng=<numpy Generator>, e.g. np.random.default_rng(seed)"
+            )
+        generator = rng
         rows = []
         for _, observation in observations.iterrows():
             chosen = observation[chosen_col]
