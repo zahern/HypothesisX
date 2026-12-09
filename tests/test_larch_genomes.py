@@ -13,6 +13,15 @@ pytest.importorskip("larch")
 from SearchLibrium.larch_models import LarchMNL, LarchMixedLogit
 
 
+def test_observed_shares_follow_alternative_labels_when_rows_are_shuffled():
+    model = LarchMNL().setup(
+        X=np.array([[1.0], [2.0], [3.0], [4.0]]),
+        y=np.array([1, 1, 0, 0]), varnames=["x"],
+        ids=np.array([10, 20, 10, 20]), alts=np.array(["b", "b", "a", "a"]),
+    )
+    np.testing.assert_allclose(model.obs_prob, [0.0, 1.0])
+
+
 def test_larch_mnl_accepts_genome_labels_and_isvars():
     rng = np.random.default_rng(0)
     n, j = 40, 3

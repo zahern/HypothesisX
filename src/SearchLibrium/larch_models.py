@@ -230,6 +230,8 @@ def _require_larch():
         raise ImportError(
             "Larch estimators need the 'larch' package "
             "(pip install 'SearchLibrium[larch]').") from e
+    from .larch_compat import _check_larch_version
+    _check_larch_version(lx)
     return lx, P, LX
 
 
@@ -360,13 +362,13 @@ class _LarchBase(DiscreteChoiceModel):
         self._ca_frame = frame
         self.Xnames = list(varnames)
         self.ordered_varnames = list(varnames)
-        # Observed shares for downstream plots / diagnostics.
-        try:
-            J = len(self.alt_codes)
-            self.obs_prob = np.asarray(frame[_CHOICE_COL]).reshape(-1, J).mean(axis=0)
-        except Exception:
-            self.obs_prob = np.array([])
         self.sample_size = int(len(np.unique(self.ids)))
+        # Observed shares for downstream plots / diagnostics.
+        self.obs_prob = (
+            frame.groupby("_sl_alt")[_CHOICE_COL].sum()
+            .reindex(self.alt_codes, fill_value=0).to_numpy() / self.sample_size
+            if self.sample_size else np.array([])
+        )
         return self
     # }
 

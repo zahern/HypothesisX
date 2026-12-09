@@ -91,9 +91,11 @@ jax = [
     "jaxopt>=0.8.5",
 ]
 larch = [
-    "larch>=6",
+    "larch>=6.0,<6.1",
     "sharrow",
     "xarray",
+    # Larch 6.0's JAX optimizer imports its IPython dashboard even in scripts.
+    "ipython>=8.30",
 ]
 skims = [
     "openmatrix",
