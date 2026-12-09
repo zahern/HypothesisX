@@ -7,8 +7,13 @@ name: Auto version bump
 # pushes the commit + a vX.Y.Z tag, then dispatches publish.yml for that tag.
 #
 # Guard: if the HEAD commit message already starts with "[skip ci]"
-# (i.e. this workflow triggered itself) the job exits immediately to prevent
-# an infinite loop.
+# (i.e. this workflow triggered itself) the bump job exits immediately to
+# prevent an infinite loop.
+#
+# Heal job: a bump commit can land on main and then lose its tag step (see
+# run 48235089238). That version would never be tagged or published. The
+# "heal" job runs on every push, after the bump job, and tags and publishes
+# any bump commit on main that has no tag yet.
 
 on:
   push:
@@ -189,3 +194,135 @@ jobs:
           done
           echo "::error::could not dispatch publish.yml for v${NEW}"
           exit 1
+
+  # ── Heal: tag and publish bump commits that have no tag ──────────────────
+  # A bump commit can reach main and then lose its tag step, for example on a
+  # server-side pack error. That version is then never tagged or published.
+  # This job runs on every push to main and repairs such commits, so a failed
+  # run heals on the next push.
+  heal:
+    name: Tag and publish untagged bump commits
+    needs: bump
+    # always(): also run when the bump job failed or was skipped. The run that
+    # the bump commit itself starts skips "bump" and runs this job, which is
+    # the fastest way to heal a failed tag step.
+    if: always()
+    runs-on: ubuntu-latest
+    # One heal job at a time, so two pushes cannot tag or dispatch twice.
+    concurrency:
+      group: heal-untagged-bumps
+      cancel-in-progress: false
+    permissions:
+      contents: write    # create the missing tag
+      actions: write     # dispatch publish.yml
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GH_PAT || github.token }}
+
+      - name: Tag and publish untagged bump commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REPO="${GITHUB_REPOSITORY}"
+          if ! git fetch --tags --force origin main; then
+            echo "::error::could not fetch main"
+            exit 1
+          fi
+          BASE=$(git rev-parse --verify FETCH_HEAD)
+          echo "Checking bump commits on main (${BASE})"
+
+          # Bump commits, oldest first, so versions publish in order.
+          COMMITS=$(git log "${BASE}" --format='%H %s' \
+            | grep -E '^[0-9a-f]{40} \[skip ci\] Bump version [0-9]+\.[0-9]+\.[0-9]+ -> [0-9]+\.[0-9]+\.[0-9]+$' \
+            | tac || true)
+
+          if [ -z "${COMMITS}" ]; then
+            echo "No bump commits on main; nothing to heal"
+            exit 0
+          fi
+
+          # Tag the commit, verify the tag on the remote, then dispatch publish.
+          tag_and_publish() {
+            SHA="$1"
+            TAG="$2"
+            PUSHED=""
+
+            for attempt in 1 2 3 4 5; do
+              git tag -f "${TAG}" "${SHA}"
+              if git push origin "${TAG}" --force; then
+                PUSHED="git push"
+                break
+              fi
+              echo "git push of ${TAG} failed (attempt ${attempt}); trying the API"
+              if gh api --method POST "repos/${REPO}/git/refs" \
+                   -f ref="refs/tags/${TAG}" -f sha="${SHA}" >/dev/null 2>&1; then
+                PUSHED="API create"
+                break
+              fi
+              if gh api --method PATCH "repos/${REPO}/git/refs/tags/${TAG}" \
+                   -f sha="${SHA}" -F force=true >/dev/null 2>&1; then
+                PUSHED="API update"
+                break
+              fi
+              sleep $((attempt * 5))
+            done
+
+            if [ -z "${PUSHED}" ]; then
+              echo "::error::could not push or create ${TAG} after 5 attempts"
+              return 1
+            fi
+
+            REMOTE=$(git ls-remote --tags origin "refs/tags/${TAG}" | awk '{print $1}')
+            if [ "${REMOTE}" != "${SHA}" ]; then
+              echo "::error::${TAG} is not at ${SHA} on the remote (found '${REMOTE}')"
+              return 1
+            fi
+            echo "${TAG} is at ${SHA} on the remote (${PUSHED})"
+
+            for attempt in 1 2 3; do
+              if gh workflow run publish.yml --ref "${TAG}" --repo "${REPO}"; then
+                echo "Dispatched publish.yml for ${TAG}"
+                return 0
+              fi
+              echo "dispatch failed (attempt ${attempt}); retrying"
+              sleep $((attempt * 5))
+            done
+            echo "::error::could not dispatch publish.yml for ${TAG}"
+            return 1
+          }
+
+          HEALED=0
+          FAILED=0
+          while read -r SHA SUBJECT; do
+            [ -z "${SHA}" ] && continue
+            NEW=$(printf '%s' "${SUBJECT}" | sed -E 's/.* -> //')
+            TAG="v${NEW}"
+
+            # The commit message and the committed version file must agree.
+            FILE_VERSION=$(git show "${SHA}:src/SearchLibrium/version.txt" 2>/dev/null | tr -d '[:space:]')
+            if [ "${FILE_VERSION}" != "${NEW}" ]; then
+              echo "::warning::${SHA} says ${NEW} but version.txt says '${FILE_VERSION}'; skipping"
+              continue
+            fi
+
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "${TAG} already has a tag; nothing to heal"
+              continue
+            fi
+
+            echo "Healing ${TAG} at ${SHA}"
+            if tag_and_publish "${SHA}" "${TAG}"; then
+              HEALED=$((HEALED + 1))
+            else
+              FAILED=$((FAILED + 1))
+            fi
+          done <<< "${COMMITS}"
+
+          echo "Healed ${HEALED} release(s); ${FAILED} failed"
+          if [ "${FAILED}" -gt 0 ]; then
+            exit 1
+          fi
