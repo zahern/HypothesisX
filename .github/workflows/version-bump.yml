@@ -89,8 +89,14 @@ jobs:
           echo "new_version=$NEW" >> "$GITHUB_OUTPUT"
           echo "Bumping $OLD → $NEW"
 
-      # ── 6. Commit, tag, push ───────────────────────────────────────────────
-      - name: Commit and tag
+      # ── 6. Commit and push the bump to main ────────────────────────────────
+      #    The tag is made in step 7, on purpose. Run 48235089238 pushed main
+      #    and the tag in one step and lost a race with the server's object
+      #    store: "remote: fatal: unable to rename temporary '*.pack' file",
+      #    then "! [remote rejected] v0.0.307 -> v0.0.307 (missing necessary
+      #    objects)". The commit landed, the tag did not, and nothing published.
+      - name: Commit and push version bump
+        id: commit
         run: |
           OLD="${{ steps.current.outputs.version }}"
           NEW="${{ steps.bump.outputs.new_version }}"
@@ -98,11 +104,69 @@ jobs:
           git add pyproject.toml src/SearchLibrium/version.txt
           git commit -m "[skip ci] Bump version ${OLD} -> ${NEW}"
 
-          # Force-overwrite tag in case a previous run created it but failed to push
-          git tag -f "v${NEW}"
-          git push origin main
-          # --force so a stale remote tag from a failed previous run is replaced
-          git push origin "v${NEW}" --force
+          # Retry: the same transient pack error can hit the branch push.
+          for attempt in 1 2 3 4 5; do
+            if git push origin main; then
+              break
+            fi
+            echo "push of main failed (attempt ${attempt}); retrying"
+            if [ "${attempt}" = "5" ]; then
+              echo "::error::could not push the version bump to main after 5 attempts"
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # ── 7. Tag the bump commit ─────────────────────────────────────────────
+      #    Two ways, both retried: (a) git push of the tag, (b) the REST API
+      #    creating the ref. The API path uploads no pack, because the commit
+      #    already lives on the server after step 6, so it survives the pack
+      #    error above. The tag is verified before the publish is dispatched.
+      - name: Create and push tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NEW="${{ steps.bump.outputs.new_version }}"
+          TAG="v${NEW}"
+          SHA="${{ steps.commit.outputs.sha }}"
+          PUSHED=""
+
+          for attempt in 1 2 3 4 5; do
+            git tag -f "${TAG}" "${SHA}"
+            if git push origin "${TAG}" --force; then
+              PUSHED="git push"
+              break
+            fi
+            echo "git push of ${TAG} failed (attempt ${attempt}); trying the API"
+
+            if gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+                 -f ref="refs/tags/${TAG}" -f sha="${SHA}" >/dev/null 2>&1; then
+              PUSHED="API create"
+              break
+            fi
+            # The tag may already exist on the remote from an earlier attempt.
+            if gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
+                 -f sha="${SHA}" -F force=true >/dev/null 2>&1; then
+              PUSHED="API update"
+              break
+            fi
+            sleep $((attempt * 5))
+          done
+
+          if [ -z "${PUSHED}" ]; then
+            echo "::error::could not push or create ${TAG} after 5 attempts"
+            exit 1
+          fi
+          echo "${TAG} created with ${PUSHED}"
+
+          # Verify on the remote before publish.yml is dispatched.
+          REMOTE=$(git ls-remote --tags origin "refs/tags/${TAG}" | awk '{print $1}')
+          if [ "${REMOTE}" != "${SHA}" ]; then
+            echo "::error::${TAG} is not at ${SHA} on the remote (found '${REMOTE}')"
+            exit 1
+          fi
+          echo "${TAG} is at ${SHA} on the remote"
 
       # A tag pushed with the repository GITHUB_TOKEN does not start another
       # workflow. Dispatch publish.yml explicitly so a version bump always
@@ -115,5 +179,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           NEW="${{ steps.bump.outputs.new_version }}"
-          gh workflow run publish.yml --ref "v${NEW}" --repo "${{ github.repository }}"
-          echo "Dispatched publish.yml for v${NEW}"
+          for attempt in 1 2 3; do
+            if gh workflow run publish.yml --ref "v${NEW}" --repo "${{ github.repository }}"; then
+              echo "Dispatched publish.yml for v${NEW}"
+              exit 0
+            fi
+            echo "dispatch failed (attempt ${attempt}); retrying"
+            sleep $((attempt * 5))
+          done
+          echo "::error::could not dispatch publish.yml for v${NEW}"
+          exit 1
