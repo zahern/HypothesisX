@@ -100,6 +100,18 @@ def get_first_elements(arr: np.ndarray, n)->np.ndarray:
 def get_last_elements(arr: np.ndarray, n)->np.ndarray:
     return arr[-n:]
 
+# Ordered thresholds from an increment block, i.e. [tau_1 level, J-2 gaps]
+# The first entry is the level of tau_1 and stays free (it may be negative);
+# the later entries are gaps and are clipped at zero, so the thresholds come
+# out ordered. OrderedLogit spends its last J - 1 parameters this way, and the
+# ordinal measurement branch of hybrid_choice reuses this one implementation.
+def thresholds_from_increments(delta: np.ndarray, xp=np, transform: bool = True) -> np.ndarray:
+    delta = xp.asarray(delta, dtype=float)
+    if not transform:
+        return xp.cumsum(delta)
+    gaps = xp.concatenate((delta[:1], xp.maximum(delta[1:], 0.0)))
+    return xp.cumsum(gaps)
+
 # Replace last n elements of the array
 def set_last_elements(arr: np.ndarray, n, sub_arr: np.ndarray):
     arr[-n:] = sub_arr
@@ -257,10 +269,7 @@ class OrderedLogit():
     def get_thresholds(self, params: np.ndarray)->np.ndarray:
     # {
         delta = get_last_elements(params, self.J - 1)
-        if self.delta_transform:
-            delta[1:] = np.clip(delta[1:], a_min=0, a_max=None)
-        thresholds = np.cumsum(delta)
-        return thresholds
+        return thresholds_from_increments(delta, self.np, self.delta_transform)
     # }
 
     def set_thresholds(self, values: np.ndarray):

@@ -7,6 +7,8 @@ model* of one or more latent variables::
     structural:   eta_l = z_i' gamma_l + zeta_l,        zeta_l ~ N(0, 1)
     measurement:  I_im = alpha_lm + lambda_lm * eta_l + nu_im,
                   nu_im ~ N(0, sigma_lm^2)          (m indexes indicators)
+    ordinal:      I_im = k  iff  tau_m,k-1 < lambda_lm * eta_l + eps_im <= tau_m,k
+                  eps_im ~ standard logistic or N(0, 1)
     utility:      U_ij = x_ij' theta + beta_lj * eta_il + ASC_j + e_ij
 
 so attitudes/perceptions that are only observed through a battery of
@@ -28,6 +30,14 @@ Identification follows the usual ICLV normalisation:
   alternative (``beta_lj``).  A single generic loading would shift every
   alternative equally and cancel in the logit.
 
+Indicators are Gaussian by default.  An indicator listed in a latent
+variable's ``ordinal`` mapping is measured as an ordered category instead: its
+item location is carried by the thresholds ``tau`` (there is no free
+intercept, because only ``tau - alpha`` is identified), and the error scale is
+fixed at one, so ``lambda`` is identified against ``Var(zeta) = 1``.  The
+threshold rule is shared with :class:`SearchLibrium.ordered_logit.OrderedLogit`
+through :func:`ordered_logit.thresholds_from_increments`.
+
 The class implements the standard :class:`DiscreteChoiceModel`
 ``setup()`` / ``fit()`` contract, so :class:`SearchLibrium.search.Search`
 can fit it exactly like the native logit estimators and score it with
@@ -48,12 +58,64 @@ import numpy as np
 
 try:  # package import
     from ._choice_model import DiscreteChoiceModel
+    from .ordered_logit import thresholds_from_increments
 except ImportError:  # pragma: no cover - flat import
     from _choice_model import DiscreteChoiceModel
+    from ordered_logit import thresholds_from_increments
 
 logger = logging.getLogger(__name__)
 
 _LOG_2PI = math.log(2.0 * math.pi)
+# Floor for an observed-category probability before the log, as in
+# ``OrderedLogit.get_loglike_obs``.
+_MIN_PROB = 1e-12
+
+
+# ----------------------------------------------------------------------
+# ordinal measurement kernel
+# ----------------------------------------------------------------------
+def _cdf(x, distr, xp):
+    """Standard-logistic or standard-normal cdf, under numpy and jax."""
+    if distr == "logit":
+        # 0.5 * (1 + tanh(x / 2)) is the logistic cdf without overflow and
+        # is the same expression under numpy and jax.
+        return 0.5 * (1.0 + xp.tanh(0.5 * x))
+    if xp is np:
+        from scipy.special import ndtr
+        return ndtr(x)
+    from jax.scipy.stats import norm as _jnorm  # pragma: no cover - jax path
+    return _jnorm.cdf(x)
+
+
+def _ordinal_prob(eta, thresholds, distr, xp):
+    """P(I = k | eta) for k = 0..J-1, shape ``eta.shape + (J,)``.
+
+    ``eta`` is the latent predictor ``lambda * eta_n`` and ``thresholds`` are
+    the ``J - 1`` cut points, so category ``k`` covers
+    ``(tau[k-1], tau[k]]``.
+    """
+    cut = xp.concatenate((xp.array([-xp.inf]), thresholds, xp.array([xp.inf])))
+    z = eta[..., None]
+    return _cdf(cut[1:] - z, distr, xp) - _cdf(cut[:-1] - z, distr, xp)
+
+
+def ordinal_probabilities(eta, thresholds, distr="logit"):
+    """Category probabilities of an ordinal measurement item (numpy).
+
+    ``thresholds`` holds the ``J - 1`` ordered cut points and ``eta`` the
+    latent predictor.  The result has shape ``eta.shape + (J,)`` and sums to
+    one over the last axis.  Use it to check the likelihood against a hand
+    calculation, and for the ordered adoption items of the MaaS model.
+    """
+    eta = np.asarray(eta, dtype=float)
+    thresholds = np.asarray(thresholds, dtype=float).ravel()
+    if thresholds.size < 1:
+        raise ValueError("an ordinal item needs at least one threshold")
+    if np.any(np.diff(thresholds) <= 0):
+        raise ValueError(f"thresholds must increase, got {thresholds.tolist()}")
+    if distr not in ("logit", "probit"):
+        raise ValueError(f"distr must be 'logit' or 'probit', got {distr!r}")
+    return _ordinal_prob(eta, thresholds, distr, np)
 
 
 # ----------------------------------------------------------------------
@@ -87,9 +149,20 @@ def _hybrid_components(params, blocks, layout, xp):
             gamma = xp.zeros((n,))
         eta = gamma[:, None] + blocks['zeta'][None, :, li]   # (n, r)
         etas.append(eta)
+        alpha_pos = lv['alpha_pos']
+        logsigma_pos = lv['logsigma_pos']
+        ord_items = lv['ordinal_items']
         for mi, col in enumerate(lv['indicators']):
-            mu = params[lv['alpha']][mi] + params[lv['lambda']][mi] * eta
-            sd = xp.exp(params[lv['logsigma']][mi])
+            if mi in ord_items:
+                tau = thresholds_from_increments(params[ord_items[mi]], xp)
+                p = _ordinal_prob(params[lv['lambda']][mi] * eta, tau,
+                                  lv['distr'], xp)                # (n, r, J)
+                obs = blocks['ind'][:, col].astype(xp.int32)[:, None, None]
+                p = xp.take_along_axis(p, obs, axis=2)[:, :, 0]    # (n, r)
+                log_meas = log_meas + xp.log(xp.maximum(p, _MIN_PROB))
+                continue
+            mu = params[lv['alpha']][alpha_pos[mi]] + params[lv['lambda']][mi] * eta
+            sd = xp.exp(params[lv['logsigma']][logsigma_pos[mi]])
             resid = (blocks['ind'][:, col][:, None] - mu) / sd
             log_meas = (log_meas - 0.5 * resid * resid
                         - xp.log(sd) - 0.5 * _LOG_2PI)
@@ -167,7 +240,12 @@ class HybridChoiceModel(DiscreteChoiceModel):
             the utility through one coefficient per non-base alternative.
         latent_spec
             ``{lv_name: {"indicators": [...], "structural": [...]}}``.  The
-            indicator and structural columns are read from ``case_frame``.
+            indicator and structural columns are read from ``case_frame``, a
+            DataFrame or a ``{column: values}`` mapping.
+            Add ``"ordinal": {indicator: n_categories}`` to measure an
+            indicator as an ordered category instead of a Gaussian one;
+            codes must be the integers ``0 .. n_categories - 1``.  Optional
+            ``"distr": "logit"`` (default) or ``"probit"`` sets its link.
         choice_lvs
             Latent variables that enter the utility (default: all of them).
         case_ids, case_frame
@@ -251,16 +329,34 @@ class HybridChoiceModel(DiscreteChoiceModel):
                                          ind_names + z_names, case_codes)
         self.indicator_names = ind_names
         self.structural_names = z_names
-        self.latent_spec = {
-            str(lv): {
-                "indicators": [str(i) for i in (spec.get("indicators") or [])],
-                "structural": [str(z) for z in (spec.get("structural") or [])],
-            }
-            for lv, spec in latent_spec.items()
-        }
-        for lv, spec in self.latent_spec.items():
-            if not spec["indicators"]:
+        self.latent_spec = {}
+        for lv, spec in latent_spec.items():
+            inds = [str(i) for i in (spec.get("indicators") or [])]
+            if not inds:
                 raise ValueError(f"latent variable {lv!r} has no indicator")
+            ordinal = {str(k): int(v)
+                       for k, v in (spec.get("ordinal") or {}).items()}
+            unknown = [k for k in ordinal if k not in inds]
+            if unknown:
+                raise ValueError(
+                    f"ordinal indicator(s) {unknown} of latent variable "
+                    f"{lv!r} are not in its indicator list {inds}")
+            for name, n_cat in ordinal.items():
+                if n_cat < 2:
+                    raise ValueError(
+                        f"ordinal indicator {name!r} needs at least 2 "
+                        f"categories, got {n_cat}")
+            distr = str(spec.get("distr", "logit")).lower()
+            if distr not in ("logit", "probit"):
+                raise ValueError(
+                    f"latent variable {lv!r}: distr must be 'logit' or "
+                    f"'probit', got {distr!r}")
+            self.latent_spec[str(lv)] = {
+                "indicators": inds,
+                "structural": [str(z) for z in (spec.get("structural") or [])],
+                "ordinal": ordinal,
+                "distr": distr,
+            }
 
         lv_names = list(self.latent_spec)
         if choice_lvs is None:
@@ -281,6 +377,26 @@ class HybridChoiceModel(DiscreteChoiceModel):
                 [case_values[name] for name in z_names]).astype(float)
         else:
             self.Z = np.zeros((N, 0))
+
+        # Ordinal items index their category, so they must arrive as the
+        # integers 0..J-1. A 1-based Likert code (the raw survey layout) would
+        # silently read the next category up.
+        for lv, spec in self.latent_spec.items():
+            for name, n_cat in spec["ordinal"].items():
+                vals = self.ind[:, ind_names.index(name)]
+                if not np.all(np.isfinite(vals)):
+                    raise ValueError(
+                        f"ordinal indicator {name!r} has missing or "
+                        f"non-finite values")
+                if np.any(vals != np.round(vals)):
+                    raise ValueError(
+                        f"ordinal indicator {name!r} must hold integer "
+                        f"categories, got non-integer values")
+                if vals.size and (vals.min() < 0 or vals.max() > n_cat - 1):
+                    raise ValueError(
+                        f"ordinal indicator {name!r} must be coded "
+                        f"0..{n_cat - 1}; got {vals.min():.0f}.."
+                        f"{vals.max():.0f}")
 
         # --- utility design ------------------------------------------
         util, design_names = self._utility_design(X, varnames, case_idx,
@@ -406,6 +522,20 @@ class HybridChoiceModel(DiscreteChoiceModel):
         util[case_idx, alt_inv, :] = design
         return util, names
 
+    def _ordinal_start(self, vals, n_cat, distr):
+        """Starting increments for one ordinal item, from its marginal."""
+        from scipy import stats as _stats
+
+        counts = np.bincount(np.asarray(vals, dtype=int), minlength=n_cat)
+        cum = np.cumsum(counts.astype(float))[:-1] / max(float(counts.sum()), 1)
+        cum = np.clip(cum, 0.02, 0.98)
+        quantile = _stats.norm.ppf if distr == "probit" else _stats.logistic.ppf
+        tau = np.asarray(quantile(cum), dtype=float)
+        inc = np.zeros(n_cat - 1)
+        inc[0] = tau[0]
+        inc[1:] = np.maximum(np.diff(tau), 0.05)
+        return inc
+
     def _make_draws(self, n_lv):
         """Antithetic standard-normal draws, shape (n_draws, n_lv)."""
         r = max(4, int(self.n_draws))
@@ -429,18 +559,27 @@ class HybridChoiceModel(DiscreteChoiceModel):
 
         for lv in lv_names:
             spec = self.latent_spec[lv]
+            ordinal = spec["ordinal"]
             zcols = [z_names.index(z) for z in spec["structural"]]
-            entry = {"name": lv, "z": tuple(zcols)}
+            entry = {"name": lv, "z": tuple(zcols), "distr": spec["distr"]}
             start, stop = len(names), len(names) + len(zcols)
             for z in spec["structural"]:
                 push(f"gamma_{lv}_{z}", 0.0)
             entry["gamma"] = slice(start, stop)
 
+            # Gaussian items keep a free intercept and error scale. Ordinal
+            # items get neither: tau carries the item location and the error
+            # scale is one, so lambda is identified against Var(zeta) = 1.
+            # alpha_pos/logsigma_pos map an indicator index to its slot in the
+            # compact Gaussian block; ordinal items have no slot.
             start = len(names)
-            for ind in spec["indicators"]:
-                col = ind_pos[ind]
-                vals = self.ind[:, col]
-                push(f"alpha_{lv}_{ind}", float(np.mean(vals)))
+            entry["alpha_pos"] = {}
+            for mi, ind in enumerate(spec["indicators"]):
+                if ind in ordinal:
+                    continue
+                entry["alpha_pos"][mi] = len(names) - start
+                push(f"alpha_{lv}_{ind}",
+                     float(np.mean(self.ind[:, ind_pos[ind]])))
             entry["alpha"] = slice(start, len(names))
 
             start = len(names)
@@ -449,14 +588,33 @@ class HybridChoiceModel(DiscreteChoiceModel):
             entry["lambda"] = slice(start, len(names))
 
             start = len(names)
-            for ind in spec["indicators"]:
-                col = ind_pos[ind]
-                sd = float(np.std(self.ind[:, col]))
+            entry["logsigma_pos"] = {}
+            for mi, ind in enumerate(spec["indicators"]):
+                if ind in ordinal:
+                    continue
+                entry["logsigma_pos"][mi] = len(names) - start
+                sd = float(np.std(self.ind[:, ind_pos[ind]]))
                 if not np.isfinite(sd) or sd <= 0:
                     sd = 1.0
                 push(f"sigma_{lv}_{ind}", math.log(max(0.5 * sd, 1e-3)),
                      (-6.0, 6.0))
             entry["logsigma"] = slice(start, len(names))
+
+            entry["ordinal_items"] = {}
+            for mi, ind in enumerate(spec["indicators"]):
+                n_cat = ordinal.get(ind)
+                if n_cat is None:
+                    continue
+                inc = self._ordinal_start(self.ind[:, ind_pos[ind]], n_cat,
+                                          spec["distr"])
+                start = len(names)
+                for k in range(n_cat - 1):
+                    # First increment is the level of tau_1 (free); the later
+                    # ones are gaps and cannot be negative.
+                    push(f"tau_{lv}_{ind}_{k + 1}", float(inc[k]),
+                         (None, None) if k == 0 else (1e-6, None))
+                entry["ordinal_items"][mi] = slice(start, len(names))
+
             entry["indicators"] = tuple(ind_pos[i] for i in spec["indicators"])
             layout["lvs"].append(entry)
 
