@@ -35,11 +35,13 @@ __all__ = [
     "ITEM_COLUMNS",
     "LIKERT_SCALES",
     "RoutingReport",
+    "as_code",
     "audit_survey",
     "assert_routing",
     "bundle_matrix",
     "bundle_summary",
     "category_of",
+    "check_routing",
     "check_scale_direction",
     "item_counts",
     "load_qut23501",
@@ -99,13 +101,16 @@ _SERVICE.update(_CREDIT_SERVICE)
 _SERVICE.update(_ACCESS_SERVICE)
 _SERVICE.update(_ADDON_SERVICE)
 
-_CATEGORY = dict(_SERVICE)
-for _code in _PT_SERVICE:
-    _CATEGORY[_code] = "pt"
-for _code in _CREDIT_SERVICE:
-    _CATEGORY[_code] = "credit"
-for _code in _ACCESS_SERVICE:
-    _CATEGORY[_code] = "car_access"
+#: Menu category of every code: ``pt``, ``credit``, ``car_access`` or ``addon``.
+_CATEGORY = {}
+for _levels, _category in (
+    (_PT_SERVICE, "pt"),
+    (_CREDIT_SERVICE, "credit"),
+    (_ACCESS_SERVICE, "car_access"),
+    (_ADDON_SERVICE, "addon"),
+):
+    for _code in _levels:
+        _CATEGORY[_code] = _category
 
 #: Option labels in code order (1 = most positive) for every Likert family.
 IMPORTANCE_SCALE = (
@@ -163,6 +168,15 @@ def _normalise(text):
     return " ".join(str(text).replace("\u200b", "").split())
 
 
+def _missing(value):
+    """Whether a cell holds no value: ``None``, ``NaN`` or a blank string."""
+    if value is None:
+        return True
+    if isinstance(value, (float, np.floating)):
+        return bool(np.isnan(value))
+    return str(value).strip() == ""
+
+
 def parse_price(text):
     """Return the stated price of an option label, or ``None``.
 
@@ -170,9 +184,7 @@ def parse_price(text):
     stated price return ``None``; they are treated as zero incremental cost
     but are not silently recorded as priced.
     """
-    if text is None:
-        return None
-    if isinstance(text, float) and np.isnan(text):
+    if _missing(text):
         return None
     match = _PRICE.search(str(text))
     return float(match.group(1)) if match else None
@@ -180,13 +192,9 @@ def parse_price(text):
 
 def as_code(value):
     """Return an option code as an int, or ``None`` for a blank cell."""
-    if value is None:
-        return None
-    if isinstance(value, float) and np.isnan(value):
+    if _missing(value):
         return None
     text = str(value).strip()
-    if not text:
-        return None
     try:
         return int(float(text))
     except ValueError:
@@ -276,6 +284,15 @@ def option_catalog(codes, labels, columns=D2_COLUMNS):
                 % (code, len(seen), sorted(seen))
             )
 
+    out_columns = [
+        "code",
+        "label",
+        "price",
+        "price_stated",
+        "category",
+        "service",
+        "n_chosen",
+    ]
     records = []
     for code in sorted(texts):
         label = next(iter(texts[code]))
@@ -291,21 +308,9 @@ def option_catalog(codes, labels, columns=D2_COLUMNS):
                 "n_chosen": n_chosen[code],
             }
         )
-    catalog = pd.DataFrame.from_records(records)
-    if not catalog.empty:
-        catalog["price_stated"] = catalog["price_stated"].astype(bool)
-    if catalog.empty:
-        catalog = pd.DataFrame(
-            columns=[
-                "code",
-                "label",
-                "price",
-                "price_stated",
-                "category",
-                "service",
-                "n_chosen",
-            ]
-        )
+    # ``columns`` keeps the schema of an empty catalogue usable by callers.
+    catalog = pd.DataFrame.from_records(records, columns=out_columns)
+    catalog["price_stated"] = catalog["price_stated"].astype(bool)
     return catalog.set_index("code")
 
 
@@ -333,11 +338,7 @@ def item_counts(codes, columns=D2_COLUMNS):
 
 def _stated_price(price):
     """Return a price as a float, or ``None`` when the item has no price."""
-    if price is None:
-        return None
-    if isinstance(price, float) and np.isnan(price):
-        return None
-    return float(price)
+    return None if _missing(price) else float(price)
 
 
 def bundle_summary(codes, catalog=None, labels=None, columns=D2_COLUMNS):
@@ -378,12 +379,11 @@ def bundle_summary(codes, catalog=None, labels=None, columns=D2_COLUMNS):
                 raise KeyError("Option code %d is not in the catalogue" % code)
             service = service_of(code)
             price = _stated_price(catalog.at[code, "price"])
-            if service not in by_service:
-                by_service[service] = price
-                continue
-            kept = by_service[service]
+            kept = by_service.get(service)
             if price is not None and (kept is None or price > kept):
                 by_service[service] = price
+            else:
+                by_service.setdefault(service, None)
         prices.append(float(sum(p for p in by_service.values() if p is not None)))
         n_items.append(len(chosen))
         n_unpriced.append(sum(1 for p in by_service.values() if p is None))
