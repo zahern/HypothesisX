@@ -12,6 +12,8 @@ from dataclasses import replace
 from SearchLibrium.hybrid_choice import latent_layout, latent_measurement
 from SearchLibrium.maas_dynamics import DynamicsRates, simulate
 from SearchLibrium.maas_hybrid import MaaSData
+from SearchLibrium.maas_recovery import (align_signs, fit_measurement,
+                                         measurement_problem, recovery_summary)
 from SearchLibrium.maas_scenarios import RATE_RESPONSE, rate_sensitivity
 from SearchLibrium.maas_search import (MaaSProblem, _central_gradient, _draws,
                                        compare_families)
@@ -152,3 +154,52 @@ def test_a_higher_price_lowers_the_subscription_state():
 
     assert np.mean(dear["quality"]) > np.mean(cheap["quality"])
     assert np.mean(dear["subscription"]) < np.mean(cheap["subscription"])
+
+
+def _recovery(n_latents, n=1200, starts=4):
+    """Generate one known parameter set and refit it from every start."""
+    problem = measurement_problem(n=n, n_latents=n_latents, seed=0)
+    fit = fit_measurement(problem, starts=starts, n_draws=400, seed=0)
+    return problem, fit, recovery_summary(fit, problem)
+
+
+def test_recovery_returns_one_latent_parameters_and_scores():
+    """A 1-latent block is refitted from four starts and comes back."""
+    problem, fit, summary = _recovery(1)
+
+    assert int(fit["converged"].sum()) == len(fit)
+    # The starts are different, so one point for all of them means one mode.
+    assert fit["loglik"].max() - fit["loglik"].min() < 1e-2
+    assert summary["max_error"] < 0.15, summary["max_error"]
+    # The estimate explains the data at least as well as the truth does.
+    assert summary["best_loglik"] >= summary["truth_loglik"] - 1e-6
+    # The posterior scores carry information that the prior mean does not.
+    assert summary["posterior_corr"][0] > 0.6
+    assert summary["posterior_rmse"][0] < 0.85 * summary["prior_rmse"][0]
+
+
+def test_recovery_returns_two_latent_parameters_and_scores():
+    """Two latent variables, 26 parameters, refitted from four starts."""
+    problem, fit, summary = _recovery(2)
+
+    assert int(fit["converged"].sum()) == len(fit)
+    assert fit["loglik"].max() - fit["loglik"].min() < 1e-2
+    assert summary["max_error"] < 0.25, summary["max_error"]
+    assert summary["best_loglik"] >= summary["truth_loglik"] - 1e-6
+    assert (summary["posterior_corr"] > 0.55).all(), summary["posterior_corr"]
+    assert (summary["posterior_rmse"]
+            < 0.85 * summary["prior_rmse"]).all()
+
+
+def test_a_mirror_fit_is_aligned_to_the_truth():
+    """The normal prior leaves the sign of a loading free, and we align it."""
+    problem = measurement_problem(n=200, n_latents=1, seed=0)
+    lv = problem.layout[0]
+    mirrored = problem.params.copy()
+    mirrored[lv["gamma"]] *= -1.0
+    mirrored[lv["lambda"]] *= -1.0
+
+    aligned, flipped = align_signs(mirrored, problem)
+
+    assert flipped == [True]
+    np.testing.assert_allclose(aligned, problem.params)
