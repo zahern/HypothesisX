@@ -10,13 +10,15 @@ import pytest
 from dataclasses import replace
 
 from SearchLibrium.hybrid_choice import latent_layout, latent_measurement
-from SearchLibrium.maas_dynamics import DynamicsRates, simulate
-from SearchLibrium.maas_hybrid import MaaSData
+from SearchLibrium.maas_dynamics import (STATE_NAMES, DynamicsRates,
+                                        quality_target, simulate, transition)
+from SearchLibrium.maas_hybrid import MaaSData, state_path_draws
 from SearchLibrium.maas_recovery import (align_signs, fit_measurement,
                                          measurement_problem, recovery_summary)
 from SearchLibrium.maas_scenarios import RATE_RESPONSE, rate_sensitivity
-from SearchLibrium.maas_search import (MaaSProblem, _central_gradient, _draws,
-                                       compare_families)
+from SearchLibrium.maas_search import (FAMILY_SPECS, MaaSProblem,
+                                       _central_gradient, _draws, _layout,
+                                       _objective, compare_families)
 
 
 def _problem(n=40, seed=0):
@@ -203,3 +205,110 @@ def test_a_mirror_fit_is_aligned_to_the_truth():
 
     assert flipped == [True]
     np.testing.assert_allclose(aligned, problem.params)
+
+
+def _jacobian(rates, point, target, price):
+    """Central-difference Jacobian of one step in attitude, quality, usage."""
+    def step(values):
+        moved = transition(rates, attitude=values[0], quality=values[1],
+                           usage=values[2], subscription=0.0, price=price,
+                           target=target)
+        return np.array([moved.attitude[0], moved.quality[0],
+                         moved.usage[0]])
+
+    jac = np.empty((3, 3))
+    for k in range(3):
+        plus = np.array(point, dtype=float)
+        minus = np.array(point, dtype=float)
+        plus[k] += 1e-5
+        minus[k] -= 1e-5
+        jac[:, k] = (step(plus) - step(minus)) / 2e-5
+    return jac
+
+
+def test_a_long_path_stays_bounded_and_settles():
+    """5000 periods of a plain and an extreme bundle, every state in bound."""
+    rates = DynamicsRates()
+    target = float(quality_target(75.0, 1, rates)[0])
+    path = simulate(rates, 5000, price=75.0, addons=1)
+    states = path.states
+
+    assert states.shape == (5001, 1, len(STATE_NAMES))
+    assert np.all(np.isfinite(states))
+    assert float(states[..., :3].min()) >= 0.0
+    assert float(states[..., :3].max()) <= 1.0
+    assert float(states[..., 3].min()) >= 0.0
+    assert float(states[..., 3].max()) <= rates.usage_max
+    # The path settled: the last period moves nothing, and quality reached
+    # its target instead of drifting past it.
+    assert float(np.max(np.abs(states[-1] - states[-2]))) < 1e-9
+    assert abs(float(path.quality[-1, 0]) - target) < 1e-9
+    assert 0.02 < float(path.subscription_prob.min())
+    assert float(path.subscription_prob.max()) < 0.98
+    assert not bool(path.clipped.any())
+
+    # The extreme case saturates quality and the price term drives adoption
+    # to zero; the states still hold their bounds and stay finite.
+    dear = simulate(rates, 5000, price=1e6, addons=9)
+    assert np.all(np.isfinite(dear.states))
+    assert abs(float(dear.quality[-1, 0]) - 1.0) < 1e-9
+    assert abs(float(dear.attitude[-1, 0]) - 0.5 - 0.5 * rates.kappa_a
+               / rates.rho_a) < 1e-9
+    assert float(dear.subscription_prob.max()) < 1e-100
+
+
+def test_the_feedback_loop_has_no_growing_mode():
+    """The linearised loop has radius below one, so a shock cannot grow."""
+    rates = DynamicsRates()
+    target = 0.57
+    jac = _jacobian(rates, (0.5, target, 0.2), target, 75.0)
+    radius = float(np.max(np.abs(np.linalg.eigvals(jac))))
+
+    assert np.all(np.isfinite(jac))
+    assert radius < 1.0
+    # Every admissible rate puts 1 - rho on the diagonal and the feedback only
+    # enters off it, so no mode outlives the slowest stock.
+    assert radius <= 1.0 - min(rates.rho_a, rates.rho_q, rates.rho_u) + 1e-6
+
+    # A shock decays without a sign flip: the loop settles, it does not ring.
+    path = simulate(rates, 60, price=75.0, addons=1, attitude=0.8)
+    deviation = np.abs(path.attitude[:, 0] - path.attitude[-1, 0])
+    assert (np.diff(deviation[1:]) <= 1e-12).all()
+    assert float(deviation[-1]) < 1e-6
+
+
+def test_the_likelihood_gradient_stays_finite_over_a_long_horizon():
+    """A 50-period path enters the full kernel with a finite gradient."""
+    problem = _problem()
+    spec = FAMILY_SPECS["full"]
+    layout, names, x0, bounds = _layout(problem, spec)
+    point = x0.copy()
+    # The state enters a utility only through a loading, and every loading
+    # starts at zero, so a zero point would make the horizon invisible.
+    for block in ("item_delta", "adoption_delta", "interest_delta"):
+        point[layout[block]] = 0.1
+    draw = _draws(4, seed=0)
+    short = state_path_draws(DynamicsRates(), 2, price=problem.data.price,
+                             n_draws=draw.shape[0], seed=0)
+    long = state_path_draws(DynamicsRates(), 50, price=problem.data.price,
+                            n_draws=draw.shape[0], seed=0)
+    longer = state_path_draws(DynamicsRates(), 100, price=problem.data.price,
+                              n_draws=draw.shape[0], seed=0)
+
+    for path in (short, long, longer):
+        assert np.all(np.isfinite(path))
+        assert float(path[..., 3].max()) <= DynamicsRates().usage_max
+
+    def total(params, state=long):
+        return _objective(params, problem, layout, spec, state, draw, None)
+
+    value = total(point)
+    assert np.isfinite(value)
+    # The subscription state is drawn, so the end state moves a little with
+    # the horizon.  The value moves by well under a percent, and it does move:
+    # the states carry a non-zero loading, so a longer path is not ignored.
+    assert abs(total(point, longer) - value) < 1e-2 * abs(value)
+    assert abs(total(point, short) - value) > 1e-6 * abs(value)
+    grad = _central_gradient(total, point)
+    assert np.all(np.isfinite(grad))
+    assert float(np.max(np.abs(grad))) > 1e-6
