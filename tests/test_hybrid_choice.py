@@ -313,3 +313,73 @@ def test_ordinal_measurement_fits_ordered_thresholds():
     assert _coef(model, "lambda_att_lik") > 0.3
     assert np.isfinite(model.loglik) and np.isfinite(model.joint_loglik)
     assert np.isfinite(np.asarray(model.latent_scores["att"])).all()
+
+
+# --- Stage 4: latent indexing and coefficient labels ------------------
+def _two_latent_model(choice_lvs=None, n=120):
+    """Two constructs, each with two Gaussian indicators."""
+    X, y, ids, alts, case_frame, truth = _iclv_data(n=n)
+    rng = np.random.default_rng(3)
+    frame = dict(case_frame)
+    frame["i3"] = 0.4 + 1.1 * truth["z"] + 0.7 * rng.standard_normal(n)
+    frame["i4"] = -0.2 + 0.9 * truth["z"] + 0.5 * rng.standard_normal(n)
+    model = HybridChoiceModel(_jax=False)
+    model.setup(
+        X=X, y=y, varnames=["cost"], alts=alts, ids=ids,
+        latent_spec={"safety": {"indicators": ["i1", "i2"],
+                                "structural": ["z"]},
+                     "environment": {"indicators": ["i3", "i4"],
+                                     "structural": ["z"]}},
+        choice_lvs=choice_lvs, case_ids=np.unique(ids), case_frame=frame,
+        n_draws=32, draw_seed=0, maxiter=2)
+    return model
+
+
+def _labelled_terms(model):
+    """Yield ``(label, latent name, alternative)`` for each utility term."""
+    names = [str(n) for n in model.coeff_names]
+    beta = model._layout["beta"]
+    lvs = model._layout["lvs"]
+    for p, (li, a) in enumerate(model._layout["beta_terms"]):
+        yield names[beta.start + p], lvs[li]["name"], model.alts[a]
+
+
+def test_a_subset_of_latent_variables_gets_its_own_labels():
+    """One construct of two in utility: the subset used to raise IndexError."""
+    model = _two_latent_model(choice_lvs=["environment"])
+    labelled = list(_labelled_terms(model))
+
+    assert labelled, "the subset construct must enter the utility"
+    for name, lv, alt in labelled:
+        assert lv == "environment"
+        assert name == "beta_environment_%s" % alt
+    assert not any(name.startswith("beta_safety") for name, _, _ in labelled)
+
+
+def test_a_reversed_choice_lvs_keeps_each_label_on_its_own_term():
+    """The labels used to come from the subset, not the full latent list."""
+    model = _two_latent_model(choice_lvs=["environment", "safety"])
+    labelled = list(_labelled_terms(model))
+
+    assert {lv for _, lv, _ in labelled} == {"safety", "environment"}
+    for name, lv, alt in labelled:
+        assert name == "beta_%s_%s" % (lv, alt)
+
+
+def test_a_subset_latent_variable_enters_its_own_utility():
+    """The parameter labelled environment multiplies the environment draw."""
+    model = _two_latent_model(choice_lvs=["environment"])
+    lvs = model._layout["lvs"]
+    terms = model._layout["beta_terms"]
+    x = np.zeros(len(model.coeff_names))
+    lv_pos = [lv["name"] for lv in lvs].index("environment")
+    car = model.alts.index("car")
+    x[model._layout["beta"].start + terms.index((lv_pos, car))] = 0.7
+
+    _, logp = _hybrid_components(x, model._blocks, model._layout, np)
+    # Every coefficient is zero, so eta is the unit draw of that construct.
+    eta = model._blocks["zeta"][None, :, lv_pos]
+    base = model.alts.index(model.base_alt)
+    difference = logp[:, car, :] - logp[:, base, :]
+    expected = np.broadcast_to(0.7 * eta, difference.shape)
+    np.testing.assert_allclose(difference, expected, atol=1e-10)

@@ -180,6 +180,15 @@ def _hybrid_components(params, blocks, layout, xp):
     return log_meas, logp
 
 
+def _check_parameters(params):
+    """Reject a parameter vector that is not finite, with a clear error."""
+    if not np.all(np.isfinite(params)):
+        bad = int(np.flatnonzero(~np.isfinite(params))[0])
+        raise ValueError(
+            "hybrid choice: parameter %d is not finite (%r)"
+            % (bad, float(params[bad])))
+
+
 def _hybrid_negloglik(params, blocks, layout, xp):
     log_meas, logp = _hybrid_components(params, blocks, layout, xp)
     logp_chosen = xp.sum(blocks['onehot'][:, :, None] * logp, axis=1)
@@ -206,6 +215,16 @@ class HybridChoiceModel(DiscreteChoiceModel):
       so estimates shift slightly with ``draw_seed`` and are not comparable
       across different draw counts.
     * No external benchmark comparison has been run against this estimator.
+
+    Identification
+    --------------
+    ``zeta`` is drawn as a unit standard normal, so ``Var(eta) = 1`` for every
+    construct and one strategy fixes the scale: no free disturbance variance
+    and no second fixed loading.  A Gaussian indicator keeps a free intercept
+    and a free error scale, and an ordered indicator keeps its thresholds and
+    a unit error scale, so both types are identified against that unit
+    variance.  A construct with one indicator is fitted but its loading is
+    weakly identified, so it is flagged at setup.
     """
 
     __status__ = "BETA"
@@ -220,6 +239,7 @@ class HybridChoiceModel(DiscreteChoiceModel):
         self._layout = None
         self._blocks = None
         self._jax_ok = False
+        self.gradient_engine = "numeric"
 
     # -- setup ---------------------------------------------------------
     def setup(self, X=None, y=None, varnames=None, alts=None, ids=None,
@@ -263,6 +283,12 @@ class HybridChoiceModel(DiscreteChoiceModel):
 
         X = np.asarray(X, dtype=float)
         y = np.asarray(y, dtype=float).ravel()
+        if not np.all(np.isfinite(y)):
+            raise ValueError("y must hold only finite values")
+        if y.size and not np.isin(y, (0.0, 1.0)).all():
+            raise ValueError(
+                "y must hold the chosen indicator as 0 (not chosen) or "
+                "1 (chosen), so one row per case is selected")
         varnames = [str(v) for v in (varnames or [])]
         if X.shape[0] != y.size:
             raise ValueError(f"X rows ({X.shape[0]}) != y size ({y.size})")
@@ -272,6 +298,8 @@ class HybridChoiceModel(DiscreteChoiceModel):
         ids = np.asarray(ids).ravel()
         if ids.size != y.size:
             raise ValueError("ids must have one entry per long-format row")
+        if ids.dtype.kind in "fc" and not np.all(np.isfinite(ids)):
+            raise ValueError("case ids must be finite")
         alt_raw = (np.asarray(alts).ravel() if alts is not None
                    else np.zeros(y.size, dtype=int))
 
@@ -288,6 +316,16 @@ class HybridChoiceModel(DiscreteChoiceModel):
         alt_labels, alt_inv = np.unique(alt_raw, return_inverse=True)
         alt_labels = [str(a) for a in alt_labels]
         J = len(alt_labels)
+        # Each case-alternative pair may appear once.  A repeated row would
+        # overwrite the first one silently and make the design depend on row
+        # order.
+        pairs = np.zeros((case_codes.size, J), dtype=int)
+        np.add.at(pairs, (case_idx, alt_inv), 1)
+        if (pairs > 1).any():
+            hit = np.argwhere(pairs > 1)[0]
+            raise ValueError(
+                "duplicate case-alternative row: case %r, alternative %r"
+                % (case_codes[hit[0]], alt_labels[hit[1]]))
         if base_alt is None:
             base = 0
         else:
@@ -358,6 +396,22 @@ class HybridChoiceModel(DiscreteChoiceModel):
                 "distr": distr,
             }
 
+        # One indicator per construct: a shared indicator would be a
+        # cross-loading, which this model does not estimate.
+        owner = {}
+        for lv, spec in self.latent_spec.items():
+            for name in spec["indicators"]:
+                if name in owner:
+                    raise ValueError(
+                        "indicator %r is assigned to latent variables %r "
+                        "and %r; cross-loadings are not supported"
+                        % (name, owner[name], lv))
+                owner[name] = lv
+            if len(spec["indicators"]) < 2:
+                logger.warning(
+                    "hybrid choice: latent variable %r has one indicator, "
+                    "so its loading is weakly identified", lv)
+
         lv_names = list(self.latent_spec)
         if choice_lvs is None:
             choice_lvs = list(lv_names)
@@ -377,6 +431,16 @@ class HybridChoiceModel(DiscreteChoiceModel):
                 [case_values[name] for name in z_names]).astype(float)
         else:
             self.Z = np.zeros((N, 0))
+        # A missing indicator or covariate would reach the optimiser as NaN
+        # and only fail there, with no hint about the column.
+        for label, block in (("indicator", self.ind), ("covariate", self.Z)):
+            if block.size and not np.all(np.isfinite(block)):
+                bad = np.argwhere(~np.isfinite(block))[0]
+                name = (ind_names[bad[1]] if label == "indicator"
+                        else z_names[bad[1]])
+                raise ValueError(
+                    "%s %r is not finite at case %r"
+                    % (label, name, case_codes[bad[0]]))
 
         # Ordinal items index their category, so they must arrive as the
         # integers 0..J-1. A 1-based Likert code (the raw survey layout) would
@@ -406,12 +470,19 @@ class HybridChoiceModel(DiscreteChoiceModel):
 
         onehot = np.zeros((N, J))
         onehot[case_idx, alt_inv] = y
-        keep = onehot.sum(axis=1) > 0
-        if not keep.all():
-            logger.warning("hybrid choice: dropping %d case(s) with no chosen "
-                           "alternative", int((~keep).sum()))
-        if not keep.any():
-            raise ValueError("no choice situation has a chosen alternative")
+        chosen_per_case = onehot.sum(axis=1)
+        missing = chosen_per_case == 0.0
+        if missing.any():
+            raise ValueError(
+                "case %r has no chosen alternative; every case needs "
+                "exactly one" % (case_codes[int(np.argmax(missing))],))
+        several = chosen_per_case > 1.0
+        if several.any():
+            raise ValueError(
+                "case %r has more than one chosen alternative; every case "
+                "needs exactly one" % (case_codes[int(np.argmax(several))],))
+        # Every case has exactly one choice, so nothing is dropped here.
+        keep = np.ones(N, dtype=bool)
 
         avail_arr = np.ones((N, J), dtype=bool)
         if avail is not None:
@@ -427,6 +498,12 @@ class HybridChoiceModel(DiscreteChoiceModel):
         present = np.zeros((N, J), dtype=bool)
         present[case_idx, alt_inv] = True
         avail_arr &= present
+        unavailable_choice = (onehot > 0.0) & ~avail_arr
+        if unavailable_choice.any():
+            hit = np.argwhere(unavailable_choice)[0]
+            raise ValueError(
+                "case %r chose the alternative %r, which is not available"
+                % (case_codes[hit[0]], alt_labels[hit[1]]))
 
         w = np.ones(N)
         if weights is not None:
@@ -492,7 +569,23 @@ class HybridChoiceModel(DiscreteChoiceModel):
                 frame = frame.iloc[:len(case_codes)]
             return {n: np.asarray(frame[n].values, dtype=float) for n in names}
         values = dict(case_frame)
-        return {n: np.asarray(values[n], dtype=float).ravel() for n in names}
+        wanted = len(case_codes)
+        if case_ids is not None:
+            given = np.asarray(case_ids).ravel()
+            if not np.array_equal(given, np.asarray(case_codes)):
+                raise ValueError(
+                    "a dict case_frame is read in the order given, so "
+                    "case_ids must match that order; pass a DataFrame to "
+                    "align by case id instead")
+        out = {}
+        for name in names:
+            column = np.asarray(values[name], dtype=float).ravel()
+            if column.size != wanted:
+                raise ValueError(
+                    "case_frame column %r has %d values for %d cases"
+                    % (name, column.size, wanted))
+            out[name] = column
+        return out
 
     def _utility_design(self, X, varnames, case_idx, alt_inv, N, J):
         """Build (n_cases, n_alts, K) utility design plus column names."""
@@ -626,8 +719,10 @@ class HybridChoiceModel(DiscreteChoiceModel):
                     continue
                 beta_terms.append((li, a))
         start = len(names)
-        for lv, a in [(self.choice_lvs[li], a) for li, a in beta_terms]:
-            push(f"beta_{lv}_{self.alts[a]}", 0.1)
+        # ``li`` indexes the full latent list, so the name must come from
+        # ``lv_names``; ``choice_lvs`` may be a subset or reordered.
+        for li, a in beta_terms:
+            push(f"beta_{lv_names[li]}_{self.alts[a]}", 0.1)
         layout["beta"] = slice(start, len(names))
         layout["beta_terms"] = tuple(beta_terms)
         layout["beta_mask"] = np.zeros((len(self.alts), len(beta_terms)))
@@ -646,8 +741,13 @@ class HybridChoiceModel(DiscreteChoiceModel):
         layout, blocks = self._layout, self._blocks
 
         def f(params):
-            return float(_hybrid_negloglik(np.asarray(params, dtype=float),
-                                           blocks, layout, np))
+            point = np.asarray(params, dtype=float)
+            _check_parameters(point)
+            value = float(_hybrid_negloglik(point, blocks, layout, np))
+            if not np.isfinite(value):
+                raise ValueError("hybrid choice: the objective is not "
+                                 "finite at these parameters")
+            return value
         return f
 
     def _jax_objective(self):
@@ -668,16 +768,17 @@ class HybridChoiceModel(DiscreteChoiceModel):
         value_and_grad = jax.jit(jax.value_and_grad(f))
         hessian = jax.jit(jax.hessian(f))
 
-        def obj(x):
-            v, g = value_and_grad(jnp.asarray(x, dtype=jnp.float64
-                                              if jax.config.jax_enable_x64
-                                              else jnp.float32))
+        def _checked(x):
+            point = np.asarray(x, dtype=float)
+            _check_parameters(point)
+            return jnp.asarray(point)
+
         def fun(x):
-            v, _ = value_and_grad(jnp.asarray(x))
+            v, _ = value_and_grad(_checked(x))
             return float(v)
 
         def jac(x):
-            _, g = value_and_grad(jnp.asarray(x))
+            _, g = value_and_grad(_checked(x))
             return np.asarray(g, dtype=float)
 
         def hess(x):
@@ -729,9 +830,12 @@ class HybridChoiceModel(DiscreteChoiceModel):
                 f_obj, jac_fn, hess_fn = fun_jax, jac_jax, hess_jax
                 self._jax_ok = True
             except Exception:  # pragma: no cover - depends on install
-                logger.debug("hybrid choice: JAX path unavailable",
-                             exc_info=True)
+                logger.warning(
+                    "hybrid choice: the JAX gradient is unavailable, so the "
+                    "fit uses central differences and its last digits may "
+                    "differ", exc_info=True)
                 self._jax_ok = False
+        self.gradient_engine = "jax" if self._jax_ok else "numeric"
 
         res = minimize(
             f_obj, x0, jac=jac_fn, method="L-BFGS-B", bounds=self._bounds,
