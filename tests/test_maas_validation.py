@@ -12,13 +12,14 @@ from dataclasses import replace
 from SearchLibrium.hybrid_choice import latent_layout, latent_measurement
 from SearchLibrium.maas_dynamics import (STATE_NAMES, DynamicsRates,
                                         quality_target, simulate, transition)
-from SearchLibrium.maas_hybrid import MaaSData, state_path_draws
+from SearchLibrium.maas_hybrid import ADOPTION_FEE, MaaSData, state_path_draws
 from SearchLibrium.maas_recovery import (align_signs, fit_measurement,
                                          measurement_problem, recovery_summary)
 from SearchLibrium.maas_scenarios import RATE_RESPONSE, rate_sensitivity
 from SearchLibrium.maas_search import (FAMILY_SPECS, MaaSProblem,
                                        _central_gradient, _draws, _layout,
-                                       _objective, compare_families)
+                                       _objective, compare_families,
+                                       fit_family)
 
 
 def _problem(n=40, seed=0):
@@ -312,3 +313,96 @@ def test_the_likelihood_gradient_stays_finite_over_a_long_horizon():
     grad = _central_gradient(total, point)
     assert np.all(np.isfinite(grad))
     assert float(np.max(np.abs(grad))) > 1e-6
+
+
+def _sigmoid(x):
+    return 0.5 * (1.0 + np.tanh(0.5 * np.asarray(x, dtype=float)))
+
+
+def _cross_package_sample(n=1200, seed=0):
+    """A sample drawn from known D5, D6 and F8 coefficients.
+
+    The static family has one parameter block per answer equation, so its
+    joint fit must return the same estimates as three separate fits.
+    """
+    rng = np.random.default_rng(seed)
+    cov = rng.normal(size=(n, 2))
+    price = rng.uniform(5.0, 120.0, n)
+    pi5, cost5 = np.array([0.6, -0.4]), -0.012
+    pi6, cost6 = np.array([-0.3, 0.5]), 0.08
+    pi8, cuts = np.array([0.35, 0.25]), np.array([-1.1, 0.2, 1.4])
+
+    purchase = rng.random(n) < _sigmoid(cov @ pi5 + cost5 * price)
+    # The D6 fee is the same for every respondent, so ``cost6`` enters as an
+    # intercept: the two engines must agree on ``cost6 * ADOPTION_FEE``.
+    payg = rng.random(n) < _sigmoid(cov @ pi6 + cost6 * ADOPTION_FEE)
+    interest = np.searchsorted(cuts, cov @ pi8 + rng.logistic(size=n))
+    items = (rng.random((n, 2)) < np.array([0.6, 0.4])).astype(float)
+    return MaaSProblem(
+        data=MaaSData(
+            items=items,
+            item_price=np.tile(np.array([40.0, 80.0]), (n, 1)),
+            item_x=np.zeros((n, 2, 0)),
+            price=price,
+            cov=cov,
+            purchase=purchase.astype(float),
+            payg=payg.astype(float),
+            interest=interest.astype(float),
+        ),
+        indicators=rng.integers(0, 5, (n, 2)).astype(float),
+        structural=cov,
+        indicator_names=("ind1", "ind2"),
+        structural_names=("z1", "z2"),
+        n_categories=5,
+    )
+
+
+def test_the_static_family_matches_statsmodels_on_the_three_equations():
+    """D5 and D6 are logits and F8 an ordered logit, refit in statsmodels."""
+    statsmodels = pytest.importorskip("statsmodels.api", reason="needs statsmodels")
+    from statsmodels.miscmodels.ordinal_model import OrderedModel
+
+    problem = _cross_package_sample()
+    data = problem.data
+    fit = fit_family(problem, "static", n_draws=4, maxiter=1000)
+    names = list(fit.names)
+
+    def ours(name):
+        return float(fit.params[names.index(name)])
+
+    # D5 has no free intercept in the family: the index is slopes and price.
+    d5 = statsmodels.Logit(data.purchase, np.column_stack([data.cov,
+                                                           data.price]))
+    d5 = d5.fit(disp=0, method="newton", maxiter=200)
+    d6 = statsmodels.Logit(data.payg, np.column_stack([np.ones(data.n),
+                                                      data.cov]))
+    d6 = d6.fit(disp=0, method="newton", maxiter=200)
+    f8 = OrderedModel(data.interest, data.cov, distr="logit").fit(
+        disp=0, method="bfgs", maxiter=200)
+
+    # Two independent optimisers, so the estimates agree to the tolerance of
+    # the flatter directions, not to machine precision.
+    tol = 5e-4
+    np.testing.assert_allclose(
+        [ours("pi5_0"), ours("pi5_1"), ours("cost5")], d5.params,
+        rtol=0, atol=tol)
+    np.testing.assert_allclose(
+        [ours("pi6_0"), ours("pi6_1")], d6.params[1:], rtol=0, atol=tol)
+    np.testing.assert_allclose(ours("cost6") * ADOPTION_FEE, d6.params[0],
+                               rtol=0, atol=tol)
+    np.testing.assert_allclose(
+        [ours("f8_0"), ours("f8_1")], f8.params[:2], rtol=0, atol=tol)
+    # statsmodels keeps the first cut free and the later gaps in log form;
+    # the family keeps every gap, so compare the cut points themselves.
+    package_cuts = f8.model.transform_threshold_params(f8.params)[1:-1]
+    our_cuts = np.cumsum([ours("mu_%d" % k) for k in (1, 2, 3)])
+    np.testing.assert_allclose(our_cuts, package_cuts, rtol=0, atol=tol)
+
+    # The three blocks are separate, so our joint value is the item block plus
+    # the three package fits: nothing is lost by fitting them together.
+    alpha = np.array([ours("item_alpha_%d" % i) for i in range(data.n_items)])
+    p = _sigmoid(alpha)[None, :]
+    bundle = float(np.sum(data.items * np.log(p)
+                          + (1.0 - data.items) * np.log(1.0 - p)))
+    total = bundle + d5.llf + d6.llf + f8.llf
+    assert fit.loglik == pytest.approx(total, rel=1e-7), (fit.loglik, total)
