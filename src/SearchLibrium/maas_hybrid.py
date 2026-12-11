@@ -54,10 +54,10 @@ from dataclasses import dataclass
 import numpy as np
 
 try:  # package import
-    from .hybrid_choice import ordinal_probabilities
+    from .hybrid_choice import ordinal_probabilities_xp
     from .maas_dynamics import STATE_NAMES, simulate
 except ImportError:  # pragma: no cover - flat import
-    from hybrid_choice import ordinal_probabilities
+    from hybrid_choice import ordinal_probabilities_xp
     from maas_dynamics import STATE_NAMES, simulate
 
 __all__ = [
@@ -95,19 +95,21 @@ def _array(value, name, ndim):
     return array
 
 
-def _bernoulli_loglik(observed, index):
+def _bernoulli_loglik(observed, index, xp=np):
     """Log density of a 0/1 observation under ``logit(index)``.
 
     ``y * index - log(1 + exp(index))`` is ``log p`` when ``y = 1`` and
     ``log(1 - p)`` when ``y = 0``, with one ``logaddexp`` and no overflow.
+    ``xp`` is ``numpy`` or ``jax.numpy``, so the Stage 5 gradient can reuse
+    this kernel inside a trace instead of writing it again.
     """
-    index = np.asarray(index, dtype=float)
-    return np.asarray(observed, dtype=float) * index - np.logaddexp(0.0, index)
+    index = xp.asarray(index, dtype=float)
+    return xp.asarray(observed, dtype=float) * index - xp.logaddexp(0.0, index)
 
 
-def _check_state(state, n, n_draws):
+def _check_state(state, n, n_draws, xp=np):
     """Validate a path of shape ``(n_draws, periods, n, len(STATE_NAMES))``."""
-    state = np.asarray(state, dtype=float)
+    state = xp.asarray(state, dtype=float)
     if state.ndim != 4 or state.shape[2:] != (n, _STATE_K):
         raise ValueError(
             "state must be (draws, periods, %d, %d), got %s"
@@ -118,14 +120,14 @@ def _check_state(state, n, n_draws):
             "state has %d draws for %d likelihood draws"
             % (state.shape[0], n_draws)
         )
-    if not np.all(np.isfinite(state)):
+    if xp is np and not np.all(np.isfinite(state)):
         raise ValueError("state must be finite")
     return state
 
 
-def _check_eta(eta, n):
+def _check_eta(eta, n, xp=np):
     """Validate a ``(n, R)`` latent draw block."""
-    eta = np.asarray(eta, dtype=float)
+    eta = xp.asarray(eta, dtype=float)
     if eta.ndim != 2 or eta.shape[0] != n:
         raise ValueError(
             "eta must be (n, R) with n = %d, got %s" % (n, eta.shape)
@@ -441,61 +443,64 @@ def bundle_probability(loadings, data, eta, state):
     return 0.5 * (1.0 + np.tanh(0.5 * _bundle_index(loadings, data, eta, state)))
 
 
-def bundle_loglik(loadings, data, eta, state, step=0):
+def bundle_loglik(loadings, data, eta, state, step=0, xp=np):
     """Log density of every bundle item, summed over items: ``(n, R)``.
 
     ``eta`` is ``(n, R)`` and ``state`` is ``(R, horizon + 1, n, 4)``.
     ``step`` selects the period of the path, by default the start, where the
     respondent designs the bundle.  The draws are evaluated together, so the
-    index array is ``(n, n_items, R)``.
+    index array is ``(n, n_items, R)``.  ``xp`` is ``numpy`` or ``jax.numpy``.
     """
-    eta = _check_eta(eta, data.n)
-    state = _check_state(state, data.n, eta.shape[1])
-    base = (loadings.item_alpha + data.item_x @ loadings.item_theta
+    eta = _check_eta(eta, data.n, xp)
+    state = _check_state(state, data.n, eta.shape[1], xp)
+    base = (loadings.item_alpha
+            + xp.matmul(data.item_x, loadings.item_theta)
             + loadings.item_gamma * data.item_price)          # (n, items)
     index = (base[:, :, None]
              + loadings.item_beta[None, :, None] * eta[:, None, :]
-             + np.einsum("ik,rnk->nir", loadings.item_delta, state[:, step]))
-    return _bernoulli_loglik(data.items[:, :, None], index).sum(axis=1)
+             + xp.einsum("ik,rnk->nir", loadings.item_delta, state[:, step]))
+    return _bernoulli_loglik(data.items[:, :, None], index, xp).sum(axis=1)
 
 
-def adoption_loglik(loadings, data, eta, state, step=-1):
+def adoption_loglik(loadings, data, eta, state, step=-1, xp=np):
     """Log density of D5, D6 and F8 together: ``(n, R)``.
 
     The cost terms are ``gamma_5 * price`` for D5 and ``lambda_6 * fee`` for
     D6, with ``fee = ADOPTION_FEE``.  ``step`` selects the period of the path,
-    by default the end of the short horizon.
+    by default the end of the short horizon.  ``xp`` is ``numpy`` or
+    ``jax.numpy``.
     """
-    eta = _check_eta(eta, data.n)
-    state = _check_state(state, data.n, eta.shape[1])
+    eta = _check_eta(eta, data.n, xp)
+    state = _check_state(state, data.n, eta.shape[1], xp)
     categories = loadings.interest_thresholds.size + 1
-    if int(data.interest.max()) >= categories:
+    if int(np.max(data.interest)) >= categories:
         raise ValueError(
             "interest holds code %d but interest_thresholds defines %d "
             "categories (0..%d)"
-            % (int(data.interest.max()), categories, categories - 1)
+            % (int(np.max(data.interest)), categories, categories - 1)
         )
     base = data.cov @ loadings.cov_pi
-    cost = np.column_stack([
-        loadings.adoption_gamma[0] * data.price,
-        np.full(data.n, loadings.adoption_gamma[1] * ADOPTION_FEE),
-    ])
+    cost = xp.stack([
+        loadings.adoption_gamma[0] * xp.asarray(data.price),
+        xp.full(data.n, loadings.adoption_gamma[1] * ADOPTION_FEE),
+    ], axis=1)
     interest_base = data.cov @ loadings.interest_pi
-    codes = data.interest.astype(int)[:, None, None]
+    codes = xp.asarray(data.interest, dtype=xp.int32)[:, None, None]
     here = state[:, step]                                     # (R, n, 4)
     index = (base[:, :, None] + cost[:, :, None]
              + loadings.adoption_beta[None, :, None] * eta[:, None, :]
-             + np.einsum("jk,rnk->njr", loadings.adoption_delta, here))
-    loglik = (_bernoulli_loglik(data.purchase[:, None], index[:, 0, :])
-              + _bernoulli_loglik(data.payg[:, None], index[:, 1, :]))
+             + xp.einsum("jk,rnk->njr", loadings.adoption_delta, here))
+    loglik = (_bernoulli_loglik(data.purchase[:, None], index[:, 0, :], xp)
+              + _bernoulli_loglik(data.payg[:, None], index[:, 1, :], xp))
     predictor = (interest_base[:, None] + loadings.interest_beta * eta
-                 + np.einsum("k,rnk->nr", loadings.interest_delta, here))
-    p = ordinal_probabilities(predictor, loadings.interest_thresholds, "logit")
-    picked = np.take_along_axis(p, codes, axis=2)[:, :, 0]
-    return loglik + np.log(np.maximum(picked, _MIN_PROB))
+                 + xp.einsum("k,rnk->nr", loadings.interest_delta, here))
+    p = ordinal_probabilities_xp(predictor, loadings.interest_thresholds,
+                                 "logit", xp)
+    picked = xp.take_along_axis(p, codes, axis=2)[:, :, 0]
+    return loglik + xp.log(xp.maximum(picked, _MIN_PROB))
 
 
-def joint_loglik(bundle, adoption, meas=None, weights=None):
+def joint_loglik(bundle, adoption, meas=None, weights=None, xp=np):
     """Full-information simulated log-likelihood over the draws.
 
     ``L_n = (1/R) sum_r exp(meas + bundle + adoption)``, summed over
@@ -510,8 +515,8 @@ def joint_loglik(bundle, adoption, meas=None, weights=None):
     contains the indicator and adoption densities and cannot be compared with
     a plain logit likelihood.
     """
-    bundle = np.asarray(bundle, dtype=float)
-    adoption = np.asarray(adoption, dtype=float)
+    bundle = xp.asarray(bundle, dtype=float)
+    adoption = xp.asarray(adoption, dtype=float)
     if bundle.ndim != 2 or bundle.shape != adoption.shape:
         raise ValueError(
             "bundle and adoption must share the (n, R) shape, got %s and %s"
@@ -519,20 +524,20 @@ def joint_loglik(bundle, adoption, meas=None, weights=None):
         )
     total = bundle + adoption
     if meas is not None:
-        meas = np.asarray(meas, dtype=float)
+        meas = xp.asarray(meas, dtype=float)
         if meas.shape != total.shape:
             raise ValueError(
                 "measurement must be (n, R) = %s like the other parts, got %s"
                 % (total.shape, meas.shape)
             )
         total = total + meas
-    if not np.all(np.isfinite(total)):
+    if xp is np and not np.all(np.isfinite(total)):
         raise ValueError("the joint log-likelihood is not finite")
     n, draws = total.shape
     if draws < 1:
         raise ValueError("joint_loglik needs at least one draw")
-    top = np.max(total, axis=1, keepdims=True)
-    log_mean = (top + np.log(np.exp(total - top).sum(axis=1, keepdims=True))
+    top = xp.max(total, axis=1, keepdims=True)
+    log_mean = (top + xp.log(xp.exp(total - top).sum(axis=1, keepdims=True))
                 )[:, 0] - math.log(draws)
     if weights is None:
         w = np.ones(n)
@@ -542,4 +547,6 @@ def joint_loglik(bundle, adoption, meas=None, weights=None):
             raise ValueError(
                 "weights has %d values for %d respondents" % (w.size, n)
             )
-    return float(np.sum(w * log_mean))
+    total_sum = xp.sum(w * log_mean)
+    # A traced sum has no Python value; the NumPy path keeps its float.
+    return float(total_sum) if xp is np else total_sum

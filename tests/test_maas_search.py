@@ -4,6 +4,8 @@ The fixtures are synthetic.  One test reads a small survey-shaped frame, the
 others generate data from the model the families fit, so a recovery check has
 a known answer.
 """
+import math
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -11,9 +13,11 @@ import pytest
 from SearchLibrium.maas_hybrid import MaaSData
 from SearchLibrium.maas_dynamics import DynamicsRates
 from SearchLibrium.maas_hybrid import state_path_draws
+import SearchLibrium.maas_search as maas_search
 from SearchLibrium.maas_search import (F6_PUBLIC, FAMILIES, FAMILY_SPECS,
-                                       MaaSProblem, _draws, _jax_objective,
-                                       _layout, _objective, build_problem,
+                                       MaaSProblem, _draws, _drop_items,
+                                       _jax_objective, _layout, _objective,
+                                       _projected_gradient_norm, build_problem,
                                        compare_families, fit_family,
                                        score_family, split_respondents)
 
@@ -213,8 +217,9 @@ def test_compare_families_reports_all_four():
     assert list(table["family"]) == list(FAMILIES)
     assert list(table.columns) == ["family", "n_params", "train_joint",
                                    "train_choice", "test_score", "converged",
-                                   "iterations", "gradient"]
+                                   "iterations", "gradient", "gradient_norm"]
     assert set(table["gradient"]) == {"numeric"}
+    assert np.isfinite(table["gradient_norm"]).all()
     assert np.isfinite(table["test_score"]).all()
     assert (table["test_score"] < 0.0).all()
     assert (table["n_params"] > 0).all()
@@ -225,6 +230,86 @@ def test_numeric_gradient_is_recorded():
     fit = fit_family(problem, "static", n_draws=4, maxiter=1,
                      gradient="numeric")
     assert fit.gradient == "numeric"
+    assert np.isfinite(fit.gradient_norm)
+
+
+def test_drop_items_removes_the_column_on_both_sides():
+    problem = _problem(n=60)
+    keep = np.ones(problem.data.n_items, dtype=bool)
+    keep[1] = False
+    reduced = _drop_items(problem, keep)
+
+    assert reduced.data.n_items == problem.data.n_items - 1
+    assert reduced.data.items.shape == (60, problem.data.n_items - 1)
+    np.testing.assert_array_equal(reduced.data.items,
+                                  problem.data.items[:, keep])
+    assert reduced.data.item_x.shape[1] == problem.data.n_items - 1
+    assert reduced.indicators is problem.indicators
+
+    fit = fit_family(reduced, "static", n_draws=4, maxiter=2,
+                     gradient="numeric")
+    # one intercept per kept item, plus the 12 non-item static parameters
+    assert fit.n_params == problem.data.n_items - 1 + 12
+    assert np.isfinite(score_family(fit, reduced, n_draws=4))
+
+
+def test_compare_drops_an_item_that_no_training_respondent_chose(
+        monkeypatch):
+    base = _problem(n=60)
+    # Only respondent 0 chose item 1, and the split puts respondent 0 in test.
+    items = base.data.items.copy()
+    items[:, 1] = 0.0
+    items[0, 1] = 1.0
+    problem = MaaSProblem(
+        data=MaaSData(items=items, item_price=base.data.item_price,
+                      item_x=base.data.item_x, price=base.data.price,
+                      cov=base.data.cov, purchase=base.data.purchase,
+                      payg=base.data.payg, interest=base.data.interest),
+        indicators=base.indicators,
+        structural=base.structural,
+        indicator_names=base.indicator_names,
+        structural_names=base.structural_names,
+        n_categories=base.n_categories,
+    )
+    monkeypatch.setattr(maas_search, "split_respondents",
+                        lambda n, **kw: (np.arange(1, n), np.array([0])))
+    lines = []
+    table = compare_families(problem, n_draws=2, maxiter=1,
+                             gradient="numeric", log=lines.append)
+
+    # 4 items, not 5: the item no training respondent chose has no estimate.
+    static = table.loc[table["family"] == "static", "n_params"].iloc[0]
+    assert int(static) == 4 + 2 * 2 + 2 + 2 + 4
+    assert any(line.startswith("dropped 1 item") for line in lines)
+
+
+def test_fit_stops_on_the_gradient_and_records_its_norm():
+    """Convergence means the projected gradient is small, not a small step."""
+    problem = _problem(n=200)
+    fit = fit_family(problem, "static", n_draws=8, maxiter=1000)
+
+    assert np.isfinite(fit.gradient_norm)
+    assert fit.gradient_tol == pytest.approx(1e-6 * problem.data.n)
+    # The recorded norm is a fit statistic either way, but convergence must
+    # follow the gradient and not only the optimiser status.
+    if fit.converged:
+        assert fit.gradient_norm <= fit.gradient_tol
+
+
+def test_projected_gradient_norm_ignores_blocked_components():
+    bounds = [(None, None), (0.0, None), (None, 1.0)]
+    params = np.array([0.5, 0.0, 1.0])
+
+    # A component that points out of the feasible set cannot be reduced.
+    outward = np.array([0.2, 2.0, -3.0])
+    assert _projected_gradient_norm(params, outward, bounds) == pytest.approx(
+        0.2)
+    # A component that points back into the set counts.
+    inward = np.array([0.2, -2.0, -3.0])
+    assert _projected_gradient_norm(params, inward, bounds) == pytest.approx(
+        2.0)
+    # A gradient of the wrong size is not a usable statistic.
+    assert math.isnan(_projected_gradient_norm(params, np.ones(2), bounds))
 
 
 def test_jax_value_and_gradient_match_the_numpy_path():
@@ -258,6 +343,44 @@ def test_fit_uses_the_jax_gradient():
     fit = fit_family(problem, "static", n_draws=4, maxiter=5, gradient="jax")
     assert fit.gradient == "jax"
     assert np.isfinite(fit.loglik)
+
+
+def test_jax_value_and_gradient_match_numpy_at_the_fitted_optimum():
+    """Away from the start values the two paths must still agree."""
+    pytest.importorskip("jax")
+    problem = _problem(n=120)
+    fit = fit_family(problem, "full", n_draws=8, maxiter=250, gradient="jax")
+    assert fit.gradient == "jax"
+
+    zeta = _draws(8, 0)
+    state = state_path_draws(DynamicsRates(), 2, price=problem.data.price,
+                             n_draws=zeta.shape[0], seed=0)
+    value, gradient = _jax_objective(problem, fit.layout, fit.spec, state,
+                                     zeta, None)
+
+    def numpy_value(point):
+        return _objective(point, problem, fit.layout, fit.spec, state, zeta,
+                          None)
+
+    assert value(fit.params) == pytest.approx(numpy_value(fit.params),
+                                              rel=1e-9)
+
+    # The gradient is flat at the optimum, so also check a nearby point.
+    point = fit.params + 0.05 * np.random.default_rng(7).standard_normal(
+        fit.params.size)
+    assert value(point) == pytest.approx(numpy_value(point), rel=1e-9)
+
+    analytic = gradient(point)
+    eps = 1e-6
+    numeric = np.empty_like(analytic)
+    for i in range(analytic.size):
+        step = np.zeros_like(analytic)
+        step[i] = eps
+        numeric[i] = (numpy_value(point + step)
+                      - numpy_value(point - step)) / (2.0 * eps)
+    np.testing.assert_allclose(analytic, numeric, rtol=1e-4, atol=1e-4)
+    # The check means something only where the likelihood still slopes.
+    assert np.max(np.abs(analytic)) > 1e-3
 
 
 def test_unknown_family_is_rejected():

@@ -33,32 +33,50 @@ Identification notes
 * The state rates are fixed assumptions (stage 2), so the dynamic families
   are conditional on them.  A better fit is evidence about the mechanism, not
   an identified rate.
+
+Item coverage
+-------------
+:func:`build_problem` drops an option code that no respondent chose.
+A split can create the same empty cell inside the training data, and an
+intercept with no chosen observation has no finite maximum.  The comparison
+therefore drops such an item from the fit and from the held-out target, so
+the four families stay on one outcome set and the held-out score does not
+measure where the optimiser stopped.
+
+Stopping rule
+-------------
+``ftol`` is a relative-decrease test on an objective of order ``1e3``, so on
+its own it stops the optimiser while the gradient is still of order one.
+The fit therefore stops on the projected gradient, keeps ``ftol`` only as a
+floating-point floor, and records the final projected gradient norm.  A fit
+counts as converged only if the optimiser reports success *and* that norm is
+below the tolerance, which is ``1e-6`` per respondent.  L-BFGS-B keeps 30
+corrections, not the default 10: the full family is ill-conditioned and the
+short history stalled at a gradient of ``6e-2`` while the objective had
+stopped moving, and the longer history reached the tolerance.
 """
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 
 try:  # package import
-    from .hybrid_choice import (latent_layout, latent_measurement,
-                                ordinal_probabilities_xp, ordinal_start)
+    from .hybrid_choice import latent_layout, latent_measurement, ordinal_start
     from .maas_dynamics import STATE_NAMES, DynamicsRates
-    from .maas_hybrid import (ADOPTION_FEE, MaaSData, MaaSHybridLoadings,
-                              adoption_loglik, bundle_loglik, joint_loglik,
-                              state_path_draws)
+    from .maas_hybrid import (MaaSData, MaaSHybridLoadings, adoption_loglik,
+                              bundle_loglik, joint_loglik, state_path_draws)
     from .maas_survey import (ITEM_CODES, ITEM_COLUMNS, bundle_matrix,
                               bundle_summary, item_counts, option_catalog)
     from .ordered_logit import thresholds_from_increments
 except ImportError:  # pragma: no cover - flat import
-    from hybrid_choice import (latent_layout, latent_measurement,
-                               ordinal_probabilities_xp, ordinal_start)
+    from hybrid_choice import latent_layout, latent_measurement, ordinal_start
     from maas_dynamics import STATE_NAMES, DynamicsRates
-    from maas_hybrid import (ADOPTION_FEE, MaaSData, MaaSHybridLoadings,
-                             adoption_loglik, bundle_loglik, joint_loglik,
-                             state_path_draws)
+    from maas_hybrid import (MaaSData, MaaSHybridLoadings, adoption_loglik,
+                             bundle_loglik, joint_loglik, state_path_draws)
     from maas_survey import (ITEM_CODES, ITEM_COLUMNS, bundle_matrix,
                              bundle_summary, item_counts, option_catalog)
     from ordered_logit import thresholds_from_increments
@@ -187,6 +205,8 @@ class FamilyFit:
     converged: bool
     iterations: int
     gradient: str = "numeric"
+    gradient_norm: float = math.nan
+    gradient_tol: float = math.nan
 
 
 # ----------------------------------------------------------------------
@@ -252,6 +272,39 @@ def build_problem(codes, labels=None, catalog=None):
         indicator_names=F6_PUBLIC,
         structural_names=(AGE_COLUMN, EMPLOYED_COLUMN),
         n_categories=5,
+    )
+
+
+def _drop_items(problem, keep):
+    """Return *problem* with the items whose ``keep`` entry is false removed.
+
+    An item that no training respondent chose has no finite
+    maximum-likelihood intercept, so the optimiser pushes it towards minus
+    infinity and the held-out score then depends on where it stopped.  This
+    is the same rule :func:`build_problem` applies to the whole sample.
+    """
+    keep = np.asarray(keep, dtype=bool)
+    if keep.shape != (problem.data.n_items,):
+        raise ValueError("keep must mark every item")
+    if keep.all():
+        return problem
+    data = problem.data
+    return MaaSProblem(
+        data=MaaSData(
+            items=data.items[:, keep],
+            item_price=data.item_price[:, keep],
+            item_x=data.item_x[:, keep],
+            price=data.price,
+            cov=data.cov,
+            purchase=data.purchase,
+            payg=data.payg,
+            interest=data.interest,
+        ),
+        indicators=problem.indicators,
+        structural=problem.structural,
+        indicator_names=problem.indicator_names,
+        structural_names=problem.structural_names,
+        n_categories=problem.n_categories,
     )
 
 
@@ -361,42 +414,61 @@ def _layout(problem, spec):
     return layout, names, np.asarray(x0, dtype=float), bounds
 
 
-def _loadings(params, problem, layout, spec):
-    """Build the Stage 4 loadings from one parameter vector."""
+def _loadings_values(params, problem, layout, spec, xp):
+    """Slice the Stage 4 loadings out of one parameter vector."""
     data = problem.data
     n_items = data.n_items
-    return MaaSHybridLoadings(
-        item_theta=np.zeros(0),
+    return dict(
+        item_theta=xp.zeros(0),
         item_beta=(params[layout["item_beta"]] if spec.latent
-                   else np.zeros(n_items)),
-        item_gamma=np.zeros(n_items),
+                   else xp.zeros(n_items)),
+        item_gamma=xp.zeros(n_items),
         item_delta=(params[layout["item_delta"]].reshape(n_items, _STATE_K)
-                    if spec.dynamic else np.zeros((n_items, _STATE_K))),
+                    if spec.dynamic else xp.zeros((n_items, _STATE_K))),
         cov_pi=params[layout["cov_pi"]].reshape(-1, 2),
         adoption_beta=(params[layout["adoption_beta"]] if spec.latent
-                       else np.zeros(2)),
+                       else xp.zeros(2)),
         adoption_gamma=params[layout["adoption_gamma"]],
         adoption_delta=(params[layout["adoption_delta"]].reshape(2, _STATE_K)
-                        if spec.dynamic else np.zeros((2, _STATE_K))),
+                        if spec.dynamic else xp.zeros((2, _STATE_K))),
         interest_pi=params[layout["interest_pi"]],
-        interest_beta=(float(params[layout["interest_beta"]]) if spec.latent
+        interest_beta=(params[layout["interest_beta"]] if spec.latent
                        else 0.0),
         interest_delta=(params[layout["interest_delta"]] if spec.dynamic
-                        else np.zeros(_STATE_K)),
+                        else xp.zeros(_STATE_K)),
         interest_thresholds=thresholds_from_increments(
-            params[layout["interest_thresholds"]]),
+            params[layout["interest_thresholds"]], xp),
         item_alpha=params[layout["item_alpha"]],
     )
 
 
-def _latent_parts(params, problem, layout, spec, zeta):
+def _loadings(params, problem, layout, spec):
+    """Build the Stage 4 loadings from one parameter vector."""
+    return MaaSHybridLoadings(
+        **_loadings_values(params, problem, layout, spec, np))
+
+
+def _traced_loadings(params, problem, layout, spec, xp):
+    """The same loadings for a traced parameter vector.
+
+    :class:`MaaSHybridLoadings` validates its fields with NumPy, and a traced
+    value has no NumPy form, so the JAX path fills the same attribute names on
+    a plain namespace.  The kernels only read the attributes, so both paths
+    run the same functions.
+    """
+    return SimpleNamespace(
+        **_loadings_values(params, problem, layout, spec, xp))
+
+
+def _latent_parts(params, problem, layout, spec, zeta, xp=np):
     """Return ``(eta, measurement log-density)`` for one family."""
     n = problem.data.n
     if not spec.latent:
-        return np.zeros((n, zeta.shape[0])), None
-    blocks = {"ind": problem.indicators, "Z": problem.structural,
-              "zeta": zeta}
-    meas, etas = latent_measurement(params, blocks, {"lvs": layout["lvs"]}, np)
+        return xp.zeros((n, zeta.shape[0])), None
+    blocks = {"ind": xp.asarray(problem.indicators, dtype=float),
+              "Z": xp.asarray(problem.structural, dtype=float),
+              "zeta": xp.asarray(zeta, dtype=float)}
+    meas, etas = latent_measurement(params, blocks, {"lvs": layout["lvs"]}, xp)
     return etas[0], meas
 
 
@@ -407,6 +479,28 @@ def _draws(n_draws, seed):
         r += 1
     half = np.random.default_rng(int(seed)).standard_normal((r // 2, 1))
     return np.vstack([half, -half])
+
+
+def _projected_gradient_norm(params, grad, bounds):
+    """Largest gradient component that a bound does not block.
+
+    A component that points out of the feasible set cannot be reduced, so it
+    is set to zero before the norm is taken.  This is the norm L-BFGS-B uses
+    for its own ``gtol`` test.
+    """
+    params = np.asarray(params, dtype=float)
+    grad = np.asarray(grad, dtype=float)
+    if grad.shape != params.shape:
+        return math.nan
+    projected = grad.copy()
+    for i, (lower, upper) in enumerate(bounds):
+        if lower is not None and params[i] <= lower and grad[i] > 0.0:
+            projected[i] = 0.0
+        elif upper is not None and params[i] >= upper and grad[i] < 0.0:
+            projected[i] = 0.0
+    if not projected.size:
+        return 0.0
+    return float(np.max(np.abs(projected)))
 
 
 def _choice_loglik(params, problem, layout, spec, state, zeta, weights):
@@ -430,12 +524,12 @@ def _objective(params, problem, layout, spec, state, zeta, weights):
 def _jax_objective(problem, layout, spec, state, zeta, weights):
     """Return ``(value, gradient)`` callables for the negative log-likelihood.
 
-    The likelihood is written once more in ``jax.numpy``, because the NumPy
-    kernels take the loadings dataclass, whose validation cannot run inside a
-    trace.  One automatic-differentiation gradient replaces the ``2 * P``
-    finite differences a numeric gradient costs, which is what lets the
-    four-family search converge.  :func:`fit_family` compares the value with
-    the NumPy path at the start values before it uses this one.
+    The Stage 4 kernels take an ``xp`` argument, so they run unchanged under
+    ``jax.numpy`` and this function only slices the parameters and asks JAX
+    for the gradient.  One automatic-differentiation pass replaces the
+    ``2 * P`` finite differences a numeric gradient costs, which is what lets
+    the four-family search converge.  :func:`fit_family` compares the value
+    with the NumPy path before it uses this one.
     """
     from .jax_utils import ensure_jax_environment
 
@@ -444,79 +538,16 @@ def _jax_objective(problem, layout, spec, state, zeta, weights):
     import jax.numpy as jnp
 
     data = problem.data
-    n = data.n
-    n_items = data.n_items
-    draws = zeta.shape[0]
     jstate = jnp.asarray(state, dtype=float)
     jzeta = jnp.asarray(zeta, dtype=float)
-    jitems = jnp.asarray(data.items, dtype=float)
-    jcov = jnp.asarray(data.cov, dtype=float)
-    jprice = jnp.asarray(data.price, dtype=float)
-    jpurchase = jnp.asarray(data.purchase, dtype=float)
-    jpayg = jnp.asarray(data.payg, dtype=float)
-    jinterest = jnp.asarray(data.interest, dtype=jnp.int32)
-    jind = jnp.asarray(problem.indicators, dtype=float)
-    jstructural = jnp.asarray(problem.structural, dtype=float)
-    jweights = (jnp.ones(n) if weights is None
-                else jnp.asarray(weights, dtype=float))
-    # D5 pays the bundle price, D6 the fixed monthly fee.
-    fee = jnp.stack([jprice, jnp.full(n, ADOPTION_FEE, dtype=float)], axis=1)
+    jweights = None if weights is None else jnp.asarray(weights, dtype=float)
 
     def negloglik(params):
-        if spec.latent:
-            meas, etas = latent_measurement(
-                params, {"ind": jind, "Z": jstructural, "zeta": jzeta},
-                {"lvs": layout["lvs"]}, jnp)
-            eta = etas[0]
-        else:
-            meas = jnp.zeros((n, draws))
-            eta = jnp.zeros((n, draws))
-
-        alpha = params[layout["item_alpha"]]
-        beta = (params[layout["item_beta"]] if spec.latent
-                else jnp.zeros(n_items))
-        delta = (params[layout["item_delta"]].reshape(n_items, _STATE_K)
-                 if spec.dynamic else jnp.zeros((n_items, _STATE_K)))
-        index = (alpha[None, :, None]
-                 + beta[None, :, None] * eta[:, None, :]
-                 + jnp.einsum("ik,rnk->nir", delta, jstate[:, 0]))
-        bundle = (jitems[:, :, None] * index
-                  - jnp.logaddexp(0.0, index)).sum(axis=1)
-
-        cost = params[layout["adoption_gamma"]][None, :] * fee
-        adoption_beta = (params[layout["adoption_beta"]] if spec.latent
-                         else jnp.zeros(2))
-        adoption_delta = (params[layout["adoption_delta"]].reshape(2, _STATE_K)
-                          if spec.dynamic else jnp.zeros((2, _STATE_K)))
-        interest_beta = (params[layout["interest_beta"]] if spec.latent
-                         else 0.0)
-        interest_delta = (params[layout["interest_delta"]] if spec.dynamic
-                          else jnp.zeros(_STATE_K))
-        thresholds = thresholds_from_increments(
-            params[layout["interest_thresholds"]], jnp)
-        here = jstate[:, -1]
-        index = ((jcov @ params[layout["cov_pi"]].reshape(-1, 2))[:, :, None]
-                 + cost[:, :, None]
-                 + adoption_beta[None, :, None] * eta[:, None, :]
-                 + jnp.einsum("jk,rnk->njr", adoption_delta, here))
-        adoption = (
-            jpurchase[:, None] * index[:, 0, :]
-            - jnp.logaddexp(0.0, index[:, 0, :])
-            + jpayg[:, None] * index[:, 1, :]
-            - jnp.logaddexp(0.0, index[:, 1, :])
-        )
-        predictor = ((jcov @ params[layout["interest_pi"]])[:, None]
-                     + interest_beta * eta
-                     + jnp.einsum("k,rnk->nr", interest_delta, here))
-        prob = ordinal_probabilities_xp(predictor, thresholds, "logit", jnp)
-        picked = jnp.take_along_axis(prob, jinterest[:, None, None], axis=2)
-        adoption = adoption + jnp.log(jnp.maximum(picked[:, :, 0], 1e-12))
-
-        total = bundle + adoption + meas
-        top = jnp.max(total, axis=1)
-        joint = (top + jnp.log(jnp.exp(total - top[:, None]).sum(axis=1))
-                 - math.log(draws))
-        return -jnp.sum(jweights * joint)
+        eta, meas = _latent_parts(params, problem, layout, spec, jzeta, jnp)
+        loadings = _traced_loadings(params, problem, layout, spec, jnp)
+        bundle = bundle_loglik(loadings, data, eta, jstate, xp=jnp)
+        adoption = adoption_loglik(loadings, data, eta, jstate, xp=jnp)
+        return -joint_loglik(bundle, adoption, meas, jweights, xp=jnp)
 
     value_and_grad = jax.jit(jax.value_and_grad(negloglik))
 
@@ -540,7 +571,11 @@ def fit_family(problem, family, *, n_draws=32, seed=0, horizon=2, rates=None,
     ``gradient`` is ``"auto"`` (use JAX when it is installed and its value
     agrees with the NumPy objective at the start values), ``"jax"`` (require
     JAX) or ``"numeric"`` (finite differences).  The engine that was used is
-    recorded on the fit.
+    recorded on the fit, together with the final projected gradient norm.
+
+    The fit stops on the projected gradient, not on a small change in the
+    objective, and reports convergence only when the norm is below
+    ``1e-6`` per respondent.  ``ftol`` stays at a floating-point floor.
     """
     if family not in FAMILY_SPECS:
         raise ValueError(
@@ -573,12 +608,20 @@ def fit_family(problem, family, *, n_draws=32, seed=0, horizon=2, rates=None,
             if gradient == "jax":
                 raise
 
+    gtol = 1e-6 * max(problem.data.n, 1)
     result = minimize(
         fun, x0, jac=jac, method="L-BFGS-B", bounds=bounds,
-        options={"maxiter": int(maxiter), "ftol": 1e-9, "gtol": 1e-5,
-                 "maxfun": 500000},
+        options={"maxiter": int(maxiter), "ftol": 1e-15, "gtol": gtol,
+                 "maxcor": 30, "maxfun": 1000000},
     )
     params = np.asarray(result.x, dtype=float)
+    if jac is not None:
+        final_grad = jac(params)
+    else:
+        final_grad = np.asarray(getattr(result, "jac", np.zeros(0)),
+                                dtype=float)
+    gradient_norm = _projected_gradient_norm(params, final_grad, bounds)
+    stationary = bool(np.isfinite(gradient_norm) and gradient_norm <= gtol)
     return FamilyFit(
         family=family,
         spec=spec,
@@ -589,9 +632,11 @@ def fit_family(problem, family, *, n_draws=32, seed=0, horizon=2, rates=None,
         choice_loglik=_choice_loglik(params, problem, layout, spec, state,
                                      zeta, weights),
         n_params=len(names),
-        converged=bool(result.success),
+        converged=bool(result.success) and stationary,
         iterations=int(getattr(result, "nit", 0) or 0),
         gradient=engine,
+        gradient_norm=gradient_norm,
+        gradient_tol=gtol,
     )
 
 
@@ -616,13 +661,22 @@ def compare_families(problem, *, share=0.3, seed=0, n_draws=32, horizon=2,
     """Fit the four families on a training split and score them on the rest.
 
     Returns one row per family: the parameter count, the training joint and
-    choice log-likelihoods, the held-out mean log score, and the optimiser
-    status.  The held-out score is the comparison; the joint value is only
-    comparable between families that have the same outcome set.
+    choice log-likelihoods, the held-out mean log score, the optimiser
+    status and the final projected gradient norm.  The held-out score is the
+    comparison; the joint value is only comparable between families that
+    have the same outcome set.  An item that no training respondent chose is
+    dropped from the fit and from the held-out target.
     """
     train, test = split_respondents(problem.data.n, share=share, seed=seed)
     train_problem = problem.subset(train)
     test_problem = problem.subset(test)
+    keep = np.asarray(train_problem.data.items, dtype=float).sum(axis=0) > 0
+    if not keep.all():
+        train_problem = _drop_items(train_problem, keep)
+        test_problem = _drop_items(test_problem, keep)
+        if log is not None:
+            log("dropped %d item(s) that no training respondent chose"
+                % int((~keep).sum()))
     rows = []
     for family in FAMILIES:
         fit = fit_family(train_problem, family, n_draws=n_draws, seed=seed,
@@ -632,10 +686,10 @@ def compare_families(problem, *, share=0.3, seed=0, n_draws=32, horizon=2,
                              horizon=horizon, rates=rates)
         if log is not None:
             log("%s: %d params, joint %.1f, test %.4f, %d iterations, %s"
-                " (%s gradient)"
+                " (%s gradient, |grad| %.2e of %.2e)"
                 % (family, fit.n_params, fit.loglik, score, fit.iterations,
                    "converged" if fit.converged else "not converged",
-                   fit.gradient))
+                   fit.gradient, fit.gradient_norm, fit.gradient_tol))
         rows.append({
             "family": family,
             "n_params": fit.n_params,
@@ -645,8 +699,9 @@ def compare_families(problem, *, share=0.3, seed=0, n_draws=32, horizon=2,
             "converged": fit.converged,
             "iterations": fit.iterations,
             "gradient": fit.gradient,
+            "gradient_norm": fit.gradient_norm,
         })
     return pd.DataFrame(rows, columns=["family", "n_params", "train_joint",
                                        "train_choice", "test_score",
-                                       "converged", "iterations",
-                                       "gradient"])
+                                       "converged", "iterations", "gradient",
+                                       "gradient_norm"])
