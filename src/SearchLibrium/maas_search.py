@@ -50,10 +50,13 @@ its own it stops the optimiser while the gradient is still of order one.
 The fit therefore stops on the projected gradient, keeps ``ftol`` only as a
 floating-point floor, and records the final projected gradient norm.  A fit
 counts as converged only if the optimiser reports success *and* that norm is
-below the tolerance, which is ``1e-6`` per respondent.  L-BFGS-B keeps 30
-corrections, not the default 10: the full family is ill-conditioned and the
-short history stalled at a gradient of ``6e-2`` while the objective had
-stopped moving, and the longer history reached the tolerance.
+below the tolerance, which is ``1e-6`` per respondent.  The norm is computed
+at the reported parameters: the solver's own last gradient can belong to a
+line-search point, and a forward difference at that point is only as accurate
+as the tolerance it is tested against.  L-BFGS-B keeps 30 corrections, not
+the default 10: the full family is ill-conditioned and the short history
+stalled at a gradient of ``6e-2`` while the objective had stopped moving, and
+the longer history reached the tolerance.
 """
 from __future__ import annotations
 
@@ -481,12 +484,32 @@ def _draws(n_draws, seed):
     return np.vstack([half, -half])
 
 
+def _central_gradient(fun, params, step=1e-6):
+    """Central-difference gradient of *fun* at *params*.
+
+    One pass over the parameter vector costs ``2 * P`` evaluations, which is
+    one iteration of a numeric fit, and it measures the point that the fit
+    reports instead of the last point the line search visited.
+    """
+    params = np.asarray(params, dtype=float)
+    grad = np.empty(params.shape)
+    shift = np.zeros(params.size)
+    for i in range(params.size):
+        shift[i] = step * max(1.0, abs(params[i]))
+        plus = float(fun(params + shift))
+        minus = float(fun(params - shift))
+        grad[i] = (plus - minus) / (2.0 * shift[i])
+        shift[i] = 0.0
+    return grad
+
+
 def _projected_gradient_norm(params, grad, bounds):
     """Largest gradient component that a bound does not block.
 
     A component that points out of the feasible set cannot be reduced, so it
     is set to zero before the norm is taken.  This is the norm L-BFGS-B uses
-    for its own ``gtol`` test.
+    for its own ``gtol`` test.  A gradient of the wrong size or with a
+    non-finite entry gives ``nan``, which no tolerance accepts.
     """
     params = np.asarray(params, dtype=float)
     grad = np.asarray(grad, dtype=float)
@@ -618,10 +641,11 @@ def fit_family(problem, family, *, n_draws=32, seed=0, horizon=2, rates=None,
     if jac is not None:
         final_grad = jac(params)
     else:
-        final_grad = np.asarray(getattr(result, "jac", np.zeros(0)),
-                                dtype=float)
+        final_grad = _central_gradient(fun, params)
     gradient_norm = _projected_gradient_norm(params, final_grad, bounds)
-    stationary = bool(np.isfinite(gradient_norm) and gradient_norm <= gtol)
+    # ``nan`` fails this comparison, so a fit whose gradient cannot be
+    # measured is never reported as converged.
+    stationary = gradient_norm <= gtol
     return FamilyFit(
         family=family,
         spec=spec,

@@ -15,7 +15,8 @@ from SearchLibrium.maas_dynamics import DynamicsRates
 from SearchLibrium.maas_hybrid import state_path_draws
 import SearchLibrium.maas_search as maas_search
 from SearchLibrium.maas_search import (F6_PUBLIC, FAMILIES, FAMILY_SPECS,
-                                       MaaSProblem, _draws, _drop_items,
+                                       MaaSProblem, _central_gradient, _draws,
+                                       _drop_items,
                                        _jax_objective, _layout, _objective,
                                        _projected_gradient_norm, build_problem,
                                        compare_families, fit_family,
@@ -294,6 +295,16 @@ def test_fit_stops_on_the_gradient_and_records_its_norm():
     # follow the gradient and not only the optimiser status.
     if fit.converged:
         assert fit.gradient_norm <= fit.gradient_tol
+
+
+def test_central_gradient_matches_the_analytic_slope():
+    def fun(x):
+        return float(np.sum(np.asarray(x) ** 3))
+
+    point = np.array([0.5, -1.5, 2.0])
+    expected = 3.0 * point ** 2
+    np.testing.assert_allclose(_central_gradient(fun, point), expected,
+                               rtol=1e-7)
 
 
 def test_projected_gradient_norm_ignores_blocked_components():
