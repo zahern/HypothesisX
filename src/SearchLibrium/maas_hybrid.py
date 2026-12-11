@@ -101,20 +101,15 @@ def _bernoulli_loglik(observed, index):
     )
 
 
-def _check_state_shape(state, n, n_draws=None):
-    """Validate a path array of shape ``(draws, periods, n, len(STATE_NAMES))``."""
+def _check_state(state, n, n_draws):
+    """Validate a path of shape ``(n_draws, periods, n, len(STATE_NAMES))``."""
     state = np.asarray(state, dtype=float)
-    if state.ndim != 4:
-        raise ValueError(
-            "state must be (draws, periods, respondents, %d), got %d axes"
-            % (_STATE_K, state.ndim)
-        )
-    if state.shape[2] != n or state.shape[3] != _STATE_K:
+    if state.ndim != 4 or state.shape[2:] != (n, _STATE_K):
         raise ValueError(
             "state must be (draws, periods, %d, %d), got %s"
             % (n, _STATE_K, state.shape)
         )
-    if n_draws is not None and state.shape[0] != n_draws:
+    if state.shape[0] != n_draws:
         raise ValueError(
             "state has %d draws for %d likelihood draws"
             % (state.shape[0], n_draws)
@@ -122,6 +117,16 @@ def _check_state_shape(state, n, n_draws=None):
     if not np.all(np.isfinite(state)):
         raise ValueError("state must be finite")
     return state
+
+
+def _check_eta(eta, n):
+    """Validate a ``(n, R)`` latent draw block."""
+    eta = np.asarray(eta, dtype=float)
+    if eta.ndim != 2 or eta.shape[0] != n:
+        raise ValueError(
+            "eta must be (n, R) with n = %d, got %s" % (n, eta.shape)
+        )
+    return eta
 
 
 #: Dimensions of the array fields of :class:`MaaSData`.
@@ -233,11 +238,6 @@ class MaaSData:
         """Number of bundle items."""
         return int(self.items.shape[1])
 
-    @property
-    def n_cov(self):
-        """Number of covariates of the adoption equations."""
-        return int(self.cov.shape[1])
-
 
 @dataclass(frozen=True)
 class MaaSHybridLoadings:
@@ -331,7 +331,7 @@ class MaaSHybridLoadings:
             )
 
 
-def state_path_draws(rates, horizon, *, price, n_draws=8, seed=0, **initial):
+def state_path_draws(rates, horizon, *, price, n_draws=8, seed=0):
     """Draw full state paths of a short horizon, one per simulation draw.
 
     Returns an array of shape ``(n_draws, horizon + 1, n, 4)`` whose last axis
@@ -341,7 +341,7 @@ def state_path_draws(rates, horizon, *, price, n_draws=8, seed=0, **initial):
 
     Memory grows as ``n_draws * (horizon + 1) * n * 4`` numbers, which is why
     the horizon is short: 32 draws, 2 periods and 528 respondents hold about
-    1.6 MB.  ``initial`` forwards the starting state to ``simulate``.
+    1.6 MB.
     """
     horizon = int(horizon)
     if horizon < 1:
@@ -354,8 +354,7 @@ def state_path_draws(rates, horizon, *, price, n_draws=8, seed=0, **initial):
             "state path draws need a seed, so a run can be repeated"
         )
     paths = [
-        simulate(rates, horizon, price=price, seed=int(seed) + r, draw=True,
-                 **initial)
+        simulate(rates, horizon, price=price, seed=int(seed) + r, draw=True)
         for r in range(n_draws)
     ]
     return np.stack([path.states for path in paths])
@@ -410,7 +409,7 @@ def bundle_probability(loadings, data, eta, state):
     the bundle is designed.  The result is ``(n, n_items)``.
     """
     eta = _array(eta, "eta", 1)
-    state = np.asarray(state, dtype=float)
+    state = _array(state, "state", 2)
     if state.shape != (data.n, _STATE_K):
         raise ValueError(
             "state must be (%d, %d), got %s" % (data.n, _STATE_K, state.shape)
@@ -430,12 +429,8 @@ def bundle_loglik(loadings, data, eta, state, step=0):
     respondent designs the bundle.  The loop runs over draws so that only one
     draw's index array is held at a time.
     """
-    eta = np.asarray(eta, dtype=float)
-    if eta.ndim != 2 or eta.shape[0] != data.n:
-        raise ValueError(
-            "eta must be (n, R) with n = %d, got %s" % (data.n, eta.shape)
-        )
-    state = _check_state_shape(state, data.n, eta.shape[1])
+    eta = _check_eta(eta, data.n)
+    state = _check_state(state, data.n, eta.shape[1])
     out = np.empty(eta.shape)
     for draw in range(eta.shape[1]):
         index = _bundle_index(loadings, data, eta[:, draw], state[draw, step])
@@ -450,12 +445,8 @@ def adoption_loglik(loadings, data, eta, state, step=-1):
     D6, with ``fee = ADOPTION_FEE``.  ``step`` selects the period of the path,
     by default the end of the short horizon.
     """
-    eta = np.asarray(eta, dtype=float)
-    if eta.ndim != 2 or eta.shape[0] != data.n:
-        raise ValueError(
-            "eta must be (n, R) with n = %d, got %s" % (data.n, eta.shape)
-        )
-    state = _check_state_shape(state, data.n, eta.shape[1])
+    eta = _check_eta(eta, data.n)
+    state = _check_state(state, data.n, eta.shape[1])
     categories = loadings.interest_thresholds.size + 1
     if int(data.interest.max()) >= categories:
         raise ValueError(
@@ -523,7 +514,6 @@ def joint_loglik(bundle, adoption, meas=None, weights=None):
     if draws < 1:
         raise ValueError("joint_loglik needs at least one draw")
     top = np.max(total, axis=1, keepdims=True)
-    top = np.where(np.isfinite(top), top, 0.0)
     log_mean = (top + np.log(np.exp(total - top).sum(axis=1, keepdims=True))
                 )[:, 0] - math.log(draws)
     if weights is None:

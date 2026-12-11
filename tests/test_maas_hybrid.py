@@ -166,11 +166,11 @@ def test_state_path_draws_are_short_and_reproducible():
     price = np.array([20.0, 100.0, 400.0])
     first = state_path_draws(DynamicsRates(), 2, price=price, n_draws=4, seed=3)
 
-    assert first.shape == (4, 3, 3, _K)
-    np.testing.assert_array_equal(
-        first, state_path_draws(DynamicsRates(), 2, price=price, n_draws=4,
-                                seed=3))
+    again = state_path_draws(DynamicsRates(), 2, price=price, n_draws=4, seed=3)
     other = state_path_draws(DynamicsRates(), 2, price=price, n_draws=4, seed=4)
+
+    assert first.shape == (4, 3, 3, _K)
+    np.testing.assert_array_equal(first, again)
     assert not np.array_equal(first[..., 2], other[..., 2])
     assert set(np.unique(first[..., 2]).tolist()) <= {0.0, 1.0}
 
