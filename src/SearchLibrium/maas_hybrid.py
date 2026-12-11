@@ -75,6 +75,10 @@ __all__ = [
 #: Pay-as-you-go fee of D6, in dollars a month.
 ADOPTION_FEE = 10.0
 
+#: Floor for an observed-category probability before the log, as in the
+#: ordinal measurement kernel.
+_MIN_PROB = 1e-12
+
 #: Length of the state vector, the last axis of a path.
 _STATE_K = len(STATE_NAMES)
 
@@ -92,13 +96,13 @@ def _array(value, name, ndim):
 
 
 def _bernoulli_loglik(observed, index):
-    """Log density of a 0/1 observation under ``logit(index)``."""
+    """Log density of a 0/1 observation under ``logit(index)``.
+
+    ``y * index - log(1 + exp(index))`` is ``log p`` when ``y = 1`` and
+    ``log(1 - p)`` when ``y = 0``, with one ``logaddexp`` and no overflow.
+    """
     index = np.asarray(index, dtype=float)
-    return np.where(
-        np.asarray(observed, dtype=float) > 0.0,
-        -np.logaddexp(0.0, -index),
-        -np.logaddexp(0.0, index),
-    )
+    return np.asarray(observed, dtype=float) * index - np.logaddexp(0.0, index)
 
 
 def _check_state(state, n, n_draws):
@@ -247,6 +251,10 @@ class MaaSHybridLoadings:
     ----------
     item_theta
         ``(k,)`` observed-covariate tastes of the bundle items.
+    item_alpha
+        ``(n_items,)`` item intercepts, or ``None`` for none.  Each option
+        code has one stated price, so the price coefficient is shared and the
+        intercept carries the item's own popularity.
     item_beta, item_gamma, item_delta
         ``(n_items,)``, ``(n_items,)`` and ``(n_items, 4)``.  The latent
         loading, the price coefficient and the state loadings, one per item.
@@ -275,6 +283,7 @@ class MaaSHybridLoadings:
     interest_beta: float
     interest_delta: np.ndarray
     interest_thresholds: np.ndarray
+    item_alpha: np.ndarray | None = None
 
     def __post_init__(self):
         for name, ndim in _LOADING_NDIM.items():
@@ -283,6 +292,17 @@ class MaaSHybridLoadings:
         object.__setattr__(self, "interest_beta", float(self.interest_beta))
         if not math.isfinite(self.interest_beta):
             raise ValueError("interest_beta must be finite")
+        if self.item_alpha is None:
+            object.__setattr__(self, "item_alpha",
+                               np.zeros(self.item_beta.size))
+        else:
+            object.__setattr__(self, "item_alpha",
+                               _array(self.item_alpha, "item_alpha", 1))
+            if self.item_alpha.size != self.item_beta.size:
+                raise ValueError(
+                    "item_alpha has %d values for %d items"
+                    % (self.item_alpha.size, self.item_beta.size)
+                )
         if not (self.item_beta.size == self.item_gamma.size
                 == self.item_delta.shape[0]):
             raise ValueError(
@@ -396,7 +416,7 @@ def orthogonalise(values, design):
 
 def _bundle_index(loadings, data, eta, state):
     """Bundle item linear index for one draw: shape ``(n, n_items)``."""
-    base = (data.item_x @ loadings.item_theta
+    base = (loadings.item_alpha + data.item_x @ loadings.item_theta
             + loadings.item_gamma * data.item_price)
     return (base + loadings.item_beta * eta[:, None]
             + state @ loadings.item_delta.T)
@@ -426,16 +446,17 @@ def bundle_loglik(loadings, data, eta, state, step=0):
 
     ``eta`` is ``(n, R)`` and ``state`` is ``(R, horizon + 1, n, 4)``.
     ``step`` selects the period of the path, by default the start, where the
-    respondent designs the bundle.  The loop runs over draws so that only one
-    draw's index array is held at a time.
+    respondent designs the bundle.  The draws are evaluated together, so the
+    index array is ``(n, n_items, R)``.
     """
     eta = _check_eta(eta, data.n)
     state = _check_state(state, data.n, eta.shape[1])
-    out = np.empty(eta.shape)
-    for draw in range(eta.shape[1]):
-        index = _bundle_index(loadings, data, eta[:, draw], state[draw, step])
-        out[:, draw] = _bernoulli_loglik(data.items, index).sum(axis=1)
-    return out
+    base = (loadings.item_alpha + data.item_x @ loadings.item_theta
+            + loadings.item_gamma * data.item_price)          # (n, items)
+    index = (base[:, :, None]
+             + loadings.item_beta[None, :, None] * eta[:, None, :]
+             + np.einsum("ik,rnk->nir", loadings.item_delta, state[:, step]))
+    return _bernoulli_loglik(data.items[:, :, None], index).sum(axis=1)
 
 
 def adoption_loglik(loadings, data, eta, state, step=-1):
@@ -460,21 +481,18 @@ def adoption_loglik(loadings, data, eta, state, step=-1):
         np.full(data.n, loadings.adoption_gamma[1] * ADOPTION_FEE),
     ])
     interest_base = data.cov @ loadings.interest_pi
-    codes = data.interest.astype(int)[:, None]
-    out = np.empty(eta.shape)
-    for draw in range(eta.shape[1]):
-        here = state[draw, step]
-        index = (base + loadings.adoption_beta * eta[:, draw][:, None]
-                 + cost + here @ loadings.adoption_delta.T)
-        loglik = (_bernoulli_loglik(data.purchase, index[:, 0])
-                  + _bernoulli_loglik(data.payg, index[:, 1]))
-        predictor = (interest_base + loadings.interest_beta * eta[:, draw]
-                     + here @ loadings.interest_delta)
-        p = ordinal_probabilities(predictor, loadings.interest_thresholds,
-                                  "logit")
-        loglik = loglik + np.log(np.take_along_axis(p, codes, axis=1)[:, 0])
-        out[:, draw] = loglik
-    return out
+    codes = data.interest.astype(int)[:, None, None]
+    here = state[:, step]                                     # (R, n, 4)
+    index = (base[:, :, None] + cost[:, :, None]
+             + loadings.adoption_beta[None, :, None] * eta[:, None, :]
+             + np.einsum("jk,rnk->njr", loadings.adoption_delta, here))
+    loglik = (_bernoulli_loglik(data.purchase[:, None], index[:, 0, :])
+              + _bernoulli_loglik(data.payg[:, None], index[:, 1, :]))
+    predictor = (interest_base[:, None] + loadings.interest_beta * eta
+                 + np.einsum("k,rnk->nr", loadings.interest_delta, here))
+    p = ordinal_probabilities(predictor, loadings.interest_thresholds, "logit")
+    picked = np.take_along_axis(p, codes, axis=2)[:, :, 0]
+    return loglik + np.log(np.maximum(picked, _MIN_PROB))
 
 
 def joint_loglik(bundle, adoption, meas=None, weights=None):

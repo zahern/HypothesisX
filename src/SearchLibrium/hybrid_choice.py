@@ -99,6 +99,15 @@ def _ordinal_prob(eta, thresholds, distr, xp):
     return _cdf(cut[1:] - z, distr, xp) - _cdf(cut[:-1] - z, distr, xp)
 
 
+def ordinal_probabilities_xp(eta, thresholds, distr, xp):
+    """Category probabilities of an ordinal item under numpy or jax.
+
+    The numpy entry point is :func:`ordinal_probabilities`, which also
+    validates its inputs; this one is for code that runs inside a trace.
+    """
+    return _ordinal_prob(eta, thresholds, distr, xp)
+
+
 def ordinal_probabilities(eta, thresholds, distr="logit"):
     """Category probabilities of an ordinal measurement item (numpy).
 
@@ -118,6 +127,105 @@ def ordinal_probabilities(eta, thresholds, distr="logit"):
     return _ordinal_prob(eta, thresholds, distr, np)
 
 
+def ordinal_start(vals, n_cat, distr="logit"):
+    """Starting increments for one ordinal item, from its marginal."""
+    from scipy import stats as _stats
+
+    counts = np.bincount(np.asarray(vals, dtype=int), minlength=n_cat)
+    cum = np.cumsum(counts.astype(float))[:-1] / max(float(counts.sum()), 1)
+    cum = np.clip(cum, 0.02, 0.98)
+    quantile = _stats.norm.ppf if distr == "probit" else _stats.logistic.ppf
+    tau = np.asarray(quantile(cum), dtype=float)
+    inc = np.zeros(n_cat - 1)
+    inc[0] = tau[0]
+    inc[1:] = np.maximum(np.diff(tau), 0.05)
+    return inc
+
+
+def _block(push, entries):
+    """Push ``(name, value, bound)`` triples and return their slice."""
+    start = stop = None
+    for name, value, bound in entries:
+        index = push(name, value, bound)
+        if start is None:
+            start = index
+        stop = index + 1
+    return slice(start, stop) if start is not None else slice(0, 0)
+
+
+def latent_layout(latent_spec, ind, ind_names, z_names, push):
+    """Build the latent-variable part of a parameter layout.
+
+    ``push(name, value, bound)`` appends one parameter and returns its index;
+    the caller owns the parameter vector.  ``ind`` is the ``(n, n_ind)``
+    indicator matrix and ``ind_names`` its columns.  Returns the ``lvs``
+    entries that :func:`latent_measurement` reads.
+    """
+    lvs = []
+    ind_pos = {name: i for i, name in enumerate(ind_names)}
+    for lv, spec in latent_spec.items():
+        ordinal = spec["ordinal"]
+        entry = {
+            "name": lv,
+            "distr": spec["distr"],
+            "z": tuple(z_names.index(z) for z in spec["structural"]),
+        }
+        entry["gamma"] = _block(push, [
+            (f"gamma_{lv}_{z}", 0.0, (None, None))
+            for z in spec["structural"]])
+
+        # Gaussian items keep a free intercept and error scale. Ordinal items
+        # get neither: tau carries the item location and the error scale is
+        # one, so lambda is identified against Var(zeta) = 1.
+        # alpha_pos/logsigma_pos map an indicator index to its slot in the
+        # compact Gaussian block; ordinal items have no slot.
+        entry["alpha_pos"] = {}
+        alpha = []
+        for mi, name in enumerate(spec["indicators"]):
+            if name in ordinal:
+                continue
+            entry["alpha_pos"][mi] = len(alpha)
+            alpha.append((f"alpha_{lv}_{name}",
+                          float(np.mean(ind[:, ind_pos[name]])),
+                          (None, None)))
+        entry["alpha"] = _block(push, alpha)
+
+        entry["lambda"] = _block(push, [
+            (f"lambda_{lv}_{name}", 1.0, (None, None))
+            for name in spec["indicators"]])
+
+        entry["logsigma_pos"] = {}
+        sigma = []
+        for mi, name in enumerate(spec["indicators"]):
+            if name in ordinal:
+                continue
+            entry["logsigma_pos"][mi] = len(sigma)
+            sd = float(np.std(ind[:, ind_pos[name]]))
+            if not np.isfinite(sd) or sd <= 0:
+                sd = 1.0
+            sigma.append((f"sigma_{lv}_{name}",
+                          math.log(max(0.5 * sd, 1e-3)), (-6.0, 6.0)))
+        entry["logsigma"] = _block(push, sigma)
+
+        entry["ordinal_items"] = {}
+        for mi, name in enumerate(spec["indicators"]):
+            n_cat = ordinal.get(name)
+            if n_cat is None:
+                continue
+            inc = ordinal_start(ind[:, ind_pos[name]], n_cat, spec["distr"])
+            # First increment is the level of tau_1 (free); the later ones are
+            # gaps and cannot be negative.
+            entry["ordinal_items"][mi] = _block(push, [
+                (f"tau_{lv}_{name}_{k + 1}", float(inc[k]),
+                 (None, None) if k == 0 else (1e-6, None))
+                for k in range(n_cat - 1)])
+
+        entry["indicators"] = tuple(ind_pos[name]
+                                    for name in spec["indicators"])
+        lvs.append(entry)
+    return lvs
+
+
 # ----------------------------------------------------------------------
 # likelihood kernel (shared by the NumPy and JAX paths)
 # ----------------------------------------------------------------------
@@ -128,15 +236,15 @@ def _lse(a, axis, xp):
     return xp.log(xp.sum(xp.exp(a - amax), axis=axis, keepdims=True)) + amax
 
 
-def _hybrid_components(params, blocks, layout, xp):
-    """Return (log measurement density, log choice probabilities).
+def latent_measurement(params, blocks, layout, xp):
+    """Log measurement density of the latent variables, shape (n, R).
 
-    ``log_meas`` has shape (n_cases, n_draws); ``logp`` has shape
-    (n_cases, n_alts, n_draws).
+    Also returns the latent draws: one ``(n, R)`` array per latent variable,
+    so a caller can put them into a utility.  ``blocks`` needs ``ind``, ``Z``
+    and ``zeta``; ``layout`` needs the ``lvs`` entries that
+    :func:`latent_layout` builds.
     """
-    theta = params[layout['theta']].reshape(layout['K'])
-    V = xp.dot(blocks['util'], theta)                    # (n, j)
-    n, j = V.shape
+    n = blocks['ind'].shape[0]
     r = blocks['zeta'].shape[0]
     log_meas = xp.zeros((n, r))
     etas = []
@@ -166,6 +274,19 @@ def _hybrid_components(params, blocks, layout, xp):
             resid = (blocks['ind'][:, col][:, None] - mu) / sd
             log_meas = (log_meas - 0.5 * resid * resid
                         - xp.log(sd) - 0.5 * _LOG_2PI)
+    return log_meas, etas
+
+
+def _hybrid_components(params, blocks, layout, xp):
+    """Return (log measurement density, log choice probabilities).
+
+    ``log_meas`` has shape (n_cases, n_draws); ``logp`` has shape
+    (n_cases, n_alts, n_draws).
+    """
+    theta = params[layout['theta']].reshape(layout['K'])
+    V = xp.dot(blocks['util'], theta)                    # (n, j)
+    r = blocks['zeta'].shape[0]
+    log_meas, etas = latent_measurement(params, blocks, layout, xp)
 
     V3 = V[:, :, None] * xp.ones((1, 1, r))
     terms = layout['beta_terms']
@@ -615,20 +736,6 @@ class HybridChoiceModel(DiscreteChoiceModel):
         util[case_idx, alt_inv, :] = design
         return util, names
 
-    def _ordinal_start(self, vals, n_cat, distr):
-        """Starting increments for one ordinal item, from its marginal."""
-        from scipy import stats as _stats
-
-        counts = np.bincount(np.asarray(vals, dtype=int), minlength=n_cat)
-        cum = np.cumsum(counts.astype(float))[:-1] / max(float(counts.sum()), 1)
-        cum = np.clip(cum, 0.02, 0.98)
-        quantile = _stats.norm.ppf if distr == "probit" else _stats.logistic.ppf
-        tau = np.asarray(quantile(cum), dtype=float)
-        inc = np.zeros(n_cat - 1)
-        inc[0] = tau[0]
-        inc[1:] = np.maximum(np.diff(tau), 0.05)
-        return inc
-
     def _make_draws(self, n_lv):
         """Antithetic standard-normal draws, shape (n_draws, n_lv)."""
         r = max(4, int(self.n_draws))
@@ -642,7 +749,6 @@ class HybridChoiceModel(DiscreteChoiceModel):
         """Parameter vector layout, coefficient names, start, bounds."""
         layout = {"lvs": []}
         names, x0, bounds = [], [], []
-        ind_pos = {n: i for i, n in enumerate(ind_names)}
 
         def push(name, value, bound=(None, None)):
             names.append(name)
@@ -650,66 +756,8 @@ class HybridChoiceModel(DiscreteChoiceModel):
             bounds.append(bound)
             return len(names) - 1
 
-        for lv in lv_names:
-            spec = self.latent_spec[lv]
-            ordinal = spec["ordinal"]
-            zcols = [z_names.index(z) for z in spec["structural"]]
-            entry = {"name": lv, "z": tuple(zcols), "distr": spec["distr"]}
-            start, stop = len(names), len(names) + len(zcols)
-            for z in spec["structural"]:
-                push(f"gamma_{lv}_{z}", 0.0)
-            entry["gamma"] = slice(start, stop)
-
-            # Gaussian items keep a free intercept and error scale. Ordinal
-            # items get neither: tau carries the item location and the error
-            # scale is one, so lambda is identified against Var(zeta) = 1.
-            # alpha_pos/logsigma_pos map an indicator index to its slot in the
-            # compact Gaussian block; ordinal items have no slot.
-            start = len(names)
-            entry["alpha_pos"] = {}
-            for mi, ind in enumerate(spec["indicators"]):
-                if ind in ordinal:
-                    continue
-                entry["alpha_pos"][mi] = len(names) - start
-                push(f"alpha_{lv}_{ind}",
-                     float(np.mean(self.ind[:, ind_pos[ind]])))
-            entry["alpha"] = slice(start, len(names))
-
-            start = len(names)
-            for ind in spec["indicators"]:
-                push(f"lambda_{lv}_{ind}", 1.0)
-            entry["lambda"] = slice(start, len(names))
-
-            start = len(names)
-            entry["logsigma_pos"] = {}
-            for mi, ind in enumerate(spec["indicators"]):
-                if ind in ordinal:
-                    continue
-                entry["logsigma_pos"][mi] = len(names) - start
-                sd = float(np.std(self.ind[:, ind_pos[ind]]))
-                if not np.isfinite(sd) or sd <= 0:
-                    sd = 1.0
-                push(f"sigma_{lv}_{ind}", math.log(max(0.5 * sd, 1e-3)),
-                     (-6.0, 6.0))
-            entry["logsigma"] = slice(start, len(names))
-
-            entry["ordinal_items"] = {}
-            for mi, ind in enumerate(spec["indicators"]):
-                n_cat = ordinal.get(ind)
-                if n_cat is None:
-                    continue
-                inc = self._ordinal_start(self.ind[:, ind_pos[ind]], n_cat,
-                                          spec["distr"])
-                start = len(names)
-                for k in range(n_cat - 1):
-                    # First increment is the level of tau_1 (free); the later
-                    # ones are gaps and cannot be negative.
-                    push(f"tau_{lv}_{ind}_{k + 1}", float(inc[k]),
-                         (None, None) if k == 0 else (1e-6, None))
-                entry["ordinal_items"][mi] = slice(start, len(names))
-
-            entry["indicators"] = tuple(ind_pos[i] for i in spec["indicators"])
-            layout["lvs"].append(entry)
+        layout["lvs"] = latent_layout(self.latent_spec, self.ind, ind_names,
+                                      z_names, push)
 
         beta_terms = []
         for lv in self.choice_lvs:
