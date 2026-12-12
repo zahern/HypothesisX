@@ -35,10 +35,15 @@ on:
     # notebooks and result files wait for the next real code change, which
     # carries them into that release.
     paths:
-      - "src/**"          # package code, version.txt, packaged data/*.csv
-      - "pyproject.toml"  # metadata, dependencies, build settings
-      - "MANIFEST.in"     # sdist contents
-      - "LICENSE"         # license file shipped in the wheel
+      # Name the package folder, not all of src/: src/ also holds notebooks,
+      # sa_runs result files and ad-hoc scripts that neither artifact carries.
+      - "src/SearchLibrium/**"  # package code, version.txt, packaged data/*.csv
+      - "pyproject.toml"        # metadata, dependencies, build settings
+      - "MANIFEST.in"           # sdist contents
+      - "LICENSE"               # license file shipped in the wheel
+      # src/SearchLibrium/bhhh/ has no __init__.py, so it is not a package and
+      # ships in neither the wheel nor the sdist.
+      - "!src/SearchLibrium/bhhh/**"
       # Markdown under src/ is documentation, not package data: the wheel and
       # sdist carry version.txt, data/*.csv, LICENSE and the root README only,
       # so a .md-only push waits for the next code change like other docs.
