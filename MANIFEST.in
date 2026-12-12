@@ -1,3 +1,7 @@
 include README.md
 include src/SearchLibrium/version.txt
 recursive-include src/SearchLibrium/data *.csv
+
+# setuptools adds tests/test*.py to the sdist by default. The sdist carries the
+# package, README, LICENSE and project metadata, not the test suite.
+prune tests
