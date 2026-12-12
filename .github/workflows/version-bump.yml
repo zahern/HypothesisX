@@ -8,9 +8,12 @@ name: Auto version bump
 #
 # Guards:
 # 1. Path filter: a push that only changes workflows, scripts, tests or docs
-#    leaves the wheel unchanged, so it must not create a PyPI release. The
-#    'paths' list names every file that changes the built distribution; keep
-#    it complete, or a real package change will never be released.
+#    must not create a PyPI release. The 'paths' list names every file that
+#    changes the built distribution; keep it complete, or a package change
+#    only reaches PyPI with the next release. A root README change updates the
+#    PyPI description, and that also ships with the next release. GitHub
+#    matches a push against a capped list of changed files, so a very large
+#    push can miss the filter; the next package push then carries the change.
 # 2. If the HEAD commit message already starts with "[skip ci]" (i.e. this
 #    workflow triggered itself) the bump job exits immediately to prevent an
 #    infinite loop.
@@ -36,6 +39,10 @@ on:
       - "pyproject.toml"  # metadata, dependencies, build settings
       - "MANIFEST.in"     # sdist contents
       - "LICENSE"         # license file shipped in the wheel
+      # Markdown under src/ is documentation, not package data: the wheel and
+      # sdist carry version.txt, data/*.csv, LICENSE and the root README only,
+      # so a .md-only push waits for the next code change like other docs.
+      - "!**/*.md"
 
 jobs:
   bump:
