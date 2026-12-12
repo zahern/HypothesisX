@@ -1,20 +1,26 @@
 name: Auto version bump
 
-# Runs on every push to main.
+# Runs on a push to main that changes the built package.
 # Uses bumpver (already configured in pyproject.toml) to increment the patch
 # version, writes the new version to pyproject.toml and
 # src/SearchLibrium/version.txt, then commits and pushes
 # "[skip ci] Bump version X → Y". The bump job does nothing else.
 #
-# Guard: if the HEAD commit message already starts with "[skip ci]"
-# (i.e. this workflow triggered itself) the bump job exits immediately to
-# prevent an infinite loop.
+# Guards:
+# 1. Path filter: a push that only changes workflows, scripts, tests or docs
+#    leaves the wheel unchanged, so it must not create a PyPI release. The
+#    'paths' list names every file that changes the built distribution; keep
+#    it complete, or a real package change will never be released.
+# 2. If the HEAD commit message already starts with "[skip ci]" (i.e. this
+#    workflow triggered itself) the bump job exits immediately to prevent an
+#    infinite loop.
 #
-# The "heal" job owns all tagging and publishing. It runs on every push to
-# main, after the bump job, and tags and publishes any bump commit on main
-# that has no tag yet. That covers the new bump commit, and it also repairs a
-# bump commit that lost its tag step (see run 48235089238). One copy of the
-# tag-and-publish logic means one publish run per version.
+# The "heal" job owns all tagging and publishing. It runs after the bump job
+# on the same push, and tags and publishes any bump commit on main that has
+# no tag yet. That covers the new bump commit, and it also repairs a bump
+# commit that lost its tag step (see run 48235089238). One copy of the
+# tag-and-publish logic means one publish run per version. A push that the
+# path filter ignores also skips healing; the next package push repairs it.
 
 on:
   push:
@@ -22,6 +28,14 @@ on:
     # Do NOT create version bumps for tag pushes.
     tags-ignore:
       - "**"
+    # Only package changes release. Workflows, scripts, tests, README/docs,
+    # notebooks and result files wait for the next real code change, which
+    # carries them into that release.
+    paths:
+      - "src/**"          # package code, version.txt, packaged data/*.csv
+      - "pyproject.toml"  # metadata, dependencies, build settings
+      - "MANIFEST.in"     # sdist contents
+      - "LICENSE"         # license file shipped in the wheel
 
 jobs:
   bump:
