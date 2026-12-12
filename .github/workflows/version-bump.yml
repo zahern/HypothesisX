@@ -35,9 +35,11 @@ on:
     # notebooks and result files wait for the next real code change, which
     # carries them into that release.
     paths:
-      # Name the package folder, not all of src/: src/ also holds notebooks,
+      # Name the package folders, not all of src/: src/ also holds notebooks,
       # sa_runs result files and ad-hoc scripts that neither artifact carries.
-      - "src/SearchLibrium/**"  # package code, version.txt, packaged data/*.csv
+      # SearchLibrium* follows the build rule in pyproject.toml (include =
+      # ["SearchLibrium*"]), so a future sibling package still triggers.
+      - "src/SearchLibrium*/**"  # package code, version.txt, packaged data/*.csv
       - "pyproject.toml"        # metadata, dependencies, build settings
       - "MANIFEST.in"           # sdist contents
       - "LICENSE"               # license file shipped in the wheel
