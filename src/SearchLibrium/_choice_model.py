@@ -686,7 +686,12 @@ class DiscreteChoiceModel(ABC):
         # variables), standard errors collapse to ~zero.  Penalise
         # proportionally to BIC so the search can still rank these models
         # against each other rather than rejecting them outright.
+        # A fit that already failed (``converged`` False, ``loglik`` -inf)
+        # must not collect this penalty: the penalty ranks designs the
+        # optimiser reported as converged, and adding it to a dead fit only
+        # hides the failure behind a finite-looking score.
         if (not getattr(self, '_pure_mnl_information_criteria', False)
+                and bool(getattr(self, 'converged', True))
                 and (not std_err_estimated or np.all(np.abs(self.stderr) < 1e-8))):
             sv_penalty = max(200.0, min(0.05 * abs(self.bic), 2000.0))
             self.aic += sv_penalty

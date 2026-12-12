@@ -27,7 +27,8 @@ All three share the base :class:`_LarchBase`:
   ridge-aware inference via :mod:`larch_compat`, optional elastic-net
   estimation penalty via :mod:`regularization`;
 * ``fit()`` never raises — failures record ``converged=False`` with
-  ``loglik=-inf`` so the search simply ranks the spec last.
+  ``loglik=-inf`` so the search simply ranks the spec last, and they emit a
+  ``RuntimeWarning`` plus ``model.fit_failure`` so the cause is never hidden.
 
 ``larch`` is an *optional* dependency (``pip install 'SearchLibrium[larch]'``).
 Importing this module without larch installed is fine; ``setup()`` raises an
@@ -337,6 +338,7 @@ class _LarchBase(DiscreteChoiceModel):
         self.draw_seed = int(draw_seed)
         self.common_draws = bool(common_draws)
         self.float_dtype = np.dtype(float_dtype).type
+        self.fit_failure = None
         self.structural_equations = dict(structural_equations or {})
         self.randvars = dict(randvars or {})
         self.corvars = list(corvars or [])
@@ -511,6 +513,9 @@ class _LarchBase(DiscreteChoiceModel):
             ok = bool(np.isfinite(ll) and optimizer_success)
         except Exception as e:  # noqa: BLE001
             logger.debug("larch finalize failed: %r", e)
+            self._warn_fit_failure(
+                f"Larch result extraction failed: {e!r}. The fit is recorded "
+                f"as failed.")
             ok, vals = False, np.zeros(len(coeff_names))
             se, ll = np.zeros(len(coeff_names)), float("-inf")
             optimizer_nit = 0
@@ -540,7 +545,34 @@ class _LarchBase(DiscreteChoiceModel):
             self.pred_prob = np.array([])
         return self
 
-    def _fail(self, coeff_names, sample_size):
+    def _warn_fit_failure(self, message):
+        """Record why a fit failed and warn, so the cause cannot stay hidden."""
+        self.fit_failure = str(message)
+        warnings.warn(message, RuntimeWarning, stacklevel=3)
+
+    def _check_optimizer_result(self, model, result):
+        """Warn when Larch reports a failed optimiser or a bad loglike."""
+        try:
+            success = bool(result.get("success", True))
+            detail = str(result.get("message", "") or "")
+        except AttributeError:  # a bare result object with no .get
+            success, detail = True, ""
+        try:
+            loglik = float(model.loglike())
+        except Exception:  # noqa: BLE001
+            loglik = float("-inf")
+        if success and np.isfinite(loglik):
+            self.fit_failure = None
+            return
+        suffix = f" ({detail})" if detail else ""
+        self._warn_fit_failure(
+            f"Larch optimiser did not converge{suffix}: success={success}, "
+            f"loglik={loglik!r}. The fit is recorded as failed and must not "
+            f"be ranked as a valid specification.")
+
+    def _fail(self, coeff_names, sample_size, reason=None):
+        self._warn_fit_failure(
+            reason or "Larch fit failed; see the debug log for the cause.")
         n = max(len(coeff_names), 0)
         self.Kf, self.Kr = n, 0
         self.Kftrans = self.Krtrans = self.Kchol = self.Kbw = 0
@@ -563,6 +595,7 @@ class _LarchBase(DiscreteChoiceModel):
             },
         )
         model._sl_optimizer_result = result
+        self._check_optimizer_result(model, result)
         return result
 
 
@@ -603,11 +636,12 @@ class LarchMNL(_LarchBase):
             self._larch_model = m
             return self._finalize(m, names, self.sample_size)
         except Exception as e:  # noqa: BLE001
-            logger.debug("LarchMNL.fit failed: %r", e)
+            logger.debug("LarchMNL.fit failed: %r", e, exc_info=True)
             names = [f"B_{v}" for v in self.varnames]
             if self.fit_intercept:
                 names += [f"ASC_{a}" for a in self.alt_codes if int(a) != int(self.base_alt)]
-            return self._fail(names, self.sample_size)
+            return self._fail(names, self.sample_size,
+                              reason=f"LarchMNL.fit failed: {e!r}")
     # }
 
 
@@ -682,9 +716,10 @@ class LarchNestedLogit(_LarchBase):
             self._larch_model = m
             return self._finalize(m, names, self.sample_size)
         except Exception as e:  # noqa: BLE001
-            logger.debug("LarchNestedLogit.fit failed: %r", e)
+            logger.debug("LarchNestedLogit.fit failed: %r", e, exc_info=True)
             names = [f"B_{v}" for v in self.varnames]
-            return self._fail(names, self.sample_size)
+            return self._fail(names, self.sample_size,
+                              reason=f"LarchNestedLogit.fit failed: {e!r}")
     # }
 
 
@@ -823,9 +858,10 @@ class LarchMixedLogit(_LarchBase):
             self._larch_model = m
             return self._finalize(m, names, self.sample_size)
         except Exception as e:  # noqa: BLE001
-            logger.debug("LarchMixedLogit.fit failed: %r", e)
+            logger.debug("LarchMixedLogit.fit failed: %r", e, exc_info=True)
             names = [f"B_{v}" for v in self.varnames]
-            return self._fail(names, self.sample_size)
+            return self._fail(names, self.sample_size,
+                              reason=f"LarchMixedLogit.fit failed: {e!r}")
     # }
 
 
@@ -1069,7 +1105,9 @@ class LarchLatentClass(_LarchBase):
                 for c, spec in enumerate(self.class_params_spec)
                 for v in spec
             ]
-            return self._fail(names, self.sample_size)
+            return self._fail(names, self.sample_size,
+                              reason=f"LarchLatentClass.fit failed: "
+                                     f"{e!r}")
 
 
 def _symmetry_break_latent_class(latent, num_classes, class_param_names=None,
