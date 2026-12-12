@@ -49,6 +49,22 @@ jobs:
         if: matrix.python-version == '3.12'
         run: pytest tests/ -q
 
+  biogeme:
+    name: Biogeme 3.3 hybrid parity (Python 3.12)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev,biogeme]"
+      # The parity tests are the external check of the ICLV likelihood, so a
+      # skip here (Biogeme missing) means nothing was compared; fail instead.
+      - name: Run the hybrid benchmark tests (a skip counts as a failure)
+        run: python -m pytest tests/test_hybrid_benchmark.py -q -p tests.no_skips_plugin
+
   larch:
     name: Larch 6.0.46 integration (Python 3.12)
     runs-on: ubuntu-latest

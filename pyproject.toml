@@ -116,6 +116,12 @@ abm = [
     "lifelines",
     "pylogit",
 ]
+biogeme = [
+    # Cross-implementation check of the hybrid choice (ICLV) likelihood in
+    # tests/test_hybrid_benchmark.py.  Biogeme 3.3 pulls pytensor, numpyro and
+    # pymc, so it stays out of ``dev``; only the dedicated CI job installs it.
+    "biogeme>=3.3,<3.4; python_version >= '3.10'",
+]
 dev = [
     "black",
     "bumpver",

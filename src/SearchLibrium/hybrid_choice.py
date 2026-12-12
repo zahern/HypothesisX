@@ -335,7 +335,10 @@ class HybridChoiceModel(DiscreteChoiceModel):
     * The latent variable is integrated by simulation over ``n_draws`` draws,
       so estimates shift slightly with ``draw_seed`` and are not comparable
       across different draw counts.
-    * No external benchmark comparison has been run against this estimator.
+    * The likelihood kernel is benchmarked against Biogeme 3.3 and against an
+      exact Gauss-Hermite integral in ``tests/test_hybrid_benchmark.py``.  No
+      fitted-estimate comparison with Apollo or Biogeme has been run, so the
+      estimates themselves are checked against data-generating truth only.
 
     Identification
     --------------
