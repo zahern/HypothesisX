@@ -336,9 +336,15 @@ class HybridChoiceModel(DiscreteChoiceModel):
       so estimates shift slightly with ``draw_seed`` and are not comparable
       across different draw counts.
     * The likelihood kernel is benchmarked against Biogeme 3.3 and against an
-      exact Gauss-Hermite integral in ``tests/test_hybrid_benchmark.py``.  No
-      fitted-estimate comparison with Apollo or Biogeme has been run, so the
-      estimates themselves are checked against data-generating truth only.
+      exact Gauss-Hermite integral in ``tests/test_hybrid_benchmark.py``.  A
+      one-off fitted comparison with Biogeme 3.3 on a two-indicator model with
+      the same draws matched the estimates to about 1e-5 and Biogeme's
+      classical standard errors to about 3e-4 relative (see the README status
+      table).
+    * Reported standard errors are the classical ones, from the inverse of a
+      numeric Hessian.  There is no robust (sandwich) option, so they do not
+      match Biogeme's robust errors, which differ from its classical errors by
+      up to 19% on that fit.
 
     Identification
     --------------
