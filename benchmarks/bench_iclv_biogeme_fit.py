@@ -9,9 +9,9 @@ pytest and no CI job runs it.
 
 The numbers quoted in the README status table and the ``HybridChoiceModel``
 docstring come from this script (estimates within about 1e-5, classical
-standard errors within about 3e-4 relative).  Biogeme also reports robust
-(sandwich) errors, which differ from its classical ones; the model reports
-classical errors only.
+standard errors within about 3e-4 relative, robust errors within about 1e-3).  Biogeme reports the classical errors and the robust (sandwich)
+ones; the model reports the classical errors in ``stderr`` and the robust ones
+in ``robust_se``, so both columns are compared here.
 
 Run from the repository root:
 
@@ -58,6 +58,7 @@ TRUTH = {"gamma_att_z": 0.5, "lambda_att_lik": 1.1, "tau_att_lik_1": -0.6,
 #: tolerances that make the script fail when the two implementations drift
 TOL_ESTIMATE = 1e-3
 TOL_CLASSICAL_SE = 1e-2
+TOL_ROBUST_SE = 1e-2
 
 
 def make_data(seed=SEED):
@@ -205,38 +206,41 @@ def main():
     names = [str(n) for n in model.coeff_names]
     ours_est = np.asarray(model.coeff_est, dtype=float)
     ours_se = np.asarray(model.stderr, dtype=float)
+    ours_robust = np.asarray(model.robust_se, dtype=float)
     print("\nours: converged=%s joint_loglik=%.6f iters=%d"
           % (model.converged, model.joint_loglik, model.total_iter))
 
     res = fit_biogeme(data, model)
     bio_est, bio_classical, bio_robust = _standard_errors(res)
 
-    print("\n%-18s %8s %10s %10s %9s | %9s %9s"
+    print("\n%-18s %8s %10s %10s %9s | %9s %9s | %9s %9s"
           % ("param", "truth", "ours", "biogeme", "diff",
-             "se_ours", "se_bio_class"))
+             "se_ours", "se_bio", "rob_ours", "rob_bio"))
     max_est, max_se, max_rob = 0.0, 0.0, 0.0
     for i, name in enumerate(names):
         diff = ours_est[i] - float(bio_est[name])
-        print("%-18s %8.4f %10.6f %10.6f %9.2e | %9.5f %9.5f"
+        print("%-18s %8.4f %10.6f %10.6f %9.2e | %9.5f %9.5f | %9.5f %9.5f"
               % (name, TRUTH[name], ours_est[i], float(bio_est[name]), diff,
-                 ours_se[i], bio_classical[name]))
+                 ours_se[i], bio_classical[name],
+                 ours_robust[i], bio_robust[name]))
         max_est = max(max_est, abs(diff))
         max_se = max(max_se, abs(ours_se[i] / bio_classical[name] - 1.0))
-        max_rob = max(max_rob, abs(ours_se[i] / bio_robust[name] - 1.0))
+        max_rob = max(max_rob, abs(ours_robust[i] / bio_robust[name] - 1.0))
 
     bio_vec = np.array([float(bio_est[n]) for n in names])
     ll_at_bio = -float(_hybrid_negloglik(bio_vec, model._blocks, model._layout, np))
 
     print("\nmax |estimate diff|                       = %.2e" % max_est)
     print("max |SE ratio - 1| vs classical errors   = %.2e" % max_se)
-    print("max |SE ratio - 1| vs robust errors      = %.2e" % max_rob)
+    print("max |robust SE ratio - 1|                = %.2e" % max_rob)
     print("ours joint LL at our estimate            = %.6f" % model.joint_loglik)
     print("ours joint LL at biogeme estimate        = %.6f" % ll_at_bio)
     print("biogeme final loglikelihood              = %.6f" % res.final_loglikelihood)
 
-    ok = max_est < TOL_ESTIMATE and max_se < TOL_CLASSICAL_SE
-    print("\n%s" % ("OK: estimates and classical errors agree"
-                    if ok else "DRIFT: estimates or classical errors moved"))
+    ok = (max_est < TOL_ESTIMATE and max_se < TOL_CLASSICAL_SE
+          and max_rob < TOL_ROBUST_SE)
+    print("\n%s" % ("OK: estimates, classical errors and robust errors agree"
+                    if ok else "DRIFT: estimates or standard errors moved"))
     return 0 if ok else 1
 
 

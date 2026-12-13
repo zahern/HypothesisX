@@ -310,12 +310,21 @@ def _check_parameters(params):
             % (bad, float(params[bad])))
 
 
-def _hybrid_negloglik(params, blocks, layout, xp):
+def _hybrid_case_negloglik(params, blocks, layout, xp):
+    """Negative log-likelihood contribution of each case, shape (n,).
+
+    The sum over cases is :func:`_hybrid_negloglik`.  Kept apart because the
+    sandwich covariance needs the per-case scores.
+    """
     log_meas, logp = _hybrid_components(params, blocks, layout, xp)
     logp_chosen = xp.sum(blocks['onehot'][:, :, None] * logp, axis=1)
     joint = log_meas + logp_chosen                        # (n, r)
     ll_n = _lse(joint, 1, xp)[:, 0] - math.log(log_meas.shape[1])
-    return -xp.sum(blocks['weights'] * ll_n)
+    return -blocks['weights'] * ll_n
+
+
+def _hybrid_negloglik(params, blocks, layout, xp):
+    return xp.sum(_hybrid_case_negloglik(params, blocks, layout, xp))
 
 
 # ----------------------------------------------------------------------
@@ -338,13 +347,16 @@ class HybridChoiceModel(DiscreteChoiceModel):
     * The likelihood kernel is benchmarked against Biogeme 3.3 and against an
       exact Gauss-Hermite integral in ``tests/test_hybrid_benchmark.py``.  A
       one-off fitted comparison with Biogeme 3.3 on a two-indicator model with
-      the same draws matched the estimates to about 1e-5 and Biogeme's
-      classical standard errors to about 3e-4 relative; rerun it with
+      the same draws matched the estimates to about 1e-5, Biogeme's
+      classical standard errors to about 3e-4 relative and its robust errors
+      to about 6e-4; rerun it with
       ``python benchmarks/bench_iclv_biogeme_fit.py``.
-    * Reported standard errors are the classical ones, from the inverse of a
-      numeric Hessian.  There is no robust (sandwich) option, so they do not
-      match Biogeme's robust errors, which differ from its classical errors by
-      up to 19% on that fit.
+    * ``stderr`` is the classical standard error, from the inverse of a
+      numeric Hessian.  ``setup(robust=True)`` reports the sandwich instead:
+      ``Hinv @ (sum_i s_i s_i') @ Hinv``, with ``s_i`` the numeric score of
+      case ``i``.  The robust errors carry the simulation noise of the draws.
+      On the benchmark fit they matched Biogeme's robust column to about
+      6e-4 relative, and its classical column to about 3e-4.
 
     Identification
     --------------
@@ -370,12 +382,19 @@ class HybridChoiceModel(DiscreteChoiceModel):
         self._blocks = None
         self._jax_ok = False
         self.gradient_engine = "numeric"
+        # Inference: classical (Hessian) errors unless robust=True is asked
+        # for, in which case the sandwich replaces them in stderr.
+        self.robust = False
+        self.robust_varcov = None
+        self.robust_se = None
+        self.stderr_classical = None
 
     # -- setup ---------------------------------------------------------
     def setup(self, X=None, y=None, varnames=None, alts=None, ids=None,
               isvars=None, avail=None, weights=None, base_alt=None,
               fit_intercept=True, latent_spec=None, choice_lvs=None,
               case_ids=None, case_frame=None, n_draws=32, draw_seed=0,
+              robust=False,
               maxiter=2000, ftol=1e-6, gtol=1e-6, init_coeff=None,
               **kwargs):
         """Prepare the hybrid choice model.
@@ -403,6 +422,11 @@ class HybridChoiceModel(DiscreteChoiceModel):
             order); ``case_frame`` is a DataFrame or ``{column: values}``
             mapping aligned with ``case_ids`` holding indicator and
             structural covariates: the structural/measurement *data*.
+        robust
+            If True, report the sandwich (robust) standard errors in
+            ``stderr``, ``zvalues`` and ``pvalues`` instead of the classical
+            ones.  ``robust_se`` holds them either way, and
+            ``cov_params(robust=True)`` returns their covariance.
         """
         self.reset_attributes()
         self.fit_start_time = time()
@@ -484,6 +508,7 @@ class HybridChoiceModel(DiscreteChoiceModel):
         self.gtol = float(gtol)
         self.n_draws = int(n_draws)
         self.draw_seed = int(draw_seed)
+        self.robust = bool(robust)
 
         # --- case-level data (indicators + structural covariates) -----
         ind_names = sorted({str(i) for spec in latent_spec.values()
@@ -958,6 +983,7 @@ class HybridChoiceModel(DiscreteChoiceModel):
                                  nit=int(getattr(res, "nit", 0) or 0),
                                  stderr=None)
         self.post_process(result, names, self.n_cases)
+        self._set_robust_errors(x)
         self.betas = np.asarray(self.coeff_est, dtype=float)
         try:
             self.pred_prob = self._predict_probs()
@@ -965,6 +991,90 @@ class HybridChoiceModel(DiscreteChoiceModel):
             self.pred_prob = self.obs_prob
         self.latent_scores = self._latent_scores()
         return self
+
+    # -- inference -----------------------------------------------------
+    def _case_objective(self):
+        """Per-case negative log-likelihood, shape (n,), as a function."""
+        layout, blocks = self._layout, self._blocks
+
+        def f(params):
+            point = np.asarray(params, dtype=float)
+            _check_parameters(point)
+            return _hybrid_case_negloglik(point, blocks, layout, np)
+        return f
+
+    def _set_robust_errors(self, x, step=1e-5):
+        """Sandwich (robust) covariance and its standard errors.
+
+        ``V = Hinv @ (sum_i s_i s_i') @ Hinv`` with ``Hinv`` the inverse
+        Hessian of the joint negative log-likelihood that ``fit`` already
+        stored, and ``s_i`` the score of case ``i``.  The scores come from
+        central differences of the per-case likelihood, so the robust errors
+        hold the simulation noise of the draws.
+
+        The covariance is stored even when ``robust`` is False, so
+        ``robust_se`` and ``cov_params(robust=True)`` always answer.  A
+        failure leaves both ``None`` and keeps the classical errors.
+        """
+        self.stderr_classical = (None if self.stderr is None else
+                                 np.array(self.stderr, dtype=float, copy=True))
+        self.robust_varcov = None
+        self.robust_se = None
+        Hinv = getattr(self, "Hinv", None)
+        if Hinv is None:
+            return
+        try:
+            f_case = self._case_objective()
+            p = int(np.asarray(x).size)
+            n = int(self._blocks["onehot"].shape[0])
+            scores = np.empty((n, p))
+            h = step * np.maximum(1.0, np.abs(x))
+            for k in range(p):
+                e = np.zeros(p)
+                e[k] = h[k]
+                scores[:, k] = (f_case(x + e) - f_case(x - e)) / (2.0 * h[k])
+            V = np.asarray(Hinv, dtype=float) @ (scores.T @ scores) @ Hinv
+            V = 0.5 * (V + V.T)
+            if not np.all(np.isfinite(V)):
+                raise ValueError("the sandwich covariance is not finite")
+        except Exception:  # pragma: no cover - depends on the fit
+            logger.warning("hybrid choice: the robust covariance failed, so "
+                           "only the classical errors are available",
+                           exc_info=True)
+            return
+        self.robust_varcov = V
+        self.robust_se = np.sqrt(np.abs(np.diag(V)))
+        if bool(getattr(self, "robust", False)):
+            self._report_robust_errors()
+
+    def _report_robust_errors(self):
+        """Put the robust errors into ``stderr``, ``zvalues``, ``pvalues``.
+
+        Mirrors the classical rules of ``post_process``: a parameter whose
+        name holds ``lambda`` is tested against one, and an error that is zero
+        or not finite means the coefficient is unidentified, so it reports
+        z = 0 and p = 1.  AIC/BIC keep the penalty that the classical p-values
+        gave them.
+        """
+        from scipy import stats as ss
+
+        se = np.asarray(self.robust_se, dtype=float).ravel()
+        est = np.asarray(self.coeff_est, dtype=float).ravel()
+        if se.size != est.size:
+            return
+        mask = np.array([1.0 if "lambda" in str(n) else 0.0
+                         for n in self.coeff_names[:se.size]])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            z = np.where(se > 0, (est - mask) / se, 0.0)
+        z = np.clip(np.nan_to_num(z), -1e5, 1e5)
+        if self.sample_size < 100:
+            pvals = 2 * (1 - ss.t.cdf(np.abs(z), df=self.sample_size))
+        else:
+            pvals = 2 * (1 - ss.norm.cdf(np.abs(z)))
+        unidentified = ~np.isfinite(se) | (np.abs(se) <= 1e-12)
+        self.stderr = se
+        self.zvalues = np.where(unidentified, 0.0, z)
+        self.pvalues = np.where(unidentified, 1.0, pvals)
 
     # -- identification ------------------------------------------------
     def _orient_latent_signs(self, x):
