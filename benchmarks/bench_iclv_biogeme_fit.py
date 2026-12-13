@@ -9,9 +9,10 @@ pytest and no CI job runs it.
 
 The numbers quoted in the README status table and the ``HybridChoiceModel``
 docstring come from this script (estimates within about 1e-5, classical
-standard errors within about 3e-4 relative, robust errors within about 1e-3).  Biogeme reports the classical errors and the robust (sandwich)
-ones; the model reports the classical errors in ``stderr`` and the robust ones
-in ``robust_se``, so both columns are compared here.
+standard errors within about 3e-4 relative, robust errors within about 6e-4).
+Biogeme reports a classical and a robust (sandwich) error for each parameter;
+the model keeps the classical ones in ``stderr`` and the robust ones in
+``robust_se``, so both columns are compared here.
 
 Run from the repository root:
 

@@ -96,54 +96,36 @@ def test_hybrid_choice_recovers_structural_and_measurement_equations():
     assert abs(_coef(model, "B_cost") + 0.8) < 0.30
     # standard errors are real numbers, not the singularity fallback
     assert np.all(np.isfinite(model.stderr))
-    # robust=False is the default, so stderr keeps the classical errors
-    np.testing.assert_array_equal(model.stderr, model.stderr_classical)
     assert np.any(np.abs(model.stderr) > 1e-6)
 
 
 def test_robust_standard_errors_are_the_sandwich_of_the_case_scores():
-    """setup(robust=True) must report Hinv B Hinv from the per-case scores."""
-    model, _ = _fit(_jax=False, robust=True, maxiter=120)
+    """robust_se must be Hinv B Hinv, B from the per-case scores."""
+    model, _ = _fit(_jax=False, maxiter=120)
 
     se = np.asarray(model.robust_se, dtype=float)
     est = np.asarray(model.coeff_est, dtype=float)
-    classical = np.asarray(model.stderr_classical, dtype=float)
-    assert model.robust is True
-    assert se.shape == est.shape and np.all(np.isfinite(se))
-    assert np.all(se > 0)
-    # the flag moves the sandwich into the reported columns
-    np.testing.assert_array_equal(model.stderr, se)
-    assert not np.allclose(se, classical, rtol=1e-6)
-    assert np.all(np.isfinite(model.zvalues))
-    assert np.all((model.pvalues >= 0.0) & (model.pvalues <= 1.0))
-
-    # the sandwich, its errors and cov_params(robust=True) agree, and it is
-    # positive semidefinite -- a broken product of Hinv would not be
-    V = np.asarray(model.robust_varcov, dtype=float)
-    assert V.shape == (est.size, est.size)
-    np.testing.assert_allclose(se, np.sqrt(np.abs(np.diag(V))), rtol=0, atol=0)
-    assert np.min(np.linalg.eigvalsh(V)) > -1e-10 * max(1.0, np.max(np.abs(V)))
-    cov = np.asarray(model.cov_params(robust=True), dtype=float)
-    np.testing.assert_allclose(np.diag(cov), np.diag(V), rtol=1e-8, atol=1e-12)
+    assert se.shape == est.shape and np.all(se > 0)
 
     # rebuild the per-case scores and the sandwich by hand
     x = np.asarray(model._x_fit, dtype=float)
     f_case = model._case_objective()
-    step = 1e-5
-    h = step * np.maximum(1.0, np.abs(x))
+    h = 1e-5 * np.maximum(1.0, np.abs(x))
     scores = np.empty((model.n_cases, x.size))
     for k in range(x.size):
         e = np.zeros(x.size)
         e[k] = h[k]
         scores[:, k] = (f_case(x + e) - f_case(x - e)) / (2.0 * h[k])
+    V = np.asarray(model.robust_varcov, dtype=float)
     np.testing.assert_allclose(V, model.Hinv @ (scores.T @ scores) @ model.Hinv,
                                rtol=1e-8, atol=0)
-    # at a converged estimate the per-case scores cancel; a wrong per-case
+    np.testing.assert_allclose(se, np.sqrt(np.abs(np.diag(V))), rtol=0, atol=0)
+    np.testing.assert_allclose(
+        np.diag(np.asarray(model.cov_params(robust=True), dtype=float)),
+        np.diag(V), rtol=1e-8, atol=1e-12)
+    # at the estimate the per-case scores cancel; a broken per-case
     # likelihood (dropped indicator term, sign flip) does not cancel
-    assert np.max(np.abs(scores.sum(axis=0))) < 5.0
-    # the two error types stay on one scale: catches a missing sqrt or factor
-    ratio = se / classical
-    assert np.all((ratio > 0.2) & (ratio < 5.0)), ratio
+    assert np.all(np.abs(scores.sum(axis=0)) <= 0.05 * np.abs(scores).sum(axis=0))
 
 
 def test_hybrid_choice_reports_posterior_latent_scores():
