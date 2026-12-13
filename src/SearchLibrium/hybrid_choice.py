@@ -339,8 +339,8 @@ class HybridChoiceModel(DiscreteChoiceModel):
       exact Gauss-Hermite integral in ``tests/test_hybrid_benchmark.py``.  A
       one-off fitted comparison with Biogeme 3.3 on a two-indicator model with
       the same draws matched the estimates to about 1e-5 and Biogeme's
-      classical standard errors to about 3e-4 relative (see the README status
-      table).
+      classical standard errors to about 3e-4 relative; rerun it with
+      ``python benchmarks/bench_iclv_biogeme_fit.py``.
     * Reported standard errors are the classical ones, from the inverse of a
       numeric Hessian.  There is no robust (sandwich) option, so they do not
       match Biogeme's robust errors, which differ from its classical errors by
