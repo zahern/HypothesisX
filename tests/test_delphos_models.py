@@ -55,10 +55,12 @@ def test_unknown_model_is_rejected():
         _env("not-a-model")
 
 
-@pytest.mark.parametrize("model", ["random_regret", "ordered_logit"])
+@pytest.mark.parametrize("model", ["random_regret", "ordered_logit",
+                                  "mixed_random_regret"])
 def test_loglik_at_reproduces_fit_for_non_mnl(model):
-    state = [Term("time"), Term("cost")] if model == "random_regret" else [
-        Term("time"), Term("cost")]
+    cost = (Term("cost", distribution="n")
+            if model == "mixed_random_regret" else Term("cost"))
+    state = [Term("time"), cost]
     env = _env(model)
     est = env.estimate(state)
     assert est.converged and est.error is None
