@@ -174,14 +174,6 @@ class MultinomialLogit(DiscreteChoiceModel):
     dtype: optional numpy dtype (e.g. np.float32) for the stored design in setup();
         default None keeps caller dtype (float64). Opt-in memory saver for
         search-phase fits; finals should stay float64.
-    Attribute bootstrap_reps: int, default 0.  Note: no fit path calls the
-        bootstrap refits today; the scipy path sets ``self.robust = False``,
-        so the old robust-and-bootstrap branch was dead code and was removed.
-        If they are wired back in, they need an explicit random source: set
-        model.bootstrap_rng to an int seed, a numpy generator, or
-        Parameters.generator.  There is no implicit fallback to the
-        process-wide np.random stream.
-
     Assumption: "varnames must match the number and order of columns in X
     """
 
@@ -903,61 +895,6 @@ class MultinomialLogit(DiscreteChoiceModel):
         if isinstance(source, (int, np.integer)) and not isinstance(source, bool):
             return np.random.default_rng(int(source))
         return source
-
-    def _calculate_bootstrap_se(self, num_bootstrap, X, y, weights, avail, betas):
-        """
-        Calculate bootstrap standard errors for a 3D input X.
-
-        Parameters:
-        - num_bootstrap: Number of bootstrap replicates.
-        - X: A 3D array (n, p, k), where:
-            - n: Number of observations.
-            - p: Number of predictors.
-            - k: Additional dimension (e.g., time steps, channels).
-        - y: Outcome data (1D array).
-        - weights: Optional weights for the observations.
-        - avail: Optional availability mask for the observations.
-        - betas: Initial parameter estimates.
-
-        Returns:
-        - bootstrap_se: Bootstrap standard errors for the parameters (shape: (p, k)).
-        """
-        # Get dimensions of X
-        n, p, k = X.shape  # n: observations, p: predictors, k: additional dimension
-
-        # Store bootstrap parameter estimates for each replicate
-        bootstrap_params = np.zeros((num_bootstrap, len(betas)))
-        rng = self._bootstrap_random_source()
-
-        for i in range(num_bootstrap):
-            # 1️⃣ Resample indices with replacement
-            bootstrap_indices = rng.choice(n, size=n, replace=True)
-            X_bootstrap = X[bootstrap_indices, :, :]  # Resample along the first dimension
-            y_bootstrap = y[bootstrap_indices]
-            weights_bootstrap = weights[bootstrap_indices] if weights is not None else None
-            avail_bootstrap = avail[bootstrap_indices] if avail is not None else None
-
-            # 2️⃣ Refit the model for the bootstrap sample
-            result = minimize(
-                self.get_loglik_and_gradient,
-                betas,
-                args=(X_bootstrap, y_bootstrap, weights_bootstrap, avail_bootstrap),
-                jac=True,
-                method=self.method,
-                tol=1e-6,
-                options={'maxiter': 1000}
-            )
-
-            # 3️⃣ Store the parameter estimates for this bootstrap replicate
-            bootstrap_params[i, :] = result.x
-
-        # 4️⃣ Calculate the standard errors as the standard deviation of the parameter estimates
-        bootstrap_se = np.std(bootstrap_params, axis=0)  # Shape: (p, k)
-
-        return bootstrap_se
-
-
-
 
     ''' ---------------------------------------------------------- '''
     ''' Function. This code is an implementation of the            '''
