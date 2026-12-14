@@ -9,9 +9,12 @@ be *fittable*, not only constructible.  These tests cover:
   design, including a design whose raw columns have full rank while the
   differences do not,
 * a synthetic destination-choice dataset with known AC/AS coefficients, fitted
-  by an unpenalised multinomial logit: parameter recovery, convergence, finite
-  covariance and predicted probabilities,
+  by an unpenalised multinomial logit on several seeds: parameter recovery,
+  convergence, finite covariance and predicted probabilities,
 * the integration gap between the production API and the test-only adapter.
+
+Recovery is not checked on one lucky seed.  Ten seeds are fitted and the
+errors are pooled, so a design that recovers only on some seeds fails here.
 
 The gap: ``src/SearchLibrium/spatial/acdc.py`` builds the variables and can
 diagnose identification, but no production model has a ``setup_with_acdc2``
@@ -78,7 +81,7 @@ def test_raw_full_rank_design_can_still_be_unidentified():
 
 
 def test_identified_acdc2_design_is_full_rank_and_well_conditioned():
-    data = _destination_data()
+    data = _destination_data(0, cases=500)
     diagnostics = identified_design_diagnostics(data["design"])
     assert diagnostics["rank"] == diagnostics["num_columns"] == 5
     assert diagnostics["identified"] is True
@@ -92,21 +95,38 @@ def test_identified_acdc2_design_is_full_rank_and_well_conditioned():
 # U_ij = B_cost * cost_ij + B_ac * AC_ij + B_as * AS_ij + Gumbel noise.
 TRUE_BETAS = np.array([-0.8, 2.0, -1.5, -2.0, 1.5])
 BETA_NAMES = ("cost", "AC_surf", "AC_patrolled", "AS_surf", "AS_patrolled")
-RECOVERY_TOL = 0.2
+
+# The design is fitted on every seed below, never on a chosen one.
+SEEDS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
+CASES = 24000
+SITES = 30
+LEVELS = 5
+
+# Bounds measured on the design below (ten seeds, 24000 cases): the largest
+# per-seed error is about 0.29, the pooled mean absolute error about 0.06 and
+# the largest signed bias about 0.05.  The absolute bound is loose on purpose;
+# the standard-error check and the pooled bounds carry the statistical weight.
+RECOVERY_TOL = 0.35
+POOLED_MEAN_TOL = 0.10
+BIAS_TOL = 0.08
 
 
-def _destination_data(seed=6, cases=3000, sites=30, levels=5):
-    """Synthetic destination choice with known AC/AS coefficients."""
+def _destination_data(seed=0, cases=CASES, sites=SITES, levels=LEVELS):
+    """Synthetic destination choice with known AC/AS coefficients.
+
+    Each attribute level appears the same number of times across the sites, so
+    neither the AC nor the AS mask is dominated by one level, and the sites sit
+    at random positions, so accessibility is not tied to the mask.
+    """
     rng = np.random.default_rng(seed)
-    coordinates = rng.uniform(0.0, 6.0, size=(sites, 2))
+    coordinates = rng.uniform(0.0, 8.0, size=(sites, 2))
     distances = np.sqrt(
         ((coordinates[:, None, :] - coordinates[None, :, :]) ** 2).sum(axis=-1)
     )
-    distances[distances == 0] = 1.0
-    attributes = np.column_stack([
-        rng.integers(0, levels, size=sites).astype(float),
-        rng.integers(0, levels, size=sites).astype(float),
-    ])
+    distances[distances < 1e-9] = 1.0
+    attributes = np.empty((sites, 2))
+    for g in range(2):
+        attributes[:, g] = rng.permutation(np.arange(sites) % levels).astype(float)
     features = expanded_acdc2(
         attributes, distances, attribute_names=["surf", "patrolled"]
     )
@@ -115,7 +135,7 @@ def _destination_data(seed=6, cases=3000, sites=30, levels=5):
     # Travel cost has a site component and a person-specific scale, which is
     # what identifies the cost coefficient.
     home_distance = np.sqrt(((coordinates - coordinates[0]) ** 2).sum(axis=-1))
-    home_distance[0] = 0.6
+    home_distance[home_distance < 1e-9] = 0.6
     person_scale = np.exp(rng.normal(0.0, 0.3, size=(cases, 1)))
     cost = 0.4 * home_distance[None, :] * person_scale
     utility = (
@@ -141,8 +161,9 @@ def _destination_data(seed=6, cases=3000, sites=30, levels=5):
     }
 
 
-def test_unpenalised_mnl_recovers_known_acdc2_coefficients():
-    data = _destination_data()
+def _fit_seed(seed):
+    """Fit the unpenalised MNL on one seed and return the design and estimates."""
+    data = _destination_data(seed)
     adapter = MNLAdapter()
     model, augmented, varnames = adapter.setup_with_acdc2(
         data["cost"], data["choice"], data["alternative_ids"],
@@ -158,20 +179,53 @@ def test_unpenalised_mnl_recovers_known_acdc2_coefficients():
 
     estimates = np.asarray(model.coeff_est, dtype=float)
     stderr = np.asarray(model.stderr, dtype=float)
-    assert model.converged is True
-    assert np.all(np.isfinite(estimates))
-    np.testing.assert_allclose(estimates, TRUE_BETAS, atol=RECOVERY_TOL)
+    assert model.converged is True, f"seed {seed}: MNL did not converge"
+    assert np.all(np.isfinite(estimates)), f"seed {seed}: non-finite estimates"
     # Finite, positive covariance diagonal: inference is available for the
     # recovered coefficients.
-    assert np.all(np.isfinite(stderr))
-    assert np.all(stderr > 0.0)
-    assert np.all(np.abs(estimates - TRUE_BETAS) <= 3.0 * stderr)
+    assert np.all(np.isfinite(stderr)), f"seed {seed}: non-finite standard errors"
+    assert np.all(stderr > 0.0), f"seed {seed}: non-positive standard errors"
+    return data, adapter, model, estimates, stderr
 
-    probabilities = adapter.probabilities(estimates)
-    assert probabilities.shape == (data["choice"].size, data["site_ids"].size)
-    assert np.all(np.isfinite(probabilities))
-    assert np.all(probabilities >= 0.0)
-    np.testing.assert_allclose(probabilities.sum(axis=1), 1.0, atol=1e-10)
+
+def test_unpenalised_mnl_recovers_known_acdc2_coefficients() -> None:
+    errors = []
+    for seed in SEEDS:
+        data, adapter, model, estimates, stderr = _fit_seed(seed)
+        deviation = estimates - TRUE_BETAS
+        error = np.abs(deviation)
+        # Every estimate lies within three standard errors of the true value:
+        # the design is identified, not merely the point estimate close by luck.
+        assert np.all(error <= 3.0 * stderr), (
+            f"seed {seed}: errors {np.round(error, 3)} exceed three standard "
+            f"errors {np.round(stderr, 3)}"
+        )
+        assert error.max() <= RECOVERY_TOL, (
+            f"seed {seed}: largest error {error.max():.3f} above {RECOVERY_TOL}"
+        )
+        errors.append(deviation)
+
+        if seed == SEEDS[0]:
+            probabilities = adapter.probabilities(estimates)
+            assert probabilities.shape == (data["choice"].size, data["site_ids"].size)
+            assert np.all(np.isfinite(probabilities))
+            assert np.all(probabilities >= 0.0)
+            np.testing.assert_allclose(probabilities.sum(axis=1), 1.0, atol=1e-10)
+
+    errors = np.asarray(errors)  # (seeds, coefficients)
+    pooled_mean = float(np.mean(np.abs(errors)))
+    assert pooled_mean <= POOLED_MEAN_TOL, (
+        f"pooled mean absolute error {pooled_mean:.3f} above {POOLED_MEAN_TOL} "
+        f"over {len(SEEDS)} seeds"
+    )
+    # No systematic offset: the mean deviation per coefficient is small, so the
+    # design recovers the coefficients on average and not only on some seeds.
+    bias = np.abs(errors.mean(axis=0))
+    worst = int(np.argmax(bias))
+    assert bias[worst] <= BIAS_TOL, (
+        f"mean deviation of {BETA_NAMES[worst]} over {len(SEEDS)} seeds is "
+        f"{bias[worst]:.3f}, above {BIAS_TOL}"
+    )
 
 
 def test_invalid_choice_set_design_fails_before_estimation():
