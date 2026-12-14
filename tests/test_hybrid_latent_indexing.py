@@ -137,6 +137,68 @@ def test_reordering_preserves_joint_objective_and_named_gradients():
     np.testing.assert_allclose(ga, gb_aligned, rtol=1e-6, atol=1e-6)
 
 
+@pytest.mark.parametrize("choice_lvs", [[], ["nope"], ["safety", "safety"]])
+def test_invalid_choice_lvs_are_rejected(choice_lvs):
+    """A bad selection must fail here, not produce mislabelled parameters."""
+    with pytest.raises(ValueError):
+        _model(choice_lvs)
+
+
+@pytest.mark.parametrize(
+    "choice_lvs",
+    [["safety", "environment"], ["environment", "safety"], ["environment"]],
+)
+def test_each_utility_term_uses_its_own_latent_draw(choice_lvs):
+    """The draw behind a beta term must be the term's own construct.
+
+    Zeroing the draws hides a swapped global index, so give the two constructs
+    distinct draws and compare against the hand-built utility.
+    """
+    model = _model(choice_lvs)
+    theta = np.zeros_like(model._x0, dtype=float)
+    beta = {("safety", "bus"): 0.5, ("environment", "bus"): -0.7,
+            ("safety", "car"): 0.9, ("environment", "car"): 0.4}
+    for (lv, alt), value in beta.items():
+        if f"beta_{lv}_{alt}" in model.coeff_names:
+            theta[model.coeff_names.index(f"beta_{lv}_{alt}")] = value
+
+    # All coefficients are zero, so eta is the construct's own draw.
+    zeta = np.asarray(model._blocks["zeta"], dtype=float).copy()
+    zeta[:, 0] = 1.0
+    zeta[:, 1] = -2.0
+    model._blocks["zeta"] = zeta
+    _, logp = _hybrid_components(theta, model._blocks, model._layout, np)
+
+    base = model.alts.index(model.base_alt)
+    for alt in ("bus", "car"):
+        a = model.alts.index(alt)
+        expected = np.zeros_like(logp[:, a, :])
+        for lv in ("safety", "environment"):
+            name = f"beta_{lv}_{alt}"
+            if name in model.coeff_names:
+                expected = expected + beta[(lv, alt)] * zeta[None, :, list(model.latent_spec).index(lv)]
+        np.testing.assert_allclose(logp[:, a, :] - logp[:, base, :], expected, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "choice_lvs", [["safety"], ["environment"], ["environment", "safety"]]
+)
+def test_layout_keeps_global_order_and_one_parameter_per_term(choice_lvs):
+    """Layout invariants: global order, one beta per term, unique labels."""
+    model = _model(choice_lvs)
+    assert [lv["name"] for lv in model._layout["lvs"]] == list(model.latent_spec)
+
+    terms = model._layout["beta_terms"]
+    assert len(terms) == len(choice_lvs) * (len(model.alts) - 1)
+    for li, alt in terms:
+        # li indexes the full latent list, never the selected subset.
+        assert 0 <= li < len(model.latent_spec)
+        assert model.alts[alt] != model.base_alt
+
+    names = [str(n) for n in model.coeff_names]
+    assert len(names) == len(set(names)), f"duplicate coefficient labels: {names}"
+
+
 def test_environment_utility_uses_global_latent_not_safety():
     model = _model(["environment"])
     theta = np.zeros_like(model._x0)

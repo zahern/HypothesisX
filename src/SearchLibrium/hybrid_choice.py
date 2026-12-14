@@ -545,6 +545,14 @@ class HybridChoiceModel(DiscreteChoiceModel):
             raise ValueError(f"choice_lvs {unknown} are not in latent_spec")
         if not choice_lvs:
             raise ValueError("at least one latent variable must enter utility")
+        # A repeated name would put two parameters under one label, so a reader
+        # of ``beta_<lv>_<alt>`` would pick up only the first of them.
+        repeated = sorted({lv for lv in choice_lvs if choice_lvs.count(lv) > 1})
+        if repeated:
+            raise ValueError(
+                f"choice_lvs names {repeated} more than once; each latent "
+                "variable enters the utility once"
+            )
         self.choice_lvs = choice_lvs
 
         N = self.sample_size
