@@ -144,6 +144,7 @@ _STATIONARITY_TOL = 1e-5
 #   TravelMode, 3 iterations                     8.3e-4
 #   ACDC2 (N = 24000), converged                 1.6e-10
 #   ACDC2, 25 iterations (loglik 3e-4 too low)   3.8e-5
+#   ACDC2 seed 6, stopped at 4.2e-5 in total     1.7e-9  (accepted here)
 # The nearest fit that stopped short is 7.6e3 times the floor, so it stays a
 # failed fit; tests/test_mnl_stationarity.py pins both sides of this rule.
 _STATIONARITY_TOL_PER_CASE = 5e-9
