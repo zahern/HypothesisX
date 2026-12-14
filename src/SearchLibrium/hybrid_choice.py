@@ -555,6 +555,13 @@ class HybridChoiceModel(DiscreteChoiceModel):
         for lv, spec in self.latent_spec.items():
             for name in spec["indicators"]:
                 if name in owner:
+                    # A name listed twice in one construct is a typo, not a
+                    # cross-loading, so say that instead of naming the same
+                    # construct on both sides.
+                    if owner[name] == lv:
+                        raise ValueError(
+                            f"indicator {name!r} is listed twice for latent "
+                            f"variable {lv!r}")
                     raise ValueError(
                         "indicator %r is assigned to latent variables %r "
                         "and %r; cross-loadings are not supported"
