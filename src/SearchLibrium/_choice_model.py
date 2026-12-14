@@ -36,6 +36,54 @@ def _result_get(result, key, default=None):
     except Exception:
         return default
 
+def sandwich_covariance(bread, meat=None, scores=None):
+    """Sandwich (robust) covariance ``bread @ meat @ bread``.
+
+    This is the single copy of the robust covariance algebra.  The models
+    differ only in where the bread and the meat come from.
+
+    Parameters
+    ----------
+    bread : array-like, shape (p, p)
+        The inverse Hessian of the estimated log-likelihood.
+    meat : array-like, shape (p, p), optional
+        ``sum_i s_i s_i'``, the outer product of the per-case scores.
+    scores : array-like, shape (n, p), optional
+        The per-case scores; ``scores.T @ scores`` becomes the meat.  Use
+        this instead of ``meat`` when the scores come from differences of
+        the per-case likelihood.
+
+    Returns
+    -------
+    numpy.ndarray, shape (p, p)
+        The symmetrised covariance.
+
+    Raises
+    ------
+    ValueError
+        When neither or both of ``meat`` and ``scores`` are given, when the
+        shapes do not match, or when the result holds a value that is not
+        finite (for example a singular bread).
+    """
+    if (meat is None) == (scores is None):
+        raise ValueError(
+            "sandwich_covariance: give exactly one of meat or scores")
+    bread = np.asarray(bread, dtype=float)
+    if scores is not None:
+        scores = np.asarray(scores, dtype=float)
+        meat = scores.T @ scores
+    else:
+        meat = np.asarray(meat, dtype=float)
+    if bread.ndim != 2 or bread.shape != meat.shape:
+        raise ValueError("sandwich_covariance: bread %r and meat %r differ "
+                         "in shape" % (bread.shape, meat.shape))
+    varcov = bread @ meat @ bread
+    varcov = 0.5 * (varcov + varcov.T)
+    if not np.all(np.isfinite(varcov)):
+        raise ValueError("the sandwich covariance is not finite")
+    return varcov
+
+
 """
 BACKGROUND - Choice Modelling
 

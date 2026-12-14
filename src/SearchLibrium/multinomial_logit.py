@@ -174,11 +174,13 @@ class MultinomialLogit(DiscreteChoiceModel):
     dtype: optional numpy dtype (e.g. np.float32) for the stored design in setup();
         default None keeps caller dtype (float64). Opt-in memory saver for
         search-phase fits; finals should stay float64.
-    Attribute bootstrap_reps: int, default 0. Set model.bootstrap_reps = N to
-        run N bootstrap refits for SEs inside the robust block; 0 disables them.
-        They also need an explicit random source: set model.bootstrap_rng to an
-        int seed, a numpy generator, or Parameters.generator.  There is no
-        implicit fallback to the process-wide np.random stream.
+    Attribute bootstrap_reps: int, default 0.  Note: no fit path calls the
+        bootstrap refits today; the scipy path sets ``self.robust = False``,
+        so the old robust-and-bootstrap branch was dead code and was removed.
+        If they are wired back in, they need an explicit random source: set
+        model.bootstrap_rng to an int seed, a numpy generator, or
+        Parameters.generator.  There is no implicit fallback to the
+        process-wide np.random stream.
 
     Assumption: "varnames must match the number and order of columns in X
     """
@@ -879,47 +881,6 @@ class MultinomialLogit(DiscreteChoiceModel):
             '''
 
             #betas_s = result.x
-
-
-
-            if self.robust:
-
-                # 1 Get gradient per observation and OPG (meat)
-                loglik, grad, opg = self.get_loglik_and_gradient(result.x, X, y, weights, avail, return_opg=True)
-
-
-
-                bread= result.hess_inv + np.eye(result.hess_inv.shape[0]) * 1e-6
-                # Bread: inverse of negative Hessian
-                #bread = np.linalg.inv(H_loglik)
-
-                # 32 Sandwich formula: robust variance-covariance
-                robust_varcov = bread @ opg @ bread
-                #robust_varcov = bread@ self.gradients_per_obs@bread
-                # 4️ Robust standard errors
-                robust_se = np.sqrt(np.diag(robust_varcov))
-                alt = np.sqrt(np.diag(np.linalg.pinv(opg)))
-                self.robust_se = robust_se
-
-                # 5️ Optional: robust correlation matrix
-                self.robust_corr = robust_varcov / np.outer(robust_se, robust_se)
-
-                # Bootstrap SEs refit the model num_bootstrap times: opt-in only
-                # via model.bootstrap_reps (default 0 = off) to avoid unbounded
-                # time/memory inside search-phase fits.
-                _n_boot = int(getattr(self, 'bootstrap_reps', 0) or 0)
-                if _n_boot > 0:
-                    self.bootstrap_se = self._calculate_bootstrap_se(
-                        num_bootstrap=_n_boot,
-                        X=X,
-                        y=y,
-                        weights=weights,
-                        avail=avail,
-                        betas=betas
-                    )
-                else:
-                    self.bootstrap_se = None
-
 
 
         return result

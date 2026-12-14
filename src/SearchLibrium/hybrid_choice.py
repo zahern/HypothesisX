@@ -57,10 +57,10 @@ from types import SimpleNamespace
 import numpy as np
 
 try:  # package import
-    from ._choice_model import DiscreteChoiceModel
+    from ._choice_model import DiscreteChoiceModel, sandwich_covariance
     from .ordered_logit import thresholds_from_increments
 except ImportError:  # pragma: no cover - flat import
-    from _choice_model import DiscreteChoiceModel
+    from _choice_model import DiscreteChoiceModel, sandwich_covariance
     from ordered_logit import thresholds_from_increments
 
 logger = logging.getLogger(__name__)
@@ -1000,7 +1000,9 @@ class HybridChoiceModel(DiscreteChoiceModel):
         Hessian of the joint negative log-likelihood that ``fit`` already
         stored, and ``s_i`` the score of case ``i``.  The scores come from
         central differences of the per-case likelihood, so the robust errors
-        hold the simulation noise of the draws.
+        hold the simulation noise of the draws.  The algebra itself is
+        ``_choice_model.sandwich_covariance``; this method only builds the
+        scores.
 
         ``stderr`` keeps the classical errors; this fills ``robust_varcov``
         and ``robust_se``, which ``cov_params(robust=True)`` returns.  A
@@ -1021,10 +1023,7 @@ class HybridChoiceModel(DiscreteChoiceModel):
                 e = np.zeros(p)
                 e[k] = h[k]
                 scores[:, k] = (f_case(x + e) - f_case(x - e)) / (2.0 * h[k])
-            V = np.asarray(Hinv, dtype=float) @ (scores.T @ scores) @ Hinv
-            V = 0.5 * (V + V.T)
-            if not np.all(np.isfinite(V)):
-                raise ValueError("the sandwich covariance is not finite")
+            V = sandwich_covariance(Hinv, scores=scores)
         except Exception:  # pragma: no cover - depends on the fit
             logger.warning("hybrid choice: the robust covariance failed, so "
                            "only the classical errors are available",
