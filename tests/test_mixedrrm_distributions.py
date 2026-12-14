@@ -52,6 +52,30 @@ def test_the_scipy_fallback_optimises_the_distribution_it_names(distribution):
                                     abs=1e-9)
 
 
+def test_sd_rows_report_the_standard_deviation_not_its_log():
+    # The parameter vector carries the log-sd.  With log-sd -1.0 the fit used
+    # to report sd.x2 = -1.0, which is not a standard deviation.
+    from types import SimpleNamespace
+
+    model = _model("n")
+    model.n_draws = 8
+    model.fit_start_time = 0.0
+    log_sd = -1.0
+    model.beta = np.array([0.25, 0.5, log_sd])
+    model.result = SimpleNamespace(hess_inv=np.diag([1e-2, 1e-2, 1e-2]))
+
+    model._post_process_mixed()
+
+    names = [str(n) for n in model.coeff_names]
+    k = names.index("sd.x2")
+    assert model.coeff_est[k] == pytest.approx(np.exp(log_sd))
+    assert model.coeff_est[k] > 0
+    # The error moves with the estimate: se(exp(l)) = exp(l) * se(l).
+    assert model.stderr[k] == pytest.approx(np.exp(log_sd) * 0.1, rel=1e-9)
+    assert model.zvalues[k] == pytest.approx(10.0, rel=1e-6)
+    assert model.signif_lb[k] < model.coeff_est[k] < model.signif_ub[k]
+
+
 def test_unknown_distribution_still_falls_back_to_normal():
     model = _model("not-a-distribution")
     assert model.dist_ids == [0]
