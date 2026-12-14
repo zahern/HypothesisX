@@ -20,7 +20,6 @@ class NestedLogit(MultinomialLogit):
     def __init__(self, _jax = None):
         super(NestedLogit, self).__init__(_jax)
         self.descr = "Nested Logit"
-        self.robust = False
         self.robust_corr = None
 
         # Dynamically set the backend once during initialization.
@@ -386,9 +385,6 @@ class NestedLogit(MultinomialLogit):
         sample_size = self.X.shape[0]  # Code shortcut for next line
         # print('better name')
 
-        if self.robust:
-            result['stderr'] = self.robust_se
-
         self.post_process(result, self.Xnames, sample_size)
 
 
@@ -402,8 +398,6 @@ class NestedLogit(MultinomialLogit):
            # nest_coeffs = self.np.array(nest_coeffs)
            # nest_coeffs = 1 / (1 + self.np.exp(-nest_coeffs))
             self.coeff_names = np.concatenate([self.coeff_names, nest_coeffs])
-        if self.robust:
-            print(self.robust_se)
         num_nests = len(self.lambdas)
         num_features = len(self.coeff_est) - num_nests
 
