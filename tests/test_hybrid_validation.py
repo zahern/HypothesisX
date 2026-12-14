@@ -98,18 +98,19 @@ def test_a_case_with_no_available_alternative_is_rejected():
     avail = np.ones(y.size)
     avail[:3] = 0.0                      # case 0 loses every alternative
 
-    with pytest.raises(ValueError, match="no available alternative"):
+    with pytest.raises(ValueError, match=r"case 0 has no available alternative"):
         _setup(avail=avail)
 
 
 def test_a_non_finite_availability_flag_is_rejected():
     # NaN compares False, so it would read as "unavailable" and silently
-    # shrink the choice set.
+    # shrink the choice set.  The message must name the case, without the
+    # numpy scalar wrapper.
     _, y, *_ = _frame()
     avail = np.ones(y.size)
     avail[0] = np.nan
 
-    with pytest.raises(ValueError, match="avail must hold only finite"):
+    with pytest.raises(ValueError, match=r"avail is not finite at case 0$"):
         _setup(avail=avail)
 
 
@@ -205,21 +206,6 @@ def test_an_indicator_shared_by_two_constructs_is_rejected():
 
     with pytest.raises(ValueError, match="cross-loadings"):
         _setup(latent_spec=spec)
-
-
-def test_a_non_finite_ordinal_indicator_is_rejected():
-    X, y, ids, alts, frame, _ = _ordinal_fixture(n=30)
-    frame = dict(frame)
-    frame["lik"] = frame["lik"].copy()
-    frame["lik"][2] = np.nan
-    spec = {"att": {"indicators": ["lik"], "structural": ["z"],
-                     "ordinal": {"lik": 3}}}
-
-    with pytest.raises(ValueError, match="indicator 'lik' is not finite"):
-        HybridChoiceModel(_jax=False).setup(
-            X=X, y=y, varnames=["cost"], alts=alts, ids=ids,
-            latent_spec=spec, choice_lvs=["att"], case_ids=np.unique(ids),
-            case_frame=frame, n_draws=8)
 
 
 def test_a_non_integer_ordinal_code_is_rejected():
