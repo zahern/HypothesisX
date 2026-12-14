@@ -63,6 +63,7 @@ def test_sd_rows_report_the_standard_deviation_not_its_log():
     log_sd = -1.0
     model.beta = np.array([0.25, 0.5, log_sd])
     model.result = SimpleNamespace(hess_inv=np.diag([1e-2, 1e-2, 1e-2]))
+    model.Hinv = np.diag([1e-2, 1e-2, 1e-2])   # as fit() stores it
 
     model._post_process_mixed()
 
@@ -74,6 +75,34 @@ def test_sd_rows_report_the_standard_deviation_not_its_log():
     assert model.stderr[k] == pytest.approx(np.exp(log_sd) * 0.1, rel=1e-9)
     assert model.zvalues[k] == pytest.approx(10.0, rel=1e-6)
     assert model.signif_lb[k] < model.coeff_est[k] < model.signif_ub[k]
+
+    # cov_params() labels the same rows, so its diagonal must hold the sd
+    # variance and not the log-sd variance.
+    cov = model.cov_params()
+    assert cov.loc["sd.x2", "sd.x2"] == pytest.approx(model.stderr[k] ** 2)
+    assert cov.loc["x1", "x1"] == pytest.approx(1e-2)
+
+
+def test_the_sd_covariance_transform_survives_a_second_call():
+    # The transform must run on the theta-scale matrix, not on its own output:
+    # a second call used to multiply the sd variance by exp(log_sd)**2 again.
+    from types import SimpleNamespace
+
+    model = _model("n")
+    model.n_draws = 8
+    model.fit_start_time = 0.0
+    model.beta = np.array([0.25, 0.5, -1.0])
+    model.result = SimpleNamespace(hess_inv=np.diag([1e-2, 1e-2, 1e-2]))
+    model.Hinv = np.diag([1e-2, 1e-2, 1e-2])
+
+    model._post_process_mixed()
+    first_cov = np.array(model.Hinv, copy=True)
+    first_err = np.array(model.stderr, copy=True)
+
+    model._post_process_mixed()
+
+    assert np.allclose(model.Hinv, first_cov)
+    assert np.allclose(model.stderr, first_err)
 
 
 def test_unknown_distribution_still_falls_back_to_normal():

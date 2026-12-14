@@ -482,6 +482,8 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
             from .rrm import assess_convergence
         self.converged = bool(
             assess_convergence(res, n_obs=self._n())[0])
+        # A new fit starts from a new theta-scale covariance.
+        self._Hinv_theta = None
         self._post_process_mixed()
 
     def _post_process_mixed(self):
@@ -520,6 +522,22 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
             scale = np.exp(theta[sd_slice])
             est[sd_slice] = scale
             err[sd_slice] = scale * err[sd_slice]
+            # The same move applies to the covariance, or ``cov_params()``
+            # would label a log-sd variance with an sd name.  With
+            # J = diag(exp) on the sd rows, Cov(est) = J Cov(theta) J.
+            # Scale the theta-scale matrix kept in ``_Hinv_theta``, so a
+            # second call does not put the scale on the sd rows twice.
+            # ``fit`` clears that copy for every new fit.
+            Hinv = getattr(self, 'Hinv', None)
+            if Hinv is not None:
+                base = getattr(self, '_Hinv_theta', None)
+                if base is None:
+                    base = np.asarray(Hinv, dtype=float).copy()
+                    self._Hinv_theta = base
+                if base.shape == (theta.size, theta.size):
+                    jac = np.ones(theta.size)
+                    jac[sd_slice] = scale
+                    self.Hinv = jac[:, None] * base * jac[None, :]
         self.coeff_est = est
         self.stderr = err
         with np.errstate(divide='ignore', invalid='ignore'):
