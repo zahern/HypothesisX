@@ -879,23 +879,6 @@ class MultinomialLogit(DiscreteChoiceModel):
     # }
 
 
-    def _bootstrap_random_source(self):
-        """Random source for bootstrap resampling; never the global stream.
-
-        Set ``model.bootstrap_rng`` to an int seed, a numpy generator (such as
-        ``np.random.default_rng(...)``), or the run's ``Parameters.generator``.
-        """
-        source = getattr(self, "bootstrap_rng", None)
-        if source is None:
-            raise ValueError(
-                "bootstrap standard errors need an explicit random source; set "
-                "model.bootstrap_rng to an int seed, a numpy generator, or "
-                "Parameters.generator before fitting."
-            )
-        if isinstance(source, (int, np.integer)) and not isinstance(source, bool):
-            return np.random.default_rng(int(source))
-        return source
-
     ''' ---------------------------------------------------------- '''
     ''' Function. This code is an implementation of the            '''
     ''' Broyden–Fletcher–Goldfarb–Shanno (BFGS) algorithm update   '''

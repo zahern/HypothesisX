@@ -396,21 +396,6 @@ def test_behier_randvar_removal_uses_the_parameters_generator():
     assert kept == {"x": "x"}
 
 
-def test_bootstrap_se_resampling_needs_an_explicit_source():
-    from SearchLibrium.multinomial_logit import MultinomialLogit
-
-    model = MultinomialLogit.__new__(MultinomialLogit)
-    with pytest.raises(ValueError, match="bootstrap_rng"):
-        model._bootstrap_random_source()
-
-    params = _travel_mode_parameters(random_state=3)
-    model.bootstrap_rng = params.generator
-    assert model._bootstrap_random_source() is params.generator
-
-    model.bootstrap_rng = 99
-    assert isinstance(model._bootstrap_random_source(), np.random.Generator)
-
-
 def test_run_metadata_records_the_seed():
     solver = _bandit_solver(random_state=1234)
     solver.run()
