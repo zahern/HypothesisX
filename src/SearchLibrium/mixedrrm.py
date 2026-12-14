@@ -145,11 +145,11 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
             raise ValueError(
                 f"MixedRandomRegret.setup expected 3D design, got {X3.shape}")
         N3, J3, M3 = X3.shape
-        # Check the panels here, before the choice-vector checks below: the
-        # parent derives N from the panel variable and can corrupt y, so its
-        # error would name the wrong cause.
+        # Name a shared panel before the choice-vector checks below: the parent
+        # derives N from the panel variable, so its error would blame the
+        # choices instead of the panels.
         if panels is not None:
-            self._reject_shared_panels(panels, X3, y_flat)
+            self._reject_shared_panels(panels, N3, J3)
         if y_flat is None or y_flat.size != N3 * J3:
             raise ValueError(
                 f"choice vector size {None if y_flat is None else y_flat.size} "
@@ -322,19 +322,13 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
         return nll
 
     @staticmethod
-    def _reject_shared_panels(panels, X, y_flat):
+    def _reject_shared_panels(panels, n_tasks, n_alts):
         """Raise when a panel holds more than one choice situation.
 
         The model has no panel integration: one draw vector is used for every
         situation, so a shared panel id changes nothing.  It must not be
         ignored, because the result would look like a panel fit.
         """
-        x3 = np.asarray(X, dtype=float) if X is not None else None
-        if x3 is None or x3.ndim != 3 or y_flat is None:
-            return
-        n_tasks, n_alts = int(x3.shape[0]), int(x3.shape[1])
-        if n_tasks * n_alts != y_flat.size:
-            return
         p = np.asarray(panels).ravel()
         if p.size not in (n_tasks, n_tasks * n_alts):
             raise ValueError(
