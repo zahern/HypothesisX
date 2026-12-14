@@ -580,10 +580,6 @@ class HybridChoiceModel(DiscreteChoiceModel):
         for lv, spec in self.latent_spec.items():
             for name, n_cat in spec["ordinal"].items():
                 vals = self.ind[:, ind_names.index(name)]
-                if not np.all(np.isfinite(vals)):
-                    raise ValueError(
-                        f"ordinal indicator {name!r} has missing or "
-                        f"non-finite values")
                 if np.any(vals != np.round(vals)):
                     raise ValueError(
                         f"ordinal indicator {name!r} must hold integer "
@@ -618,9 +614,13 @@ class HybridChoiceModel(DiscreteChoiceModel):
 
         avail_arr = np.ones((N, J), dtype=bool)
         if avail is not None:
-            a = np.asarray(avail).ravel()
+            a = np.asarray(avail, dtype=float).ravel()
             if a.size != y.size:
                 raise ValueError("avail must have one entry per row")
+            # NaN compares False, so a missing flag would read as "unavailable"
+            # and quietly change the choice set.
+            if not np.all(np.isfinite(a)):
+                raise ValueError("avail must hold only finite values")
             avail_arr = np.zeros((N, J), dtype=bool)
             avail_arr[case_idx, alt_inv] = a > 0
         else:
@@ -630,6 +630,14 @@ class HybridChoiceModel(DiscreteChoiceModel):
         present = np.zeros((N, J), dtype=bool)
         present[case_idx, alt_inv] = True
         avail_arr &= present
+        # A case with every alternative unavailable has no choice to explain:
+        # its probability is a constant, so the run would report a fit that
+        # carries no information about the data.
+        empty_set = ~avail_arr.any(axis=1)
+        if empty_set.any():
+            raise ValueError(
+                "case %r has no available alternative; every case needs at "
+                "least one" % (case_codes[int(np.argmax(empty_set))],))
         unavailable_choice = (onehot > 0.0) & ~avail_arr
         if unavailable_choice.any():
             hit = np.argwhere(unavailable_choice)[0]
@@ -701,6 +709,9 @@ class HybridChoiceModel(DiscreteChoiceModel):
                 frame = frame.iloc[:len(case_codes)]
             return {n: np.asarray(frame[n].values, dtype=float) for n in names}
         values = dict(case_frame)
+        missing = [n for n in names if n not in values]
+        if missing:
+            raise ValueError(f"case_frame is missing {missing}")
         wanted = len(case_codes)
         if case_ids is not None:
             given = np.asarray(case_ids).ravel()
