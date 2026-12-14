@@ -318,6 +318,14 @@ def _hybrid_negloglik(params, blocks, layout, xp):
     return -xp.sum(blocks['weights'] * ll_n)
 
 
+def _case_id(case_codes, position):
+    """Case id at ``position`` as a plain Python value, for messages.
+
+    A numpy scalar prints as ``np.int64(7)``, which names no case to a reader.
+    """
+    return case_codes[int(position)].item()
+
+
 # ----------------------------------------------------------------------
 class HybridChoiceModel(DiscreteChoiceModel):
     """Integrated choice and latent variable (hybrid choice) model.
@@ -449,7 +457,7 @@ class HybridChoiceModel(DiscreteChoiceModel):
             hit = np.argwhere(pairs > 1)[0]
             raise ValueError(
                 "duplicate case-alternative row: case %r, alternative %r"
-                % (case_codes[hit[0]], alt_labels[hit[1]]))
+                % (_case_id(case_codes, hit[0]), alt_labels[hit[1]]))
         if base_alt is None:
             base = 0
         else:
@@ -572,7 +580,7 @@ class HybridChoiceModel(DiscreteChoiceModel):
                         else z_names[bad[1]])
                 raise ValueError(
                     "%s %r is not finite at case %r"
-                    % (label, name, case_codes[bad[0]]))
+                    % (label, name, _case_id(case_codes, bad[0])))
 
         # Ordinal items index their category, so they must arrive as the
         # integers 0..J-1. A 1-based Likert code (the raw survey layout) would
@@ -603,47 +611,50 @@ class HybridChoiceModel(DiscreteChoiceModel):
         if missing.any():
             raise ValueError(
                 "case %r has no chosen alternative; every case needs "
-                "exactly one" % (case_codes[int(np.argmax(missing))],))
+                "exactly one" % (_case_id(case_codes, np.argmax(missing)),))
         several = chosen_per_case > 1.0
         if several.any():
             raise ValueError(
                 "case %r has more than one chosen alternative; every case "
-                "needs exactly one" % (case_codes[int(np.argmax(several))],))
+                "needs exactly one" % (_case_id(case_codes, np.argmax(several)),))
         # Every case has exactly one choice, so nothing is dropped here.
         keep = np.ones(N, dtype=bool)
 
-        avail_arr = np.ones((N, J), dtype=bool)
         if avail is not None:
             a = np.asarray(avail, dtype=float).ravel()
             if a.size != y.size:
                 raise ValueError("avail must have one entry per row")
             # NaN compares False, so a missing flag would read as "unavailable"
             # and quietly change the choice set.
-            if not np.all(np.isfinite(a)):
-                raise ValueError("avail must hold only finite values")
+            not_finite = ~np.isfinite(a)
+            if not_finite.any():
+                row = int(np.argmax(not_finite))
+                raise ValueError(
+                    "avail is not finite at case %r"
+                    % (_case_id(case_codes, case_idx[row]),))
             avail_arr = np.zeros((N, J), dtype=bool)
             avail_arr[case_idx, alt_inv] = a > 0
         else:
             avail_arr = np.ones((N, J), dtype=bool)
-        avail_arr &= np.ones((N, J), dtype=bool)
         # rows that are absent from the long format are unavailable
         present = np.zeros((N, J), dtype=bool)
         present[case_idx, alt_inv] = True
         avail_arr &= present
         # A case with every alternative unavailable has no choice to explain:
         # its probability is a constant, so the run would report a fit that
-        # carries no information about the data.
+        # carries no information about the data.  Check this before the chosen
+        # alternative, or such a case would report the less specific error.
         empty_set = ~avail_arr.any(axis=1)
         if empty_set.any():
             raise ValueError(
                 "case %r has no available alternative; every case needs at "
-                "least one" % (case_codes[int(np.argmax(empty_set))],))
+                "least one" % (_case_id(case_codes, np.argmax(empty_set)),))
         unavailable_choice = (onehot > 0.0) & ~avail_arr
         if unavailable_choice.any():
             hit = np.argwhere(unavailable_choice)[0]
             raise ValueError(
                 "case %r chose the alternative %r, which is not available"
-                % (case_codes[hit[0]], alt_labels[hit[1]]))
+                % (_case_id(case_codes, hit[0]), alt_labels[hit[1]]))
 
         w = np.ones(N)
         if weights is not None:
