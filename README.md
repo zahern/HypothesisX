@@ -504,10 +504,12 @@ Fitted models expose: `coeff_est`, `coeff_names`, `stderr`, `zvalues`, `pvalues`
 
 For standalone MNL, `avail` is a binary long-format availability mask. Each
 choice set must contain an available alternative and the chosen alternative
-must be available. `covariance_status` reports `observed` (inverse JAX
-negative log-likelihood Hessian), `finite_difference` (central differences
-of its gradient if autodiff inversion fails), `opg` (SciPy score outer product),
-`failed`, or `not_requested` (`return_hess=False`). `covariance_message`
+must be available. `covariance_status` reports `observed` (inverse negative log-likelihood
+Hessian: from JAX autodiff on the JAX engine, from central differences of the
+score on the `SL_ENGINE=numba` path, so both engines report the same matrix),
+`finite_difference` (central differences of the JAX gradient if autodiff
+inversion fails), `opg` (score outer product, used when the caller passes
+`_jax=False`), `failed`, or `not_requested` (`return_hess=False`). `covariance_message`
 contains failure details; `cov_params()` requires an available covariance.
 Singular or non-positive information is not treated as an identified
 covariance. Convergence is reported independently, and MNL AIC/BIC use the

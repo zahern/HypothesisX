@@ -57,6 +57,10 @@ class MultinomialProbit(MultinomialLogit):
     def __init__(self, _jax=None):
         super(MultinomialProbit, self).__init__(_jax)
         self.descr = "Multinomial Probit (pairwise normal approximation)"
+        # Set before any fit so a caller that reads the report early sees
+        # "asked for nothing yet" instead of an AttributeError.
+        self.covariance_status = 'not_requested'
+        self.covariance_message = ''
 
     def _ndtr(self, x):
         if self._jax and jax_ndtr is not None:
@@ -275,17 +279,30 @@ class MultinomialProbit(MultinomialLogit):
 
         # One evaluation at the returned point, so ``Hinv``/``gtol_res``
         # describe the estimate and not the optimiser's last trial step.
-        self.get_loglik_and_gradient(result.x, X, y, weights, avail)
-        result['hess_inv'] = self.Hinv
+        return self._record_scipy_covariance(result, X, y, weights, avail)
 
-        # ``fit``'s contract (documented above) is that the model, not just the
-        # optimiser result, reports how the covariance was obtained.  The
-        # parent leaves this to ``MultinomialLogit.fit``, which only copies it
-        # for ``type(self) is MultinomialLogit``, so the probit has to set it.
-        self.covariance_status = 'opg' if self.Hinv is not None else 'failed'
-        self.covariance_message = (
-            '' if self.Hinv is not None
-            else 'Score outer product is singular or non-finite')
+    def _record_scipy_covariance(self, result, X, y, weights, avail):
+        """Report the BHHH covariance on any SciPy optimiser result.
+
+        ``fit``'s contract is that the model, not just the optimiser result,
+        reports how the covariance was obtained.  The parent leaves this to
+        ``MultinomialLogit.fit``, which only copies it for ``type(self) is
+        MultinomialLogit``, so the probit sets it itself.  This one method
+        serves the JAX path (``optimize``) and the NumPy/numba path
+        (``scipy_bfgs_optimization``), so the engine cannot change whether a
+        covariance is reported.
+        """
+        if not self.return_hess:
+            self.Hinv = None
+            self.covariance_status = 'not_requested'
+            self.covariance_message = ''
+        else:
+            self.get_loglik_and_gradient(result['x'], X, y, weights, avail)
+            self.covariance_status = 'opg' if self.Hinv is not None else 'failed'
+            self.covariance_message = (
+                '' if self.Hinv is not None
+                else 'Score outer product is singular or non-finite')
+        result['hess_inv'] = self.Hinv
         result['covariance_status'] = self.covariance_status
         result['covariance_message'] = self.covariance_message
         return result

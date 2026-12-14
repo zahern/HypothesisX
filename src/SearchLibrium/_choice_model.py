@@ -362,6 +362,8 @@ class DiscreteChoiceModel(ABC):
         self.weights, self.avail = [], []
         self.init_coeff = []
         self._jax, self.backend = resolve_jax_backend(jax)
+        # None means "follow the engine"; True/False is the caller's own choice.
+        self._jax_requested = jax
         self.descr = ""
     # }
 

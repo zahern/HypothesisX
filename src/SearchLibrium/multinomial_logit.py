@@ -598,10 +598,7 @@ class MultinomialLogit(DiscreteChoiceModel):
         self._accept_stationary_point(result, fit_X)
         if self._pure_mnl_information_criteria:
             if self.return_hess and 'covariance_status' not in result:
-                self.get_loglik_and_gradient(result['x'], fit_X, self.y, self.weights, self.avail)
-                result['hess_inv'] = self.Hinv
-                result['covariance_status'] = 'opg' if self.Hinv is not None else 'failed'
-                result['covariance_message'] = 'Score outer product is singular or non-finite' if self.Hinv is None else ''
+                self._record_numpy_covariance(result, fit_X)
             self.Hinv = result.get('hess_inv') if self.return_hess else None
             result['hess_inv'] = self.Hinv
             self.covariance_status = result.get('covariance_status', 'failed' if self.return_hess else 'not_requested')
@@ -669,6 +666,93 @@ class MultinomialLogit(DiscreteChoiceModel):
         per_case = (grad_norm / n_cases) <= _STATIONARITY_TOL_PER_CASE
         if np.isfinite(grad_norm) and (absolute or per_case):
             result['success'] = True
+
+    def _numpy_path_is_engine_forced(self):
+        """True when the NumPy path comes from the engine, not from the caller.
+
+        ``_jax=None`` means "follow the engine", so ``SL_ENGINE=numba`` lands
+        here.  An explicit ``_jax=False`` is the caller asking for the SciPy
+        path, which keeps its documented score-outer-product covariance.
+        """
+        return (not self._jax) and getattr(self, '_jax_requested', None) is None
+
+    @staticmethod
+    def _invert_information(H):
+        """Inverse of a symmetric information matrix; raises when unusable.
+
+        The diagonal rescales the matrix before the eigenvalue test, so a
+        coefficient measured in small units is not reported as unidentified.
+        """
+        H = np.asarray(H, dtype=float)
+        H = (H + H.T) / 2.0
+        if not np.all(np.isfinite(H)):
+            raise ValueError("non-finite information matrix")
+        diagonal = np.diag(H)
+        if np.any(diagonal <= 0):
+            raise ValueError("non-positive information diagonal")
+        scale = np.sqrt(diagonal)
+        scaled = H / np.outer(scale, scale)
+        eig = np.linalg.eigvalsh(scaled)
+        if eig[0] <= max(eig[-1] * 1e-10, 0.0):
+            raise ValueError("singular or non-positive information matrix")
+        return np.linalg.inv(scaled) / np.outer(scale, scale)
+
+    def _numerical_covariance(self, betas, X, y, weights, avail):
+        """Observed information at *betas*, as ``(Hinv, message)``.
+
+        ``optimize`` builds this matrix with ``jax.hessian``.  The NumPy/SciPy
+        path has no autodiff, so it takes central differences of the model's
+        own analytic score, which gives the same matrix and keeps both engines
+        reporting one covariance.  The fitting penalties stay out of it, as
+        they do on the JAX path.  ``Hinv`` is None when the matrix is not
+        usable, and the message then says why.
+        """
+        betas = np.asarray(betas, dtype=float)
+        size = betas.size
+        columns = np.empty((size, size))
+        for i in range(size):
+            step = 1e-5 * max(1.0, abs(betas[i]))
+            up, down = betas.copy(), betas.copy()
+            up[i] += step
+            down[i] -= step
+            grad_up = self.get_loglik_and_gradient(up, X, y, weights, avail)[1]
+            grad_down = self.get_loglik_and_gradient(down, X, y, weights, avail)[1]
+            columns[:, i] = ((np.asarray(grad_up, dtype=float)
+                              - np.asarray(grad_down, dtype=float))
+                             / (2.0 * step))
+        H = (columns + columns.T) / 2.0
+        if self.l2_penalty:
+            # The score carries the ridge derivative, so its second derivative
+            # carries the ridge curvature.  The JAX Hessian leaves it out.
+            H = H - self.l2_penalty * np.eye(size)
+        try:
+            return self._invert_information(H), ''
+        except Exception as exc:
+            return None, f'Numerical information matrix unusable: {exc}'
+
+    def _record_numpy_covariance(self, result, X):
+        """Write the covariance report for a result from the SciPy path.
+
+        The JAX path's ``optimize`` reports the matrix it built; a SciPy
+        result carries none.  A model running on the engine's NumPy path gets
+        the same observed information as the JAX engine, and only an explicit
+        ``_jax=False`` keeps the score outer product (``opg``).  Both cases
+        leave ``covariance_status`` and ``covariance_message`` on the result,
+        which ``fit`` copies onto the model.
+        """
+        if self._numpy_path_is_engine_forced():
+            hess_inv, message = self._numerical_covariance(
+                result['x'], X, self.y, self.weights, self.avail)
+            self.Hinv = hess_inv
+            result['hess_inv'] = hess_inv
+            result['covariance_status'] = 'observed' if hess_inv is not None else 'failed'
+            result['covariance_message'] = '' if hess_inv is not None else message
+            return
+        self.get_loglik_and_gradient(result['x'], X, self.y, self.weights, self.avail)
+        result['hess_inv'] = self.Hinv
+        result['covariance_status'] = 'opg' if self.Hinv is not None else 'failed'
+        result['covariance_message'] = ('Score outer product is singular or non-finite'
+                                        if self.Hinv is None else '')
 
     def _mnl_utility(self, betas, X):
         Xf = X[:, :, self.fxidx]
@@ -838,6 +922,16 @@ class MultinomialLogit(DiscreteChoiceModel):
     ''' ---------------------------------------------------------- '''
     ''' Function                                                   '''
     ''' ---------------------------------------------------------- '''
+    def _record_scipy_covariance(self, result, X, y, weights, avail):
+        """Attach a covariance report to a SciPy optimiser result.
+
+        ``optimize`` (the JAX path) reports the matrix it built, on the model
+        and on the result.  A model whose only covariance code sits in
+        ``optimize`` overrides this, so the NumPy path reports the same thing.
+        The plain logit fills its report in ``fit`` and needs no override.
+        """
+        return result
+
     def scipy_bfgs_optimization(self, betas, X, y, weights, avail, maxiter, ftol, gtol, jac, return_opg=False, sklearn=None):
     # {
         
@@ -865,6 +959,7 @@ class MultinomialLogit(DiscreteChoiceModel):
         if self.method == 'L-BFGS-B':
             result = minimize(_objective, betas,
                               jac=jac, method=self.method, bounds=self.bounds, tol=ftol, options=options)
+            result = self._record_scipy_covariance(result, X, y, weights, avail)
 
 
 
@@ -877,6 +972,10 @@ class MultinomialLogit(DiscreteChoiceModel):
                     result = minimize(_objective, betas,
                                  jac=jac,
                                  method=self.method, tol=ftol, options=options)
+                # A SciPy result carries no covariance report; models whose
+                # matrix lives only in ``optimize`` fill it in here, so the
+                # engine alone decides whether a covariance is reported.
+                result = self._record_scipy_covariance(result, X, y, weights, avail)
 
             else:
                 with timer("Minimization"):
