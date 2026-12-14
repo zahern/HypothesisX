@@ -858,6 +858,9 @@ class SpecEnvironment:
                     "the supplied estimate has no coefficient for "
                     + ", ".join(missing))
             theta = np.array([float(coefficients[n]) for n in known])
+            # ``sd.`` names report the standard deviation itself; the engine
+            # takes its log, as MixedLogit does.
+            theta[model.Kf + model.Kr:] = np.log(theta[model.Kf + model.Kr:])
             loglik = -float(model._neg_ll_numpy(theta))
             k = int(theta.size)
             model_name = "mixed_random_regret"
