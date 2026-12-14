@@ -7147,7 +7147,8 @@ class Search():
             return (aic, bic, loglik, mae, as_vars, is_vars, rand_vars, bc_vars, cor_vars, False, sol)
 
         sol['model'] = model
-        sol['coeff'] = getattr(model, 'beta', None)
+        # Report the same scale as the names: ``beta`` holds the log-sd.
+        sol['coeff'] = getattr(model, 'coeff_est', None)
         converged    = getattr(model, 'converged', False)
         aic          = getattr(model, 'aic',    float('inf'))
         bic          = getattr(model, 'bic',    float('inf'))
