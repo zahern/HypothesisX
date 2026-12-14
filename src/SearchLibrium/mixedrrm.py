@@ -461,7 +461,6 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
         rand_names = [names[m] for m in self.rand_idx]
         self.coeff_names = (fixed_names + rand_names +
                             [f"sd.{v}" for v in rand_names])
-        self.coeff_est = theta
         self.labels = np.array(self.coeff_names)
         hess_inv = getattr(self.result, 'hess_inv', None)
         try:
@@ -469,14 +468,27 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
             se = np.sqrt(np.clip(np.diag(cov), 1e-30, None))
         except Exception:
             se = np.full(len(theta), np.nan)
-        self.stderr = se
+        # ``theta`` carries the log-sd.  A reader of ``sd.<var>`` wants the
+        # standard deviation itself, so report exp(log-sd); its error moves
+        # with it (delta method: se(g) = g * se(log g)).  Reporting theta here
+        # printed a negative standard deviation whenever the log-sd was below
+        # zero, which MixedLogit never does.
+        est = theta.copy()
+        err = np.asarray(se, dtype=float).copy()
+        if self.Kr:
+            sd_slice = slice(self.Kf + self.Kr, self.Kf + 2 * self.Kr)
+            scale = np.exp(theta[sd_slice])
+            est[sd_slice] = scale
+            err[sd_slice] = scale * err[sd_slice]
+        self.coeff_est = est
+        self.stderr = err
         with np.errstate(divide='ignore', invalid='ignore'):
-            z = np.where(se > 1e-30, theta / np.where(se <= 1e-30, 1.0, se), np.nan)
+            z = np.where(err > 1e-30, est / np.where(err <= 1e-30, 1.0, err), np.nan)
             self.zvalues = z
             self.pvalues = 2.0 * (1.0 - _ss.norm.cdf(np.abs(np.where(np.isfinite(z), z, 0.0))))
             self.pvalues = np.where(np.isfinite(z), self.pvalues, np.nan)
-        self.signif_lb = theta - 1.96 * se
-        self.signif_ub = theta + 1.96 * se
+        self.signif_lb = est - 1.96 * err
+        self.signif_ub = est + 1.96 * err
         self.prob = self._sim_probs_numpy(theta)
         self.estim_time_sec = time() - self.fit_start_time
 
