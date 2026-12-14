@@ -262,7 +262,6 @@ no longer be dropped without a message.
 | Train/test split (a `mae` objective) | `params.generator` | yes |
 | Latent-class starting class/membership specs | `params.generator` | yes |
 | Halton / Sobol draw banks for mixed models | `draw_seed` (default `0`) | no — separate seed |
-| Bootstrap standard errors | `model.bootstrap_rng` (no default) | no — separate source |
 | A run built with `random_state=None` | the `Parameters` object's own `np.random.RandomState()` | no — different every run |
 
 Two runs with the same `random_state` give the same specification and the same
@@ -274,21 +273,17 @@ repeat-run tests.
 
 #### Seeds that belong to the model, not to the search
 
-Draw banks and bootstrap standard errors keep their own seeds. Set them on the
-object that uses them:
+Draw banks keep their own seeds. Set them on the object that uses them:
 
 ```python
 params = Parameters(..., random_state=42, halton_opts={"seed": 7})  # Halton/Sobol bank
 params = Parameters(..., random_state=42, hybrid_draw_seed=7)        # ICLV hybrid draws
 
 model.setup(..., draw_seed=7)              # draw bank for one MixedLogit fit
-model.bootstrap_reps = 200                 # opt in to bootstrap standard errors
-model.bootstrap_rng = params.generator     # an int, a numpy generator, or the run's generator
 ```
 
 Without `seed` or `rng`, a shuffled draw bank raises `ValueError` instead of
-drawing from the global stream. Without `bootstrap_rng`, bootstrap standard
-errors raise `ValueError`.
+drawing from the global stream.
 
 A nested-logit fit takes `random_state` in `model.setup(...)` for its starting
 betas. A search passes `params.random_state` there for you.
