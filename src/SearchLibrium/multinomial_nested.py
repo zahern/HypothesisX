@@ -20,7 +20,6 @@ class NestedLogit(MultinomialLogit):
     def __init__(self, _jax = None):
         super(NestedLogit, self).__init__(_jax)
         self.descr = "Nested Logit"
-        self.robust_corr = None
 
         # Dynamically set the backend once during initialization.
         # self._jax is already resolved by the base class (None follows the
