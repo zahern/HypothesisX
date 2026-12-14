@@ -8,8 +8,9 @@ import inspect
 
 import numpy as np
 import pytest
+from scipy.special import logsumexp
 
-from SearchLibrium.hybrid_choice import HybridChoiceModel
+from SearchLibrium.hybrid_choice import HybridChoiceModel, _lse
 from tests.test_hybrid_choice import _iclv_data
 
 
@@ -140,6 +141,68 @@ def test_the_jax_objective_has_no_dead_closure():
     assert "def obj(" not in source
     fun, jac, hess = _model(jax=True)._jax_objective()
     assert callable(fun) and callable(jac) and callable(hess)
+
+
+def test_the_jax_hessian_matches_the_numeric_hessian():
+    pytest.importorskip("jax")
+    numpy_model = _model(jax=False)
+    jax_model = _model(jax=True)
+    f_numpy = numpy_model._numpy_objective()
+    _fun, _jac, hess = jax_model._jax_objective()
+    x0 = np.asarray(numpy_model._x0, dtype=float)
+
+    H = np.asarray(hess(x0), dtype=float)
+    numeric = HybridChoiceModel._numeric_hessian(f_numpy, x0)
+
+    assert H.shape == numeric.shape == (x0.size, x0.size)
+    # Autodiff is symmetric to machine precision (measured 6.7e-14).
+    np.testing.assert_allclose(H, H.T, atol=1e-10)
+    # The finite-difference Hessian is the production fallback and carries
+    # about 3% error at this step size, so it is the looser side of the pair.
+    np.testing.assert_allclose(H, numeric, rtol=0.05, atol=0.1)
+    # A real information matrix has positive curvature on every diagonal.
+    assert np.all(np.diag(H) > 0.0)
+
+
+def test_the_jax_path_keeps_float64():
+    pytest.importorskip("jax")
+    import jax
+    import jax.numpy as jnp
+
+    model = _model(jax=True)
+    fun, jac, hess = model._jax_objective()
+    x0 = np.asarray(model._x0, dtype=float)
+
+    # The objective must not be traced in float32: the likelihood is a sum of
+    # logarithms and the gradient tests are set at 1e-4.
+    try:
+        enabled = bool(jax.config.read("jax_enable_x64"))
+    except AttributeError:  # pragma: no cover - older jax
+        enabled = bool(jax.config.jax_enable_x64)
+    assert enabled
+    assert jnp.asarray(1.0).dtype == jnp.float64
+
+    for value in (fun(x0), jac(x0), hess(x0)):
+        assert np.asarray(value).dtype == np.float64
+
+
+def test_logsumexp_stays_finite_at_plus_and_minus_one_thousand():
+    high = np.array([[1000.0, 999.0, -1000.0]])
+    got = _lse(high, axis=1, xp=np)
+    assert np.all(np.isfinite(got))
+    np.testing.assert_allclose(got, logsumexp(high, axis=1, keepdims=True),
+                               rtol=1e-12)
+
+    low = np.full((1, 3), -1000.0)
+    np.testing.assert_allclose(_lse(low, 1, np), -1000.0 + np.log(3.0),
+                               rtol=1e-12)
+
+    pytest.importorskip("jax")
+    import jax.numpy as jnp
+    np.testing.assert_allclose(np.asarray(_lse(jnp.asarray(high), 1, jnp)),
+                               got, rtol=1e-6)
+    np.testing.assert_allclose(np.asarray(_lse(jnp.asarray(low), 1, jnp)),
+                               -1000.0 + np.log(3.0), rtol=1e-6)
 
 
 def test_a_fit_records_the_gradient_engine():
