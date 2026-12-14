@@ -108,6 +108,55 @@ def select_acdc2_attributes(
     return b[:, keep].copy(), tuple(names[i] for i in keep)
 
 
+def identified_design_diagnostics(design: np.ndarray, *, raise_on_singular: bool = True) -> dict:
+    """Diagnose identification from utility differences, not the raw columns.
+
+    A multinomial logit sees only differences of utility across the
+    alternatives of a case, so a column that is constant within every choice
+    set adds nothing even when the raw design has full column rank.  This
+    function differences each case against its first alternative and reports
+    the rank, condition number and singular values of that matrix.
+
+    ``design`` is a canonical array of shape ``(N, J, K)``.
+
+    Returns a dict with ``rank``, ``num_columns``, ``condition_number``,
+    ``identified`` and ``singular_values``.  When ``raise_on_singular`` is
+    true (the default) a rank-deficient design raises ``ValueError`` with the
+    rank and condition number in the message, so the design fails before
+    estimation instead of fit returning a silently unidentified model.
+    """
+    arr = np.asarray(design, dtype=np.float64)
+    if arr.ndim != 3:
+        raise ValueError("design must have shape (cases, alternatives, columns)")
+    n, j, k = arr.shape
+    if j < 2:
+        raise ValueError("design needs at least two alternatives per case")
+    if k < 1:
+        raise ValueError("design needs at least one column")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("design must be finite")
+    differences = (arr[:, 1:, :] - arr[:, :1, :]).reshape(-1, k)
+    singular_values = np.linalg.svd(differences, compute_uv=False)
+    rank = int(np.linalg.matrix_rank(differences))
+    if singular_values[-1] > 0:
+        condition_number = float(singular_values[0] / singular_values[-1])
+    else:
+        condition_number = float("inf")
+    diagnostics = {
+        "rank": rank,
+        "num_columns": k,
+        "condition_number": condition_number,
+        "identified": rank == k,
+        "singular_values": singular_values,
+    }
+    if raise_on_singular and rank < k:
+        raise ValueError(
+            f"design is not identified: rank {rank} of {k} columns in the "
+            f"utility differences (condition number {condition_number:.3g})"
+        )
+    return diagnostics
+
+
 def map_acdc2_to_alternatives(
     features: ACDC2Features,
     alternative_ids: np.ndarray,

@@ -448,6 +448,13 @@ combination has been exercised. The limits below bound what a status means.
   because the alternative count is `int(max(alt_var)) + 1`.
 - **`MixedExplodedLogit`.** Simulated rank-ordered likelihood with the same
   missing probability API, and no gradient or covariance validation test yet.
+- **`spatial.acdc` (ACDC2 variables).** The package builds the AC/AS columns
+  (`expanded_acdc2`, `select_acdc2_attributes`, `map_acdc2_to_alternatives`)
+  and reports identification from the utility differences
+  (`identified_design_diagnostics`), but no model has a `setup_with_acdc2`
+  method: the only end-to-end path is the test adapter in
+  `tests/p0_adapters.py`, which the recovery test in
+  `tests/test_acdc2_recovery.py` uses. Issue #11 tracks the gap.
 - **`MDCEVModel`.** `fit` is a moment-based heuristic and `fit_mle` a quasi-MLE
   refinement; neither is covered by the cross-model validation suite.
 - **`BETA` choice models** (`NestedLogit`, `MultiLayerNestedLogit`,
