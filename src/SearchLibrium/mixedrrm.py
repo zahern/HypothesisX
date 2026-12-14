@@ -107,6 +107,11 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
         never reorders rows (``arrange_long_format`` sorting is commented out;
         ``setup_design_matrix`` only reshapes), so consecutive groups of ``J``
         rows are one situation each.
+
+        ``panels`` is accepted only as one id per choice situation.  This model
+        integrates over draws, not over panels, so it raises when a panel holds
+        more than one situation; dropping the ids would report a
+        cross-sectional fit as if it were a panel fit.
         """
         randvars = dict(randvars or {})
         transvars = list(transvars or [])
@@ -140,6 +145,11 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
             raise ValueError(
                 f"MixedRandomRegret.setup expected 3D design, got {X3.shape}")
         N3, J3, M3 = X3.shape
+        # Check the panels here, before the choice-vector checks below: the
+        # parent derives N from the panel variable and can corrupt y, so its
+        # error would name the wrong cause.
+        if panels is not None:
+            self._reject_shared_panels(panels, X3, y_flat)
         if y_flat is None or y_flat.size != N3 * J3:
             raise ValueError(
                 f"choice vector size {None if y_flat is None else y_flat.size} "
@@ -310,6 +320,36 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
             _logsd = theta[Mf + Kr:Mf + 2 * Kr]
             nll = nll + sd_pen * jnp.sum(jnp.exp(2.0 * _logsd))
         return nll
+
+    @staticmethod
+    def _reject_shared_panels(panels, X, y_flat):
+        """Raise when a panel holds more than one choice situation.
+
+        The model has no panel integration: one draw vector is used for every
+        situation, so a shared panel id changes nothing.  It must not be
+        ignored, because the result would look like a panel fit.
+        """
+        x3 = np.asarray(X, dtype=float) if X is not None else None
+        if x3 is None or x3.ndim != 3 or y_flat is None:
+            return
+        n_tasks, n_alts = int(x3.shape[0]), int(x3.shape[1])
+        if n_tasks * n_alts != y_flat.size:
+            return
+        p = np.asarray(panels).ravel()
+        if p.size not in (n_tasks, n_tasks * n_alts):
+            raise ValueError(
+                f"panels has {p.size} entries for {n_tasks} choice situations "
+                f"of {n_alts} alternatives; pass one id per situation or one "
+                "per row")
+        per_task = p if p.size == n_tasks else p.reshape(n_tasks, n_alts)[:, 0]
+        _, tasks_per_panel = np.unique(per_task, return_counts=True)
+        shared = int(np.sum(tasks_per_panel > 1))
+        if shared:
+            raise ValueError(
+                "MixedRandomRegret does not integrate over panels: "
+                f"{shared} panel(s) hold more than one choice situation, so "
+                "the panel ids would be ignored. Pass panels=None to fit each "
+                "situation on its own, or use MixedLogit for a panel model.")
 
     def _fit_jax(self, n_draws):
         import jax
