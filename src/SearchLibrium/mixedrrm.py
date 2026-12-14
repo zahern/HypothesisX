@@ -366,27 +366,12 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
         if self.avail is not None:
             avail = np.asarray(self.avail, dtype=float).reshape(N, J)
 
-        def _beta(th):
-            B = np.zeros((N, M, n_draws))
-            Mf, Kr = self.Kf, self.Kr
-            if Mf:
-                B[:, self.fixed_idx, :] = th[:Mf][None, :, None]
-            mu = th[Mf:Mf + Kr][None, :, None]
-            sd = np.exp(th[Mf + Kr:Mf + 2 * Kr])[None, :, None]
-            for k in range(Kr):
-                d = self.dist_ids[k]
-                if d == 0:
-                    B[:, self.rand_idx[k], :] = mu[:, k, :] + sd[:, k, :] * eta[:, k, :]
-                elif d == 1:
-                    B[:, self.rand_idx[k], :] = np.exp(mu[:, k, :] + sd[:, k, :] * eta[:, k, :])
-                elif d == 2:
-                    B[:, self.rand_idx[k], :] = np.abs(mu[:, k, :] + sd[:, k, :] * eta[:, k, :])
-                else:
-                    B[:, self.rand_idx[k], :] = mu[:, k, :] + sd[:, k, :] * (2 * uni[:, k, :] - 1)
-            return B
-
+        # One coefficient mapping for both backends: the local copy that used
+        # to live here sent a triangular coefficient through the uniform
+        # branch, so the optimiser minimised a different model than the one
+        # the result reported.
         def _neg_ll(th):
-            B = _beta(th)
+            B = self._beta_numpy(th, eta, uni)
             inner = np.log1p(np.exp(np.clip(
                 B[:, None, None, :, :] * D[..., None], -700, 700)))
             reg = (inner.sum(axis=3) * mask[..., None]).sum(axis=2)  # (N,J,R)
