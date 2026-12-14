@@ -116,6 +116,30 @@ def test_fallback_and_covariance_failure_leave_fit_and_bic_unchanged(monkeypatch
     assert np.all(singular.pvalues == 1)
 
 
+def test_an_optimiser_stop_and_a_covariance_failure_are_reported_separately():
+    X, y, avail, _ = _data("mixed")
+
+    # (1) The optimiser stops at once.  The likelihood is valid and the
+    # information is not singular, so only ``converged`` may say "failed".
+    stopped = _model(X, y, avail, maxiter=1)
+    stopped.fit()
+    assert not stopped.converged
+    assert np.isfinite(stopped.loglik)
+    assert stopped.covariance_status in ("observed", "finite_difference")
+    assert stopped.Hinv is not None
+
+    # (2) A converged fit whose information is singular.  The likelihood is
+    # still finite, so only ``covariance_status`` may say "failed".
+    collinear = X.copy()
+    collinear[:, :, 1] = collinear[:, :, 0]
+    singular = _model(collinear, y, avail)
+    singular.fit()
+    assert singular.converged
+    assert np.isfinite(singular.loglik)
+    assert singular.covariance_status == "failed"
+    assert singular.Hinv is None
+
+
 def test_return_hess_false_skips_covariance(monkeypatch):
     X, y, avail, _ = _data("alternating")
     monkeypatch.setattr(jax, "hessian", lambda *args: pytest.fail("Hessian should not be requested"))
