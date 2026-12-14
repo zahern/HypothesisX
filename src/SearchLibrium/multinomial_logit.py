@@ -132,6 +132,22 @@ max_val, min_val = 1e+30, 1e-30
 # looser ``gtol`` gets its own tolerance instead.
 _STATIONARITY_TOL = 1e-5
 
+# The loglik gradient is a sum over cases, so it grows with the sample.  The
+# same stationarity test on a per-case scale keeps the acceptance rule
+# independent of N: 5e-9 per case is 1.05e-6 in total at the TravelMode size
+# (N = 210) and 1.2e-4 at the ACDC2 size (N = 24000), where the absolute 1e-5
+# floor alone would report a stationary fit as failed.
+#
+# Measured ``gtol_res / N`` on the two sides of this floor:
+#   TravelMode (N = 210), converged              8.3e-11
+#   TravelMode, 1 iteration                      2.7e-1
+#   TravelMode, 3 iterations                     8.3e-4
+#   ACDC2 (N = 24000), converged                 1.6e-10
+#   ACDC2, 25 iterations (loglik 3e-4 too low)   3.8e-5
+# The nearest fit that stopped short is 7.6e3 times the floor, so it stays a
+# failed fit; tests/test_mnl_stationarity.py pins both sides of this rule.
+_STATIONARITY_TOL_PER_CASE = 5e-9
+
 ''' ---------------------------------------------------------- '''
 ''' ERROR CHECKING AND LOGGING                                 '''
 ''' ---------------------------------------------------------- '''
@@ -653,8 +669,10 @@ class MultinomialLogit(DiscreteChoiceModel):
         self.get_loglik_and_gradient(
             result['x'], self.X if X is None else X, self.y, self.weights, self.avail)
         grad_norm = float(self.gtol_res)
-        if np.isfinite(grad_norm) and grad_norm <= max(
-                float(self.gtol), _STATIONARITY_TOL):
+        n_cases = max(int(getattr(self, 'N', 1) or 1), 1)
+        absolute = grad_norm <= max(float(self.gtol), _STATIONARITY_TOL)
+        per_case = (grad_norm / n_cases) <= _STATIONARITY_TOL_PER_CASE
+        if np.isfinite(grad_norm) and (absolute or per_case):
             result['success'] = True
 
     def _mnl_utility(self, betas, X):
