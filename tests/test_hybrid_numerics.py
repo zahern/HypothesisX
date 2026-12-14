@@ -46,6 +46,30 @@ def test_the_same_seed_repeats_the_draws_and_the_objective():
         again._numpy_objective()(x), rel=0, abs=0)
 
 
+def test_the_draws_are_antithetic_in_every_latent_dimension():
+    model = _model(n_draws=16)
+    zeta = np.asarray(model._blocks["zeta"], dtype=float)
+    r, n_lv = zeta.shape
+
+    assert (r, n_lv) == (16, 2)
+    # The second half mirrors the first, so every dimension sums to zero and
+    # the simulation has no level bias.
+    np.testing.assert_array_equal(zeta[:r // 2], -zeta[r // 2:])
+    np.testing.assert_allclose(zeta.sum(axis=0), 0.0, atol=1e-12)
+    # Each dimension uses its own draws: the two columns must differ.
+    assert not np.array_equal(zeta[:, 0], zeta[:, 1])
+
+
+def test_an_odd_draw_count_grows_to_an_even_antithetic_pair():
+    # Five draws cannot be paired, so the model uses six: the extra draw is
+    # cheaper than a silently asymmetric set.
+    model = _model(n_draws=5)
+    zeta = np.asarray(model._blocks["zeta"], dtype=float)
+
+    assert zeta.shape == (6, 2)
+    np.testing.assert_array_equal(zeta[:3], -zeta[3:])
+
+
 def test_a_different_seed_changes_the_draws_and_the_value():
     first = _model(seed=0)
     other = _model(seed=1)
