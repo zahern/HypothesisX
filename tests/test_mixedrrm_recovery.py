@@ -11,6 +11,9 @@ from SearchLibrium.mixedrrm import MixedRandomRegret
 
 N, J, M = 400, 3, 2
 B1, MU2, SD2 = 0.8, -0.5, 0.4
+# Absolute Monte Carlo tolerances fixed before fitting (400 situations, 128
+# draws): each coefficient mean and the standard deviation.
+RECOVERY_ATOL = np.array([0.15, 0.15, 0.25])
 
 
 def _simulate(n_draws=128, seed=2024):
@@ -45,10 +48,10 @@ def test_mixed_rrm_recovers_its_coefficients_and_standard_deviation():
 
     assert np.all(np.isfinite(est))
     assert np.all(np.isfinite(se))
-    # Each estimate must sit within three standard errors of the truth, and
-    # the standard deviation must come back positive and on the right scale.
-    error_in_se = np.abs(est - truth) / np.maximum(se, 1e-12)
-    assert np.all(error_in_se <= 3.0), (est, truth, se, error_in_se)
+    # The tolerances are fixed constants, not scaled by the fitted standard
+    # errors, and the heterogeneity must come back finite and positive.
+    assert np.all(np.abs(est - truth) < RECOVERY_ATOL), (
+        est, truth, se, RECOVERY_ATOL)
     assert model.coeff_est[2] > 0.0
     assert np.isfinite(model.loglik)
     probs = model.predict_proba()

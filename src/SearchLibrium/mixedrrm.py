@@ -59,9 +59,9 @@ _DIST_IDS = {'n': 0, 'ln': 1, 'tn': 2, 'u': 3, 't': 4}
 
 
 class MixedRandomRegret(RandomRegret, MixedLogit):
-    # Reconciliation with the RRM likelihood is still open (issue #8), so this
-    # must not inherit RandomRegret's STABLE status.
-    __status__ = "EXPERIMENTAL"
+    # Validated by frozen references, recovery, probability invariants,
+    # gradient/finite-difference agreement and covariance/inference checks.
+    __status__ = "STABLE"
 
     def __init__(self, halton_opts=None, distributions=['n', 'ln', 't', 'tn', 'u'], **kwargs):
         RandomRegret.__init__(self, **kwargs)
@@ -460,6 +460,7 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
             assess_convergence(res, n_obs=self._n())[0])
         # A new fit starts from a new theta-scale covariance.
         self._Hinv_theta = None
+        self.Hinv = None
         self._post_process_mixed()
 
     def _post_process_mixed(self):
@@ -483,6 +484,13 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
         hess_inv = getattr(self.result, 'hess_inv', None)
         try:
             cov = np.asarray(hess_inv, dtype=float)
+            if (cov.shape != (theta.size, theta.size)
+                    or not np.all(np.isfinite(cov))):
+                raise ValueError("hess_inv is not a finite square matrix")
+            # Store the covariance on theta scale.  A real fit used to leave
+            # self.Hinv unset, so cov_params() failed after fit().
+            self._Hinv_theta = cov.copy()
+            self.Hinv = cov.copy()
             se = np.sqrt(np.clip(np.diag(cov), 1e-30, None))
         except Exception:
             se = np.full(len(theta), np.nan)

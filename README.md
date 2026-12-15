@@ -444,7 +444,7 @@ The status is on the class itself (`Model.__status__`):
 | `MixedLogitGSE` | `BETA` |
 | `HybridChoiceModel` (`"hybrid_choice"`) | `BETA` — recovery, gradient, inference and prediction tests exist in `tests/test_hybrid_choice.py`, its likelihood is checked against Biogeme 3.3 and an exact integral in `tests/test_hybrid_benchmark.py`, and a one-off fitted comparison with Biogeme 3.3 on a two-indicator model with shared draws matched the estimates to about 1e-5 and the classical standard errors to about 3e-4 relative (`benchmarks/bench_iclv_biogeme_fit.py` reproduces it). The same run matched Biogeme's robust (sandwich) errors to about 6e-4 relative; `robust_se` and `cov_params(robust=True)` hold them and `stderr` stays classical. Its limitations are documented under Known limitations and it is not in the cross-model validation suite. |
 | `MDCEVModel` | `BETA` — translated-utility allocator (moment fit plus JAX MLE); not in the cross-model validation suite. |
-| `MixedRandomRegret` | `EXPERIMENTAL` — frozen references, masked-availability, distribution, determinism and recovery tests cover the repaired likelihood; status promotion is still pending review (issue #8). |
+| `MixedRandomRegret` | `STABLE` — NumPy, JAX and Numba likelihoods match frozen references with and without availability masks; recovery within fixed tolerances, probability and availability invariants, distribution support and NumPy/JAX parity, gradient/finite-difference agreement, covariance/inference against an independent Hessian and deterministic-draw tests are in place. |
 | `MixedNested` | `EXPERIMENTAL` — setup and estimation are incomplete. |
 | `ExplodedLogit` | `BETA` — exploded-choice construction, parameter recovery, gradient/ﬁnite-difference agreement, covariance/inference and conditional probability invariants are validated in `tests/test_numerical_validation.py`, and `fit` reports convergence honestly; no public probability or prediction API. |
 | `MixedExplodedLogit` | `BETA` — rewritten simulated rank-ordered likelihood; recovery, zero-heterogeneity and gradient/finite-difference tests pass in `tests/test_numerical_validation.py`; no public probability API or independent covariance check yet. |
@@ -478,6 +478,10 @@ combination has been exercised. The limits below bound what a status means.
 - **`RandomRegret`.** `compute_stderr` inverts a finite-difference Hessian and
   falls back to zero standard errors when that inverse has no positive
   diagonal entry, so a blank inference column is a silent failure mode.
+- **`MixedRandomRegret`.** It does not integrate over panels; shared panel ids
+  raise `ValueError`, so it is a cross-sectional simulated MLE. It uses fixed
+  Halton draws, and its covariance comes from the BFGS inverse Hessian
+  approximation of the simulated objective.
 - **`ExplodedLogit`.** There is no public probability or prediction API; the
   tests rebuild the conditional exploded-choice probabilities from the
   exploded design to check the invariant instead. `_compute_se` forward
@@ -501,8 +505,8 @@ combination has been exercised. The limits below bound what a status means.
   `ZeroInflatedOrderedProbit`, `LatentClassMixedLogit`, `MixedLogitGSE`,
   `HybridChoiceModel`) have recovery or smoke coverage at most and no
   cross-model probability and covariance validation.
-- **`EXPERIMENTAL` models** (`MixedRandomRegret`, `MixedNested`) warn on
-  construction; their likelihoods are not yet trustworthy.
+- **`EXPERIMENTAL` models** (`MixedNested`) warn on construction; their
+  likelihoods are not yet trustworthy.
 
 ---
 

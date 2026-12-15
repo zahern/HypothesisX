@@ -38,7 +38,8 @@ from scipy import stats
 
 from SearchLibrium import (ExplodedLogit, LatentClassMixedLogit,
                            LogisticRegression, MixedLogit, MixedExplodedLogit,
-                           MultinomialLogit, MultinomialProbit)
+                           MixedRandomRegret, MultinomialLogit,
+                           MultinomialProbit)
 from SearchLibrium.rrm import RandomRegret
 
 # ---------------------------------------------------------------------------
@@ -586,6 +587,174 @@ def test_jax_gradient_matches_finite_differences_random_regret():
         fd[k] = (float(RandomRegret._jax_rrm_negloglik(jnp.asarray(up), X_jax, y_jax))
                  - float(RandomRegret._jax_rrm_negloglik(jnp.asarray(dn), X_jax, y_jax))) / (2 * eps)
     np.testing.assert_allclose(grad, fd, rtol=0, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# Mixed Random Regret
+# ---------------------------------------------------------------------------
+MRRM_TRUE_B1 = 0.8
+MRRM_TRUE_MU2 = -0.5
+MRRM_TRUE_SD2 = 0.4
+MRRM_TRUE = np.array([MRRM_TRUE_B1, MRRM_TRUE_MU2, MRRM_TRUE_SD2])
+MRRM_TRUE_THETA = np.array([MRRM_TRUE_B1, MRRM_TRUE_MU2, np.log(MRRM_TRUE_SD2)])
+# Fixed before the fit: 400 situations and 128 draws must recover the two means
+# and the standard deviation within these absolute tolerances.
+MRRM_RECOVERY_ATOL = np.array([0.15, 0.15, 0.25])
+
+
+def _mrrm_model(n=400, j=3, seed=2024, avail=None, n_draws=128):
+    """Build Mixed RRM and simulate choices on its own fixed draws."""
+    rng = np.random.default_rng(seed)
+    X = rng.uniform(0.2, 3.0, size=(n, j, 2))
+    X[:, 0, :] = 0.0
+    y0 = np.eye(j)[rng.integers(0, j, size=n)].ravel()
+    model = MixedRandomRegret()
+    model.setup(
+        X=X.reshape(n * j, 2), y=y0, varnames=["x1", "x2"],
+        alts=np.tile(np.arange(j), n), ids=np.repeat(np.arange(n), j),
+        avail=None if avail is None else np.asarray(avail).ravel(),
+        isvars=[], transvars=[], randvars={"x2": "n"},
+        maxiter=2000, reg_penalty=0.0, sd_penalty=0.0,
+    )
+    model.n_draws = int(n_draws)
+    probs = model._sim_probs_numpy(MRRM_TRUE_THETA)
+    cum = np.cumsum(probs, axis=1)
+    chosen = (rng.random((n, 1)) > cum).sum(axis=1).clip(0, j - 1)
+    model.y = chosen
+    return model
+
+
+@pytest.fixture(scope="module")
+def fitted_mrrm():
+    model = _mrrm_model()
+    model.fit(n_draws=128)
+    return model
+
+
+def test_mixed_random_regret_recovers_coefficients_and_heterogeneity(
+        fitted_mrrm):
+    """Means and heterogeneity recover the known truth within fixed bounds."""
+    model = fitted_mrrm
+    assert [str(n) for n in model.coeff_names] == ["x1", "x2", "sd.x2"]
+    est = np.asarray(model.coeff_est, dtype=float)
+    se = np.asarray(model.stderr, dtype=float)
+    assert np.all(np.isfinite(est))
+    assert np.all(np.isfinite(se)) and np.all(se > 0.0)
+    assert np.all(np.abs(est - MRRM_TRUE) < MRRM_RECOVERY_ATOL), (
+        est, MRRM_TRUE, MRRM_RECOVERY_ATOL)
+    assert est[2] > 0.0
+    assert np.isfinite(model.loglik)
+
+
+def test_mixed_random_regret_probabilities_are_valid_and_respect_availability(
+        fitted_mrrm):
+    """Probabilities are finite, normalized, and zero off the menu."""
+    probs = np.asarray(fitted_mrrm.predict_proba(), dtype=float)
+    n, j = probs.shape
+    assert probs.shape == (400, 3)
+    assert np.all(np.isfinite(probs))
+    assert np.all(probs >= 0.0)
+    np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-12)
+
+    avail = np.ones((120, 3))
+    avail[:10, 1] = 0.0
+    masked_model = _mrrm_model(n=120, seed=31, avail=avail)
+    masked = masked_model._sim_probs_numpy(MRRM_TRUE_THETA)
+    assert masked.shape == (120, 3)
+    assert np.all(np.isfinite(masked))
+    assert np.all(masked[:10, 1] == 0.0)
+    assert np.all(masked[:10, [0, 2]] > 0.0)
+    np.testing.assert_allclose(masked.sum(axis=1), 1.0, atol=1e-12)
+
+
+def test_jax_gradient_matches_finite_differences_mixed_random_regret(
+        jax_x64):
+    """The JAX Mixed RRM gradient agrees with the NumPy likelihood."""
+    jax, jnp = jax_x64
+    model = _mrrm_model(n=80, seed=7, n_draws=16)
+    eta, uni = model._halton_draws(model.n_draws)
+    theta = np.array([0.4, -0.2, 0.1])
+    value_np = model._neg_ll_numpy(theta, eta=eta, uni=uni)
+    assert np.isfinite(value_np)
+
+    eps = 1e-6
+    grad_fd = np.empty_like(theta)
+    for k in range(theta.size):
+        step = np.zeros_like(theta)
+        step[k] = eps
+        grad_fd[k] = (model._neg_ll_numpy(theta + step, eta=eta, uni=uni)
+                      - model._neg_ll_numpy(theta - step, eta=eta, uni=uni)) / (2.0 * eps)
+    assert np.all(np.isfinite(grad_fd)) and np.all(np.abs(grad_fd) > 1e-8)
+
+    D = model.X[:, None, :, :] - model.X[:, :, None, :]
+    fn = lambda th: MixedRandomRegret._jax_mrrm_negloglik(
+        th, jnp.asarray(D), jnp.asarray(np.asarray(model.y, dtype=np.int32)),
+        jnp.asarray(eta), jnp.asarray(uni),
+        jnp.asarray(model.fixed_idx, dtype=jnp.int32),
+        jnp.asarray(model.rand_idx, dtype=jnp.int32),
+        jnp.asarray(np.asarray(model.dist_ids, dtype=jnp.int32)),
+        None, reg_pen=0.0, sd_pen=0.0)
+    value_jax, grad_jax = jax.value_and_grad(fn)(jnp.asarray(theta))
+    assert np.asarray(value_jax).dtype == np.float64
+    assert float(value_jax) == pytest.approx(value_np, rel=0, abs=1e-10)
+    np.testing.assert_allclose(np.asarray(grad_jax), grad_fd,
+                               rtol=1e-5, atol=1e-5)
+
+
+def test_mixed_random_regret_standard_errors_match_an_independent_hessian(
+        fitted_mrrm):
+    """A real fit stores Hinv and reports covariance from the right Hessian."""
+    model = fitted_mrrm
+    names = [str(n) for n in model.coeff_names]
+    assert getattr(model, "Hinv", None) is not None
+    cov_frame = model.cov_params()
+    assert list(cov_frame.index) == names
+    assert list(cov_frame.columns) == names
+    cov = cov_frame.to_numpy(dtype=float)
+    se = np.asarray(model.stderr, dtype=float)
+    est = np.asarray(model.coeff_est, dtype=float)
+    assert cov.shape == (est.size, est.size)
+    assert np.all(np.isfinite(cov))
+    assert np.all(se > 0.0)
+    np.testing.assert_allclose(cov, cov.T, atol=1e-12)
+    np.testing.assert_allclose(np.sqrt(np.diag(cov)), se, rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(model.zvalues, dtype=float),
+                               est / se, rtol=1e-8)
+    pvals = np.asarray(model.pvalues, dtype=float)
+    assert np.all((pvals >= 0.0) & (pvals <= 1.0))
+
+    # Independent central-difference Hessian of the NumPy negative
+    # log-likelihood on the theta scale, then the same sd delta transform.
+    theta = np.asarray(model.beta, dtype=float)
+
+    def negloglik(th):
+        return float(model._neg_ll_numpy(th))
+
+    eps = 1e-4
+    k = theta.size
+
+    def grad(th):
+        g = np.empty(k)
+        for m in range(k):
+            step = np.zeros(k)
+            step[m] = eps
+            g[m] = (negloglik(th + step) - negloglik(th - step)) / (2.0 * eps)
+        return g
+
+    hess = np.empty((k, k))
+    for i in range(k):
+        step = np.zeros(k)
+        step[i] = eps
+        hess[i] = (grad(theta + step) - grad(theta - step)) / (2.0 * eps)
+    hess = (hess + hess.T) / 2.0
+    assert np.all(np.linalg.eigvalsh(hess) > 0.0)
+
+    cov_theta = np.linalg.inv(hess)
+    jac = np.ones(k)
+    jac[-1] = np.exp(theta[-1])
+    cov_ref = jac[:, None] * cov_theta * jac[None, :]
+    np.testing.assert_allclose(cov, cov_ref, rtol=0.03, atol=1e-12)
+    np.testing.assert_allclose(se, np.sqrt(np.diag(cov_ref)), rtol=0.02)
 
 
 # ---------------------------------------------------------------------------

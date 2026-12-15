@@ -39,6 +39,33 @@ def test_triangular_is_supported_and_bounded():
 
 
 @pytest.mark.parametrize("distribution", ["n", "ln", "tn", "u", "t"])
+def test_every_supported_distribution_respects_its_support(distribution):
+    """Draws stay in each distribution's support (JAX shares these branches)."""
+    model = _model(distribution)
+    eta = np.array([[[-1.2, 0.0, 1.4]]])
+    uni = np.array([[[0.1, 0.5, 0.9]]])
+    theta = np.array([0.25, -1.0, np.log(0.5)])  # fixed, mu, log-sd
+    draws = model._beta_numpy(theta, eta, uni)[0, 1, :]
+
+    assert np.all(np.isfinite(draws))
+    if distribution == "n":
+        np.testing.assert_allclose(draws, -1.0 + 0.5 * eta[0, 0])
+    elif distribution == "ln":
+        assert np.all(draws > 0.0)
+        np.testing.assert_allclose(draws, np.exp(-1.0 + 0.5 * eta[0, 0]))
+    elif distribution == "tn":
+        assert np.all(draws >= 0.0)
+        np.testing.assert_allclose(draws, np.abs(-1.0 + 0.5 * eta[0, 0]))
+    elif distribution == "u":
+        assert np.all(draws >= -1.5 - 1e-12)
+        assert np.all(draws <= -0.5 + 1e-12)
+        np.testing.assert_allclose(draws, -1.0 + 0.5 * (2.0 * uni[0, 0] - 1.0))
+    else:  # triangular, support [-1, 1] scaled by sd around mu
+        assert np.all(draws >= -1.5 - 1e-12)
+        assert np.all(draws <= -0.5 + 1e-12)
+
+
+@pytest.mark.parametrize("distribution", ["n", "ln", "tn", "u", "t"])
 def test_every_supported_distribution_matches_between_numpy_and_jax(
         distribution, jax_x64):
     """Each distribution branch has the same value and gradient on both paths.
