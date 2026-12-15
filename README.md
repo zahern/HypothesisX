@@ -53,6 +53,46 @@ pip install SearchLibrium --upgrade
 **Requirements:** Python ≥ 3.9, numpy ≥ 2.0, scipy ≥ 1.10, pandas ≥ 2.0, scikit-learn ≥ 1.3.1.
 JAX (used for accelerated estimation) is installed automatically.
 
+### Backend compatibility and reference baselines
+
+`tests/test_backend_reference_baselines.py` checks the native MNL, RRM, mixed RRM,
+hybrid choice and panel mixed-logit kernels against the frozen numbers in
+`tests/reference_baselines.json`. Those numbers are first checked against the
+independent hand formulas in `tests/reference_baselines.py`. The fixtures use
+explicit shared draws, and the JAX checks run in float64.
+
+| Component | Supported / tested | Notes |
+| --- | --- | --- |
+| Python | package declares ≥ 3.9; CI tests 3.10, 3.11 and 3.12 | Reference tests run on all three; the full suite runs on 3.12. |
+| NumPy | ≥ 2.0, < 3 | Tested with NumPy 2.x (2.2.6 locally). |
+| SciPy | ≥ 1.10 | Tested with 1.15.3 locally. |
+| JAX / jaxlib | ≥ 0.4.30 | Tested with 0.6.2 locally; reference and parity tests enable `jax_enable_x64`. |
+| Numba | optional | Tested with 0.62.0 locally; `SL_ENGINE=numba` uses it where a Numba port exists. |
+| Larch | optional `larch>=6.0,<6.1` | Dedicated CI job pins `larch==6.0.46` on Python 3.12 and fails on skips. |
+| Biogeme | optional `biogeme>=3.3,<3.4` | Dedicated hybrid parity job on Python 3.12; fails on skips. |
+
+Unsupported or partial combinations:
+
+- `SL_ENGINE=numba` covers MixedLogit, RandomRegret and MixedRandomRegret only.
+  MNL, probit, hybrid choice and other families have no Numba port, and unknown
+  engine names behave the same way: the SciPy/NumPy path runs.
+- A missing JAX install raises `ImportWarning` when JAX is requested and falls
+  back to NumPy/SciPy. JAX is a required dependency in `pyproject.toml`.
+- The JAX RRM kernel has no availability argument. Masked RRM is checked on the
+  NumPy and Numba paths; JAX RRM is checked on an all-available design.
+- Mixed RRM does not integrate over panels; shared panel ids raise `ValueError`.
+  Unavailable alternatives are excluded from the choice set and from pairwise
+  regret sums in NumPy, JAX and Numba. Both all-available and masked Mixed RRM
+  baselines are frozen.
+- Mixed RRM rejects Box-Cox `transvars`; supported distributions are normal,
+  log-normal, truncated-normal, uniform and triangular.
+- Hybrid choice has NumPy/SciPy and JAX kernels only; Biogeme parity is a
+  separate optional CI job.
+
+Test markers: `backend` selects the frozen reference baseline tests; `slow`
+selects long-running numerical checks. CI fails if either marker collects zero
+tests.
+
 <details>
 <summary>Install inside a Jupyter notebook</summary>
 
@@ -400,14 +440,14 @@ The status is on the class itself (`Model.__status__`):
 | `OrderedLogit` / `OrderedLogitLong` | `BETA` |
 | `BinaryProbit` / `HeckmanTwoStep` | `BETA` |
 | `LatentClassMixedLogit` | `BETA` |
-| `ZeroInflatedOrderedProbit` (`"zero_inflated_probit"`) | `BETA` — joint participation/activity MLE with its own tests in `tests/test_zero_inflated_ordered_probit.py`; no probability-invariant check yet. |
+| `ZeroInflatedOrderedProbit` (`"zero_inflated_probit"`) | `BETA` — joint participation/activity MLE with its own tests in `tests/test_zero_inflated_ordered_probit.py`, including finite/non-negative/sum-to-one probabilities and a hand-checked structural-zero mixture; no covariance validation yet. |
 | `MixedLogitGSE` | `BETA` |
 | `HybridChoiceModel` (`"hybrid_choice"`) | `BETA` — recovery, gradient, inference and prediction tests exist in `tests/test_hybrid_choice.py`, its likelihood is checked against Biogeme 3.3 and an exact integral in `tests/test_hybrid_benchmark.py`, and a one-off fitted comparison with Biogeme 3.3 on a two-indicator model with shared draws matched the estimates to about 1e-5 and the classical standard errors to about 3e-4 relative (`benchmarks/bench_iclv_biogeme_fit.py` reproduces it). The same run matched Biogeme's robust (sandwich) errors to about 6e-4 relative; `robust_se` and `cov_params(robust=True)` hold them and `stderr` stays classical. Its limitations are documented under Known limitations and it is not in the cross-model validation suite. |
 | `MDCEVModel` | `BETA` — translated-utility allocator (moment fit plus JAX MLE); not in the cross-model validation suite. |
-| `MixedRandomRegret` | `EXPERIMENTAL` — reconciliation with the RRM likelihood is still open (issue #8). |
+| `MixedRandomRegret` | `EXPERIMENTAL` — frozen references, masked-availability, distribution, determinism and recovery tests cover the repaired likelihood; status promotion is still pending review (issue #8). |
 | `MixedNested` | `EXPERIMENTAL` — setup and estimation are incomplete. |
-| `ExplodedLogit` | `BETA` — exploded-choice construction, parameter recovery, gradient/ﬁnite-difference agreement and covariance/inference are validated in `tests/test_numerical_validation.py`, and `fit` reports convergence honestly; no probability-invariant test yet. |
-| `MixedExplodedLogit` | `BETA` — rewritten simulated rank-ordered likelihood; recovery and zero-heterogeneity tests pass in `tests/test_numerical_validation.py`, no gradient check yet. |
+| `ExplodedLogit` | `BETA` — exploded-choice construction, parameter recovery, gradient/ﬁnite-difference agreement, covariance/inference and conditional probability invariants are validated in `tests/test_numerical_validation.py`, and `fit` reports convergence honestly; no public probability or prediction API. |
+| `MixedExplodedLogit` | `BETA` — rewritten simulated rank-ordered likelihood; recovery, zero-heterogeneity and gradient/finite-difference tests pass in `tests/test_numerical_validation.py`; no public probability API or independent covariance check yet. |
 
 #### Known limitations
 
@@ -438,13 +478,15 @@ combination has been exercised. The limits below bound what a status means.
 - **`RandomRegret`.** `compute_stderr` inverts a finite-difference Hessian and
   falls back to zero standard errors when that inverse has no positive
   diagonal entry, so a blank inference column is a silent failure mode.
-- **`ExplodedLogit`.** There is no probability or prediction API, so the
-  probability-invariant requirement cannot be met. `_compute_se` forward
+- **`ExplodedLogit`.** There is no public probability or prediction API; the
+  tests rebuild the conditional exploded-choice probabilities from the
+  exploded design to check the invariant instead. `_compute_se` forward
   differences the gradient and falls back to unit standard errors on failure,
   `_loglik` adds `1e-10` inside the log, and `alt_var` must be integer-like
   because the alternative count is `int(max(alt_var)) + 1`.
 - **`MixedExplodedLogit`.** Simulated rank-ordered likelihood with the same
-  missing probability API, and no gradient or covariance validation test yet.
+  missing public probability API; gradient/finite-difference agreement is
+  tested, but there is no independent covariance validation test yet.
 - **`spatial.acdc` (ACDC2 variables).** The package builds the AC/AS columns
   (`expanded_acdc2`, `select_acdc2_attributes`, `map_acdc2_to_alternatives`)
   and reports identification from the utility differences

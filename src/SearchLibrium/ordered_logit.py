@@ -1793,10 +1793,10 @@ class ExplodedLogit:
         Names of explanatory variables.
     """
     
-    # BETA: the exploded-choice construction and parameter recovery are
-    # validated, and ``fit`` now reports convergence honestly, but there is no
-    # gradient/finite-difference check, probability invariant or covariance
-    # test yet.
+    # BETA: the exploded-choice construction, parameter recovery, gradient/
+    # finite-difference agreement, covariance/inference and conditional
+    # probability invariants are validated, and ``fit`` reports convergence
+    # honestly; there is no public probability or prediction API yet.
     __status__ = "BETA"
 
     def __init__(self, X, y, ids, ranks, alt_var, origin_var=None, avail=None,
@@ -2084,9 +2084,10 @@ class MixedExplodedLogit(ExplodedLogit):
     * Standard errors are the observed-information inverse of the unpenalised
       likelihood; penalties affect the estimates but not the covariance.
 
-    Status: ``BETA``.  Parameter recovery and the zero-heterogeneity invariant
-    are tested in ``tests/test_numerical_validation.py``; there is no
-    finite-difference gradient check or probability-invariant test yet.
+    Status: ``BETA``.  Parameter recovery, the zero-heterogeneity invariant
+    and gradient/finite-difference agreement are tested in
+    ``tests/test_numerical_validation.py``; there is no public probability or
+    prediction API and no independent covariance validation test yet.
     """
 
     __status__ = "BETA"

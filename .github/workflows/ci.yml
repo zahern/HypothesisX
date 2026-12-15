@@ -30,6 +30,18 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
+      - name: Run backend reference baseline tests
+        run: python -m pytest tests/test_backend_reference_baselines.py -q -p tests.no_skips_plugin
+
+      - name: Check declared test markers collect tests
+        if: matrix.python-version == '3.12'
+        run: |
+          for marker in backend slow; do
+            count=$(python -m pytest tests --collect-only -q -m "$marker" -p no:cacheprovider | grep -c '::' || true)
+            echo "$marker: $count tests"
+            test "$count" -gt 0
+          done
+
       - name: Smoke-test imports
         run: |
           python -c "

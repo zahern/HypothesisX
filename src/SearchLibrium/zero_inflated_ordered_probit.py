@@ -36,8 +36,9 @@ class ZeroInflatedOrderedProbit(DiscreteChoiceModel):
     explanatory variables.
     """
 
-    # Publicly exported; has its own tests but not the probability-invariant
-    # or covariance checks a STABLE claim requires (issue #6).
+    # Publicly exported; probability invariants and the structural-zero
+    # mixture are tested in tests/test_zero_inflated_ordered_probit.py, but the
+    # covariance checks a STABLE claim requires are still missing (issue #6).
     __status__ = "BETA"
 
     def __init__(self, _jax=None):

@@ -38,6 +38,58 @@ def test_triangular_is_supported_and_bounded():
     assert np.all(draws <= -0.5 + 1e-12)
 
 
+@pytest.mark.parametrize("distribution", ["n", "ln", "tn", "u", "t"])
+def test_every_supported_distribution_matches_between_numpy_and_jax(
+        distribution, jax_x64):
+    """Each distribution branch has the same value and gradient on both paths.
+
+    The likelihood must also respond to the mean and log-sd parameters, not
+    silently ignore them. Fit-quality tolerances are not the point here: the
+    two kernels implement the same fixed-draw function, so values agree to
+    1e-10 and gradients (checked by a 1e-6 central difference of the NumPy
+    likelihood) to 1e-5.
+    """
+    jax, jnp = jax_x64
+    model = _model(distribution)
+    eta = np.array([[[-0.7, 0.4]], [[0.2, 1.1]], [[-1.3, 0.8]]])
+    uni = np.array([[[0.1, 0.8]], [[0.35, 0.55]], [[0.9, 0.2]]])
+    theta = np.array([0.4, -0.2, 0.1])   # fixed, mu, log-sd
+    model.n_draws = 2
+    model._halton_draws = lambda n_draws: (eta.copy(), uni.copy())
+
+    value_np = model._neg_ll_numpy(theta)
+    assert np.isfinite(value_np)
+    grad_np = np.empty_like(theta)
+    eps = 1e-6
+    for k in range(theta.size):
+        step = np.zeros_like(theta)
+        step[k] = eps
+        grad_np[k] = (model._neg_ll_numpy(theta + step)
+                      - model._neg_ll_numpy(theta - step)) / (2.0 * eps)
+    assert abs(grad_np[1]) > 1e-8
+    assert abs(grad_np[2]) > 1e-8
+
+    D = model.X[:, None, :, :] - model.X[:, :, None, :]
+    fn = lambda th: MixedRandomRegret._jax_mrrm_negloglik(
+        th, jnp.asarray(D), jnp.asarray(np.asarray(model.y, dtype=np.int32)),
+        jnp.asarray(eta), jnp.asarray(uni),
+        jnp.asarray(model.fixed_idx, dtype=jnp.int32),
+        jnp.asarray(model.rand_idx, dtype=jnp.int32),
+        jnp.asarray(np.asarray(model.dist_ids, dtype=np.int32)),
+        None,
+        reg_pen=0.0, sd_pen=0.0)
+    value_jax, grad_jax = jax.value_and_grad(fn)(jnp.asarray(theta))
+    assert np.asarray(value_jax).dtype == np.float64
+    assert float(value_jax) == pytest.approx(value_np, rel=0, abs=1e-10)
+    np.testing.assert_allclose(np.asarray(grad_jax), grad_np,
+                               rtol=1e-5, atol=1e-5)
+
+    for index in (1, 2):
+        shifted = theta.copy()
+        shifted[index] += 0.05
+        assert model._neg_ll_numpy(shifted) != pytest.approx(
+            value_np, abs=1e-12)
+
 @pytest.mark.parametrize("distribution", ["u", "t"])
 def test_the_scipy_fallback_optimises_the_distribution_it_names(distribution):
     # The fallback used to send a triangular coefficient through the uniform
@@ -50,6 +102,27 @@ def test_the_scipy_fallback_optimises_the_distribution_it_names(distribution):
     assert np.isfinite(res.fun)
     assert res.fun == pytest.approx(model._neg_ll_numpy(res.x), rel=1e-9,
                                     abs=1e-9)
+
+
+def test_scipy_fallback_uses_the_masked_shared_likelihood_with_penalties():
+    """The fallback must use the same likelihood path as post-processing.
+
+    Its old copy masked only the probability rows; unavailable alternatives
+    still entered the pairwise regret sums of the available alternatives.
+    """
+    model = _model("n")
+    avail = np.ones((3, 3))
+    avail[1, 2] = 0.0
+    model.avail = avail
+    model.reg_penalty = 0.05
+    model.sd_penalty = 0.02
+    model.n_draws = 12
+
+    res = model._fit_scipy(12)
+
+    assert np.isfinite(res.fun)
+    assert res.fun == pytest.approx(
+        model._neg_ll_numpy(res.x, penalties=True), rel=1e-9, abs=1e-9)
 
 
 def test_sd_rows_report_the_standard_deviation_not_its_log():

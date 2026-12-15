@@ -143,6 +143,10 @@ realpython = "SearchLibrium.__main__:main"
 # src/ holds the package plus standalone verification scripts, so bare
 # ``pytest`` must not collect them; tests/ is the suite.
 testpaths = ["tests"]
+markers = [
+    "backend: tests that pin numerical backends (NumPy, Numba, JAX) to frozen references",
+    "slow: long-running numerical or integration checks",
+]
 
 [tool.bumpver]
 current_version = "0.0.318"
