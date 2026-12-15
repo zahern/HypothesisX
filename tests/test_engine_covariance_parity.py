@@ -32,13 +32,13 @@ def _mnl_data(n=300, j=3, seed=17):
     return X, y, avail
 
 
-def _fit_mnl(X, y, avail):
+def _fit_mnl(X, y, avail, l2_penalty=0.0):
     n, j, k = X.shape
     model = MultinomialLogit()
     model.setup(X=X.reshape(-1, k), y=y.ravel(), varnames=["x1", "x2"],
                 alts=np.tile(np.arange(j), n), ids=np.repeat(np.arange(n), j),
                 avail=avail.ravel(), isvars=[], transvars=[],
-                fit_intercept=False, l1_penalty=0.0, l2_penalty=0.0,
+                fit_intercept=False, l1_penalty=0.0, l2_penalty=l2_penalty,
                 ftol=1e-11, gtol=1e-8)
     model.fit()
     return model
@@ -102,6 +102,25 @@ def test_mnl_covariance_is_the_same_matrix_on_both_engines(engine_default):
                                atol=1e-12,
                                err_msg="engines disagree on the information")
     np.testing.assert_allclose(on_numpy.stderr, on_jax.stderr, rtol=1e-4)
+
+
+def test_mnl_covariance_with_a_penalty_is_the_same_on_both_engines(engine_default):
+    """The ridge penalty must stay out of the covariance on both engines."""
+    pytest.importorskip("jax")
+    X, y, avail = _mnl_data()
+
+    engine_default("numba")
+    on_numpy = _fit_mnl(X, y, avail, l2_penalty=0.5)
+    _check_report(on_numpy, "observed")
+
+    engine_default("jax")
+    on_jax = _fit_mnl(X, y, avail, l2_penalty=0.5)
+    _check_report(on_jax, "observed")
+
+    np.testing.assert_allclose(on_numpy.coeff_est, on_jax.coeff_est,
+                               rtol=0, atol=1e-6)
+    np.testing.assert_allclose(on_numpy.Hinv, on_jax.Hinv, rtol=1e-4,
+                               atol=1e-12)
 
 
 def test_probit_covariance_is_the_same_matrix_on_both_engines(engine_default):
