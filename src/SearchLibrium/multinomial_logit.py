@@ -667,15 +667,6 @@ class MultinomialLogit(DiscreteChoiceModel):
         if np.isfinite(grad_norm) and (absolute or per_case):
             result['success'] = True
 
-    def _numpy_path_is_engine_forced(self):
-        """True when the NumPy path comes from the engine, not from the caller.
-
-        ``_jax=None`` means "follow the engine", so ``SL_ENGINE=numba`` lands
-        here.  An explicit ``_jax=False`` is the caller asking for the SciPy
-        path, which keeps its documented score-outer-product covariance.
-        """
-        return (not self._jax) and getattr(self, '_jax_requested', None) is None
-
     @staticmethod
     def _invert_information(H):
         """Inverse of a symmetric information matrix; raises when unusable.
@@ -720,13 +711,12 @@ class MultinomialLogit(DiscreteChoiceModel):
             columns[:, i] = ((np.asarray(grad_up, dtype=float)
                               - np.asarray(grad_down, dtype=float))
                              / (2.0 * step))
-        H = (columns + columns.T) / 2.0
         if self.l2_penalty:
             # The score carries the ridge derivative, so its second derivative
             # carries the ridge curvature.  The JAX Hessian leaves it out.
-            H = H - self.l2_penalty * np.eye(size)
+            columns = columns - self.l2_penalty * np.eye(size)
         try:
-            return self._invert_information(H), ''
+            return self._invert_information(columns), ''
         except Exception as exc:
             return None, f'Numerical information matrix unusable: {exc}'
 
@@ -740,10 +730,12 @@ class MultinomialLogit(DiscreteChoiceModel):
         leave ``covariance_status`` and ``covariance_message`` on the result,
         which ``fit`` copies onto the model.
         """
-        if self._numpy_path_is_engine_forced():
+        # ``_jax=None`` means "follow the engine" (``SL_ENGINE=numba``); an
+        # explicit ``_jax=False`` is the caller asking for the SciPy path and
+        # keeps the score outer product.
+        if not self._jax and getattr(self, '_jax_requested', None) is None:
             hess_inv, message = self._numerical_covariance(
                 result['x'], X, self.y, self.weights, self.avail)
-            self.Hinv = hess_inv
             result['hess_inv'] = hess_inv
             result['covariance_status'] = 'observed' if hess_inv is not None else 'failed'
             result['covariance_message'] = '' if hess_inv is not None else message
@@ -1229,24 +1221,10 @@ class MultinomialLogit(DiscreteChoiceModel):
             if not self.return_hess:
                 return result
 
-            def invert_information(H):
-                H = (H + H.T) / 2.0
-                if not np.all(np.isfinite(H)):
-                    raise ValueError("non-finite information matrix")
-                diagonal = np.diag(H)
-                if np.any(diagonal <= 0):
-                    raise ValueError("non-positive information diagonal")
-                scale = np.sqrt(diagonal)
-                scaled = H / np.outer(scale, scale)
-                eig = np.linalg.eigvalsh(scaled)
-                if eig[0] <= max(eig[-1] * 1e-10, 0.0):
-                    raise ValueError("singular or non-positive information matrix")
-                return np.linalg.inv(scaled) / np.outer(scale, scale)
-
             args = (X_jax, y_jax, avail_jax, weights_jax)
             try:
                 H = np.asarray(jax.hessian(_fn)(jnp.asarray(result.x), *args), dtype=float)
-                result['hess_inv'] = invert_information(H)
+                result['hess_inv'] = self._invert_information(H)
                 result['covariance_status'] = 'observed'
             except Exception as exc:
                 try:
@@ -1258,7 +1236,7 @@ class MultinomialLogit(DiscreteChoiceModel):
                         gp = np.asarray(_compiled(jnp.asarray(result.x + delta), *args)[1])
                         gm = np.asarray(_compiled(jnp.asarray(result.x - delta), *args)[1])
                         columns.append((gp - gm) / (2 * step))
-                    result['hess_inv'] = invert_information(np.column_stack(columns))
+                    result['hess_inv'] = self._invert_information(np.column_stack(columns))
                     result['covariance_status'] = 'finite_difference'
                     result['covariance_message'] = f"Autodiff information failed: {exc}"
                 except Exception as fallback_exc:

@@ -1,16 +1,9 @@
 """The covariance report must not depend on the execution engine.
 
-Issue #27 asks for evidence that the NumPy/numba engine and the JAX engine run
-the same estimator.  The covariance is part of that estimate: on the JAX engine
-``optimize`` builds the observed information with ``jax.hessian``, while the
-engine-forced NumPy path has no autodiff and builds the same matrix from
-central differences of the model's analytic score.
-
 Each test fits one data set twice, once per engine, and compares the reported
 matrix, the standard errors and the point estimate.  The engine is switched
 with ``numba_engine.set_default_engine`` rather than an explicit ``_jax=...``,
-so the NumPy side goes through the path ``SL_ENGINE=numba`` uses, and an
-explicit ``_jax=False`` keeps its documented score-outer-product covariance.
+so the NumPy side goes through the path ``SL_ENGINE=numba`` uses.
 """
 
 import numpy as np
@@ -23,10 +16,7 @@ from SearchLibrium.numba_engine import set_default_engine
 @pytest.fixture
 def engine_default():
     """Switch the process-wide default engine, then clear the override."""
-    def _use(name):
-        set_default_engine(name)
-
-    yield _use
+    yield set_default_engine
     set_default_engine(None)
 
 
@@ -78,34 +68,28 @@ def _fit_probit(X, y):
     return model
 
 
-def test_mnl_covariance_is_the_same_matrix_on_both_engines(engine_default):
-    """``SL_ENGINE=numba`` must report the JAX engine's observed information.
+def _check_report(model, status):
+    assert model.covariance_status == status
+    assert model.covariance_message == ""
+    assert model.Hinv is not None
+    # Real inference, not the all-zero singularity fallback.
+    assert np.all(np.isfinite(model.stderr)) and np.all(model.stderr > 0.0)
 
-    A NumPy path that fell back to the score outer product (``opg``) would
-    report a different matrix from the JAX engine's ``jax.hessian`` one, which
-    is the parity this test pins.
-    """
+
+def test_mnl_covariance_is_the_same_matrix_on_both_engines(engine_default):
+    """``SL_ENGINE=numba`` must report the JAX engine's observed information."""
     pytest.importorskip("jax")
     X, y, avail = _mnl_data()
 
     engine_default("numba")
     on_numpy = _fit_mnl(X, y, avail)
     assert on_numpy._jax is False
-    assert on_numpy._numpy_path_is_engine_forced()
-    assert on_numpy.covariance_status == "observed"
-    assert on_numpy.covariance_message == ""
-    assert on_numpy.Hinv is not None
+    _check_report(on_numpy, "observed")
 
     engine_default("jax")
     on_jax = _fit_mnl(X, y, avail)
     assert on_jax._jax is True
-    assert on_jax.covariance_status == "observed"
-    assert on_jax.covariance_message == ""
-    assert on_jax.Hinv is not None
-
-    # Real inference on both sides, not the all-zero singularity fallback.
-    assert np.all(np.isfinite(on_numpy.stderr)) and np.all(on_numpy.stderr > 0.0)
-    assert np.all(np.isfinite(on_jax.stderr)) and np.all(on_jax.stderr > 0.0)
+    _check_report(on_jax, "observed")
 
     np.testing.assert_allclose(on_numpy.coeff_est, on_jax.coeff_est,
                                rtol=0, atol=1e-6,
@@ -117,36 +101,23 @@ def test_mnl_covariance_is_the_same_matrix_on_both_engines(engine_default):
     np.testing.assert_allclose(on_numpy.Hinv, on_jax.Hinv, rtol=1e-4,
                                atol=1e-12,
                                err_msg="engines disagree on the information")
-    np.testing.assert_allclose(on_numpy.cov_params(), on_jax.cov_params(),
-                               rtol=1e-4, atol=1e-12)
     np.testing.assert_allclose(on_numpy.stderr, on_jax.stderr, rtol=1e-4)
-    np.testing.assert_allclose(on_numpy.zvalues, on_jax.zvalues, rtol=1e-4)
 
 
 def test_probit_covariance_is_the_same_matrix_on_both_engines(engine_default):
-    """The probit reports its BHHH covariance on either engine.
-
-    Before the fix this attribute was never set on the NumPy path, so callers
-    could not tell how the covariance was built.
-    """
+    """The probit reports its BHHH covariance on either engine."""
     pytest.importorskip("jax")
     X, y = _probit_data()
 
     engine_default("numba")
     on_numpy = _fit_probit(X, y)
     assert on_numpy._jax is False
-    assert on_numpy.covariance_status == "opg"
-    assert on_numpy.covariance_message == ""
-    assert on_numpy.Hinv is not None
-    assert np.all(np.isfinite(on_numpy.stderr)) and np.all(on_numpy.stderr > 0.0)
+    _check_report(on_numpy, "opg")
 
     engine_default("jax")
     on_jax = _fit_probit(X, y)
     assert on_jax._jax is True
-    assert on_jax.covariance_status == "opg"
-    assert on_jax.covariance_message == ""
-    assert on_jax.Hinv is not None
-    assert np.all(np.isfinite(on_jax.stderr)) and np.all(on_jax.stderr > 0.0)
+    _check_report(on_jax, "opg")
 
     np.testing.assert_allclose(on_numpy.coeff_est, on_jax.coeff_est,
                                rtol=0, atol=1e-6)
