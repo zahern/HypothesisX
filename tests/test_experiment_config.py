@@ -538,6 +538,22 @@ def test_grouped_holdout_run_saves_artifact_linked_from_manifest(tmp_path):
     assert holdout["diagnostics"]["bic"] == pytest.approx(result.model.bic)
 
 
+def test_manifest_artifact_link_without_manifest_path_is_relative_to_cwd(tmp_path):
+    frame = _synthetic_choice_frame()
+    config = _run_config(output_dir=str(tmp_path / "out"))
+    result = Experiment(config, frame).run()
+    artifact_link = result.manifest["artifacts"]["run"]
+    assert artifact_link == "out/synthetic_mnl_run_artifact.json"
+    assert not Path(artifact_link).is_absolute()
+    artifact_path = Path.cwd() / artifact_link
+    assert artifact_path.is_file()
+    assert artifact_path.resolve() == (
+        tmp_path / "out" / "synthetic_mnl_run_artifact.json"
+    ).resolve()
+    artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert artifact["status"] == result.status == "success"
+
+
 def test_grouped_cv_run_saves_fold_coefficients_and_scores(tmp_path):
     frame = _synthetic_choice_frame()
     config = _run_config(
