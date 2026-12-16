@@ -50,9 +50,18 @@ def test_frozen_numbers_match_the_independent_formulas(reference):
         "mixed_logit_panel": rb.mixed_logit_panel_reference(),
         "hybrid": rb.hybrid_reference(),
     }
+    # The hybrid and panel mixed-logit reference gradients come from central
+    # differences (eps=1e-6).  Their rounding floor is around 1e-10 and can
+    # shift with the NumPy/BLAS build; the kernel checks below keep the
+    # tighter tolerances stored in the JSON file.
+    finite_difference_keys = {
+        ("hybrid", "gradient_nll"),
+        ("mixed_logit_panel", "gradient_nll"),
+    }
     for name, values in computed.items():
         for key, value in values.items():
-            _check(value, reference[name][key], 1e-12, f"{name}.{key}")
+            tol = 1e-8 if (name, key) in finite_difference_keys else 1e-12
+            _check(value, reference[name][key], tol, f"{name}.{key}")
 
 
 def test_shared_draws_are_explicit_and_frozen(reference):
