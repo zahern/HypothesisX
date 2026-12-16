@@ -8,8 +8,10 @@ to the existing ``MultinomialLogit`` estimator and fits the training rows only.
 from __future__ import annotations
 
 import json
+import math
 import platform
 from bisect import bisect_left, bisect_right
+from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
@@ -25,6 +27,20 @@ from .multinomial_logit import MultinomialLogit
 
 _MNL_METHODS = {"slsqp": "slsqp", "bfgs": "bfgs", "l-bfgs-b": "L-BFGS-B"}
 _MANIFEST_PACKAGES = ("SearchLibrium", "numpy", "scipy", "pandas")
+_CANDIDATE_COMPARABLE_FIELDS = (
+    "selection_objective",
+    "validation_method",
+    "group_column",
+    "choice_column",
+    "alternative_column",
+    "choice_id_column",
+    "availability_column",
+    "validation_fraction",
+    "test_fraction",
+    "validation_folds",
+    "random_seed",
+    "time_column",
+)
 
 
 @dataclass(frozen=True)
@@ -47,6 +63,7 @@ class ExperimentFoldResult:
     split: ExperimentSplit
     model: MultinomialLogit
     validation_loglik: float
+    validation_log_loss: float | None = None
 
 
 @dataclass(frozen=True)
@@ -63,8 +80,47 @@ class ExperimentResult:
     split: ExperimentSplit | None
     manifest: dict[str, Any]
     validation_loglik: float | None = None
+    validation_log_loss: float | None = None
     folds: tuple[ExperimentFoldResult, ...] = ()
     mean_validation_loglik: float | None = None
+    selection_score: float | None = None
+    selection_direction: str | None = None
+    status: str = "success"
+
+
+@dataclass(frozen=True)
+class CandidateResult:
+    """One candidate in a candidate search."""
+
+    index: int
+    name: str
+    config: ExperimentConfig
+    status: str
+    selection_score: float | None
+    selection_direction: str
+    error: str | None = None
+    result: ExperimentResult | None = None
+
+
+@dataclass(frozen=True)
+class CandidateSearchResult:
+    """Ranked outcomes of ``Experiment.search_candidates()``."""
+
+    selection_objective: str
+    selection_direction: str
+    candidates: tuple[CandidateResult, ...]
+    best: CandidateResult | None
+
+    @property
+    def status(self) -> str:
+        return "success" if self.best is not None else "failed"
+
+    @property
+    def failed(self) -> tuple[CandidateResult, ...]:
+        return tuple(
+            candidate for candidate in self.candidates
+            if candidate.status == "failed"
+        )
 
 
 def _package_version(name: str) -> str:
@@ -314,6 +370,7 @@ def temporal_holdout_split(
 def _new_mnl(
     config: ExperimentConfig, X, y, alts, ids, avail,
 ) -> MultinomialLogit:
+    options = config.optimizer_options
     model = MultinomialLogit(_jax=False)
     model.setup(
         X=X,
@@ -325,13 +382,13 @@ def _new_mnl(
         transvars=[],
         avail=avail,
         fit_intercept=config.fit_intercept,
-        maxiter=config.max_iterations,
+        maxiter=int(options.get("maxiter", config.max_iterations)),
         method=_MNL_METHODS[config.optimizer],
         scipy_optimisation=True,
         l1_penalty=0.0,
         l2_penalty=0.0,
-        ftol=1e-6,
-        gtol=1e-6,
+        ftol=float(options.get("ftol", 1e-6)),
+        gtol=float(options.get("gtol", 1e-6)),
         return_grad=True,
         return_hess=True,
     )
@@ -380,7 +437,31 @@ def _fit_and_score(
         np.sum(evaluator.y * utility, axis=1)
         - logsumexp(masked, axis=1)
     )
-    return model, float(np.sum(logp))
+    return model, float(np.sum(logp)), -float(np.mean(logp))
+
+
+def _selection_score(
+    config: ExperimentConfig,
+    likelihood_score: float | None,
+    log_loss_score: float | None,
+    models: Sequence[MultinomialLogit],
+) -> tuple[float | None, str]:
+    if config.selection_objective == "validation_loglikelihood":
+        score = likelihood_score
+    elif config.selection_objective == "validation_log_loss":
+        score = log_loss_score
+    else:
+        bics = [getattr(model, "bic", None) for model in models]
+        if not bics or any(bic is None for bic in bics):
+            score = None
+        else:
+            score = float(np.mean([float(bic) for bic in bics]))
+    converged = bool(models) and all(
+        bool(getattr(model, "converged", False)) for model in models
+    )
+    if score is None or not math.isfinite(score) or not converged:
+        return None, "failed"
+    return float(score), "success"
 
 
 class Experiment:
@@ -400,7 +481,7 @@ class Experiment:
         manifest_path: str | Path | None = None,
     ) -> ExperimentResult:
         config = self.config
-        config.validate_execution_support()
+        config.validate_preflight(manifest_path)
         frame = self.data if data is None else data
         if not isinstance(frame, pd.DataFrame):
             raise TypeError("data must be a pandas DataFrame")
@@ -413,7 +494,7 @@ class Experiment:
             for fold_index, fold_split in enumerate(
                 grouped_cv_splits(frame, config)
             ):
-                model, validation_loglik = _fit_and_score(
+                model, validation_loglik, validation_log_loss = _fit_and_score(
                     config, fold_split,
                     X_all, y_all, alts_all, ids_all, avail_all,
                 )
@@ -422,37 +503,160 @@ class Experiment:
                     split=fold_split,
                     model=model,
                     validation_loglik=validation_loglik,
+                    validation_log_loss=validation_log_loss,
                 ))
             manifest = build_run_manifest(config)
             if manifest_path is not None:
                 _write_manifest(manifest, manifest_path)
             fold_tuple = tuple(folds)
+            mean_validation_loglik = float(np.mean(
+                [fold.validation_loglik for fold in fold_tuple]
+            ))
+            mean_validation_log_loss = float(np.mean([
+                fold.validation_log_loss for fold in fold_tuple
+            ]))
+            selection_score, status = _selection_score(
+                config,
+                mean_validation_loglik,
+                mean_validation_log_loss,
+                [fold.model for fold in fold_tuple],
+            )
             return ExperimentResult(
                 config=config,
                 model=None,
                 split=None,
                 manifest=manifest,
                 folds=fold_tuple,
-                mean_validation_loglik=float(np.mean(
-                    [fold.validation_loglik for fold in fold_tuple]
-                )),
+                mean_validation_loglik=mean_validation_loglik,
+                validation_log_loss=mean_validation_log_loss,
+                selection_score=selection_score,
+                selection_direction=config.selection_direction,
+                status=status,
             )
         if config.validation_method == "temporal_holdout":
             split = temporal_holdout_split(frame, config)
         else:
             split = grouped_split(frame, config)
-        model, validation_loglik = _fit_and_score(
+        model, validation_loglik, validation_log_loss = _fit_and_score(
             config, split, X_all, y_all, alts_all, ids_all, avail_all,
         )
         manifest = build_run_manifest(config)
         if manifest_path is not None:
             _write_manifest(manifest, manifest_path)
+        selection_score, status = _selection_score(
+            config, validation_loglik, validation_log_loss, [model],
+        )
         return ExperimentResult(
             config=config,
             model=model,
             split=split,
             manifest=manifest,
             validation_loglik=validation_loglik,
+            validation_log_loss=validation_log_loss,
+            selection_score=selection_score,
+            selection_direction=config.selection_direction,
+            status=status,
+        )
+
+    def search_candidates(
+        self,
+        candidate_configs: Sequence[ExperimentConfig],
+        data: pd.DataFrame | None = None,
+    ) -> CandidateSearchResult:
+        """Run comparable candidate configs and choose the best selection score."""
+        if (
+            isinstance(candidate_configs, (str, bytes))
+            or not isinstance(candidate_configs, Sequence)
+        ):
+            raise TypeError(
+                "candidate_configs must be a sequence of ExperimentConfig"
+            )
+        candidates = list(candidate_configs)
+        if not candidates:
+            raise ValueError("candidate_configs must contain at least one config")
+        if any(not isinstance(candidate, ExperimentConfig) for candidate in candidates):
+            raise TypeError(
+                "candidate_configs must contain ExperimentConfig instances"
+            )
+        reference = candidates[0]
+        for candidate in candidates[1:]:
+            differing = [
+                field_name
+                for field_name in _CANDIDATE_COMPARABLE_FIELDS
+                if getattr(candidate, field_name) != getattr(reference, field_name)
+            ]
+            if differing:
+                raise ValueError(
+                    "candidate configs need the same validation and selection "
+                    f"settings; differing fields: {differing}"
+                )
+        frame = self.data if data is None else data
+        if not isinstance(frame, pd.DataFrame):
+            raise TypeError("data must be a pandas DataFrame")
+        direction = reference.selection_direction
+        outcomes = []
+        for index, candidate in enumerate(candidates):
+            try:
+                run_result = Experiment(candidate, frame).run()
+            except Exception as exc:
+                outcomes.append(CandidateResult(
+                    index=index,
+                    name=candidate.name,
+                    config=candidate,
+                    status="failed",
+                    selection_score=None,
+                    selection_direction=candidate.selection_direction,
+                    error=f"{type(exc).__name__}: {exc}",
+                ))
+                continue
+            score = run_result.selection_score
+            if (
+                run_result.status != "success"
+                or score is None
+                or not math.isfinite(score)
+            ):
+                outcomes.append(CandidateResult(
+                    index=index,
+                    name=candidate.name,
+                    config=candidate,
+                    status="failed",
+                    selection_score=None,
+                    selection_direction=run_result.selection_direction or direction,
+                    error="experiment run did not produce a finite selection score",
+                    result=run_result,
+                ))
+            else:
+                outcomes.append(CandidateResult(
+                    index=index,
+                    name=candidate.name,
+                    config=candidate,
+                    status="success",
+                    selection_score=float(score),
+                    selection_direction=run_result.selection_direction or direction,
+                    result=run_result,
+                ))
+        successful = [
+            outcome for outcome in outcomes
+            if outcome.status == "success"
+            and outcome.selection_score is not None
+        ]
+        if not successful:
+            best = None
+        elif direction == "maximize":
+            best = max(
+                successful,
+                key=lambda outcome: (outcome.selection_score, -outcome.index),
+            )
+        else:
+            best = min(
+                successful,
+                key=lambda outcome: (outcome.selection_score, outcome.index),
+            )
+        return CandidateSearchResult(
+            selection_objective=reference.selection_objective,
+            selection_direction=direction,
+            candidates=tuple(outcomes),
+            best=best,
         )
 
     def _validate_data(self, frame: pd.DataFrame) -> str:

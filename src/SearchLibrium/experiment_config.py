@@ -6,7 +6,8 @@ future UI. Execution of the initial NumPy MNL contract lives in
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 import json
@@ -18,8 +19,90 @@ import yaml
 MODEL_FAMILIES = frozenset({"mnl", "nested_logit", "mixed_logit", "rrm", "hybrid_choice", "sd_hybrid"})
 BACKENDS = frozenset({"numpy", "jax", "numba", "larch"})
 SELECTION_OBJECTIVES = frozenset({"validation_loglikelihood", "validation_log_loss", "bic"})
+SELECTION_DIRECTIONS = {
+    "validation_loglikelihood": "maximize",
+    "validation_log_loss": "minimize",
+    "bic": "minimize",
+}
 VALIDATION_METHODS = frozenset({"grouped_holdout", "grouped_cv", "temporal_holdout"})
 OPTIMIZERS = frozenset({"slsqp", "bfgs", "l-bfgs-b"})
+OPTIMIZER_OPTIONS = frozenset({"maxiter", "ftol", "gtol"})
+
+# Only combinations that have a tested execution adapter belong here. A model
+# family or backend being present in the schema does not make it runnable.
+EXECUTION_CAPABILITIES: dict[tuple[str, str], frozenset[str]] = {
+    ("mnl", "numpy"): VALIDATION_METHODS,
+}
+
+
+def supported_validation_methods(model_family: str, backend: str) -> frozenset[str]:
+    """Return the validation methods supported for a model/backend pair."""
+    return EXECUTION_CAPABILITIES.get((model_family, backend), frozenset())
+
+
+def _validate_optimizer_options(options: Mapping[str, Any]) -> None:
+    if not isinstance(options, Mapping):
+        raise ValueError("optimizer_options must be a mapping")
+    if any(not isinstance(key, str) for key in options):
+        raise ValueError("optimizer_options keys must be strings")
+    unknown = set(options) - OPTIMIZER_OPTIONS
+    if unknown:
+        raise ValueError(f"unsupported optimizer option(s): {sorted(unknown)}")
+    for key, value in options.items():
+        if key == "maxiter":
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(
+                    "optimizer_options['maxiter'] must be a positive integer"
+                )
+        elif key in ("ftol", "gtol"):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(
+                    f"optimizer_options[{key!r}] must be a positive finite number"
+                )
+
+
+def _validate_safe_output_path(
+    value: str | Path, field_name: str, *, expect: str,
+) -> Path:
+    if isinstance(value, Path):
+        raw = str(value)
+    elif isinstance(value, str):
+        raw = value
+    else:
+        raise ValueError(f"{field_name} must be a string or path")
+    if not raw.strip():
+        raise ValueError(f"{field_name} must be nonempty")
+    if "\x00" in raw:
+        raise ValueError(f"{field_name} must not contain null bytes")
+    path = Path(raw)
+    if any(part == ".." for part in path.parts):
+        raise ValueError(
+            f"{field_name} must not contain parent-directory traversal"
+        )
+    if path.is_absolute():
+        resolved = path.resolve(strict=False)
+    else:
+        cwd = Path.cwd().resolve()
+        resolved = (cwd / path).resolve(strict=False)
+        if not resolved.is_relative_to(cwd):
+            raise ValueError(
+                f"{field_name} must stay inside the working directory"
+            )
+    if expect == "directory":
+        if resolved.exists() and not resolved.is_dir():
+            raise ValueError(f"{field_name} points to an existing file")
+    else:
+        if resolved.exists() and resolved.is_dir():
+            raise ValueError(f"{field_name} points to an existing directory")
+        parent = resolved.parent
+        if parent.exists() and not parent.is_dir():
+            raise ValueError(f"{field_name} parent path is not a directory")
+    return resolved
 
 
 @dataclass(frozen=True)
@@ -43,6 +126,7 @@ class ExperimentConfig:
     test_fraction: float = 0.2
     random_seed: int = 12345
     optimizer: str = "slsqp"
+    optimizer_options: dict[str, Any] = field(default_factory=dict)
     max_iterations: int = 2000
     output_dir: str = "results"
     print_summary: bool = True
@@ -104,6 +188,9 @@ class ExperimentConfig:
         if not isinstance(self.optimizer, str) or self.optimizer.strip().lower() not in OPTIMIZERS:
             raise ValueError(f"unsupported optimizer: {self.optimizer}")
         object.__setattr__(self, "optimizer", self.optimizer.strip().lower())
+        if not isinstance(self.optimizer_options, Mapping):
+            raise ValueError("optimizer_options must be a mapping")
+        object.__setattr__(self, "optimizer_options", dict(self.optimizer_options))
         if not isinstance(self.output_dir, str) or not self.output_dir.strip():
             raise ValueError("output_dir must be nonempty")
         for key in ("print_summary", "print_search_progress", "print_iterations", "save_model", "save_predictions", "save_search_history"):
@@ -141,11 +228,37 @@ class ExperimentConfig:
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text(json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
+    @property
+    def selection_direction(self) -> str:
+        """Return 'maximize' or 'minimize' for the selection objective."""
+        return SELECTION_DIRECTIONS[self.selection_objective]
+
     def validate_execution_support(self) -> None:
         """Prevent config validation being mistaken for implemented fitting support.
 
-        NumPy MNL supports grouped holdout, grouped cross-validation and temporal
-        holdout. Other combinations fail before any fitting work.
+        Capabilities come from the explicit execution table. Combinations that
+        are not listed there fail before any fitting work.
         """
-        if (self.model_family, self.backend) != ("mnl", "numpy"):
-            raise NotImplementedError("experiment execution adapter not yet validated for this model/backend")
+        methods = EXECUTION_CAPABILITIES.get((self.model_family, self.backend))
+        if methods is None or self.validation_method not in methods:
+            raise NotImplementedError(
+                "experiment execution adapter not yet validated for "
+                f"model_family={self.model_family!r}, backend={self.backend!r}, "
+                f"validation_method={self.validation_method!r}"
+            )
+
+    def validate_preflight(self, manifest_path: str | Path | None = None) -> None:
+        """Validate execution support, optimizer options and output paths.
+
+        This runs before data loading or fitting. It does not create any output
+        files or directories.
+        """
+        self.validate_execution_support()
+        _validate_optimizer_options(self.optimizer_options)
+        _validate_safe_output_path(
+            self.output_dir, "output_dir", expect="directory",
+        )
+        if manifest_path is not None:
+            _validate_safe_output_path(
+                manifest_path, "manifest_path", expect="file",
+            )

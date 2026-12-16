@@ -7,13 +7,19 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import SearchLibrium.experiment as experiment_module
 from SearchLibrium.experiment import (
     Experiment,
+    ExperimentResult,
     grouped_cv_splits,
     grouped_split,
     temporal_holdout_split,
 )
-from SearchLibrium.experiment_config import ExperimentConfig
+from SearchLibrium.experiment_config import (
+    EXECUTION_CAPABILITIES,
+    ExperimentConfig,
+    supported_validation_methods,
+)
 from SearchLibrium.multinomial_logit import MultinomialLogit
 
 
@@ -647,3 +653,370 @@ def test_temporal_holdout_validates_time_data():
     unorderable.loc[unorderable["respondent_id"] == 0, "time"] = "early"
     with pytest.raises(ValueError, match="mutually comparable"):
         temporal_holdout_split(unorderable, config)
+
+
+def _forbid_fit(monkeypatch):
+    def fail_fit(*args, **kwargs):
+        raise AssertionError("fit must not run after a preflight failure")
+
+    monkeypatch.setattr(experiment_module, "_fit_and_score", fail_fit)
+
+
+def test_selection_objective_and_optimizer_options_round_trip(tmp_path):
+    config = _run_config(
+        selection_objective="bic",
+        optimizer="bfgs",
+        optimizer_options={"maxiter": 250, "ftol": 1e-7, "gtol": 1e-5},
+    )
+    assert config.estimation_objective == "maximum_likelihood"
+    assert config.selection_direction == "minimize"
+    json_path = tmp_path / "config.json"
+    config.to_json(json_path)
+    assert ExperimentConfig.from_json(json_path) == config
+    yaml_config = ExperimentConfig(
+        name="mnl_yaml",
+        utility_variables=("x1", "x2"),
+        selection_objective="bic",
+        optimizer="bfgs",
+        optimizer_options={"maxiter": 250, "ftol": 1e-7, "gtol": 1e-5},
+    )
+    yaml_path = tmp_path / "config.yaml"
+    yaml_path.write_text(
+        "name: mnl_yaml\n"
+        "utility_variables:\n"
+        "  - x1\n"
+        "  - x2\n"
+        "selection_objective: bic\n"
+        "optimizer: bfgs\n"
+        "optimizer_options:\n"
+        "  maxiter: 250\n"
+        "  ftol: 1.0e-7\n"
+        "  gtol: 1.0e-5\n",
+        encoding="utf-8",
+    )
+    loaded = ExperimentConfig.from_yaml(yaml_path)
+    assert loaded == yaml_config
+    assert loaded.optimizer_options == {
+        "maxiter": 250, "ftol": 1e-7, "gtol": 1e-5,
+    }
+
+
+def test_selection_objectives_do_not_change_the_fitted_model():
+    frame = _synthetic_choice_frame()
+    results = {
+        objective: Experiment(
+            _run_config(selection_objective=objective), frame,
+        ).run()
+        for objective in (
+            "validation_loglikelihood", "validation_log_loss", "bic",
+        )
+    }
+    reference = results["validation_loglikelihood"]
+    assert reference.status == "success"
+    assert reference.selection_direction == "maximize"
+    assert reference.selection_score == pytest.approx(reference.validation_loglik)
+
+    log_loss = results["validation_log_loss"]
+    n_validation_cases = len(
+        frame.iloc[reference.split.validation_idx]["choice_id"].unique()
+    )
+    assert log_loss.status == "success"
+    assert log_loss.selection_direction == "minimize"
+    assert log_loss.selection_score == pytest.approx(log_loss.validation_log_loss)
+    assert log_loss.validation_log_loss == pytest.approx(
+        -log_loss.validation_loglik / n_validation_cases
+    )
+
+    bic = results["bic"]
+    assert bic.status == "success"
+    assert bic.selection_direction == "minimize"
+    assert bic.selection_score == pytest.approx(bic.model.bic)
+
+    for result in results.values():
+        assert result.config.estimation_objective == "maximum_likelihood"
+        np.testing.assert_allclose(
+            result.model.coeff_est, reference.model.coeff_est,
+            rtol=0, atol=1e-12,
+        )
+        assert result.model.loglik == pytest.approx(reference.model.loglik, abs=1e-12)
+
+
+def test_grouped_cv_selection_scores_use_configured_objective():
+    frame = _synthetic_choice_frame()
+    bic = Experiment(
+        _run_config(
+            validation_method="grouped_cv", validation_folds=3,
+            selection_objective="bic",
+        ),
+        frame,
+    ).run()
+    assert bic.status == "success"
+    assert bic.selection_direction == "minimize"
+    assert bic.selection_score == pytest.approx(
+        np.mean([fold.model.bic for fold in bic.folds])
+    )
+    loss = Experiment(
+        _run_config(
+            validation_method="grouped_cv", validation_folds=3,
+            selection_objective="validation_log_loss",
+        ),
+        frame,
+    ).run()
+    assert loss.status == "success"
+    assert loss.selection_direction == "minimize"
+    assert loss.validation_log_loss == pytest.approx(
+        np.mean([fold.validation_log_loss for fold in loss.folds])
+    )
+    assert loss.selection_score == pytest.approx(loss.validation_log_loss)
+
+
+def test_temporal_holdout_selection_score_uses_configured_objective():
+    frame = _synthetic_choice_frame(n_groups=8, seed=46)
+    frame["time"] = frame["respondent_id"]
+    result = Experiment(
+        _run_config(
+            validation_method="temporal_holdout", time_column="time",
+            selection_objective="bic",
+        ),
+        frame,
+    ).run()
+    assert result.status == "success"
+    assert result.selection_direction == "minimize"
+    assert result.selection_score == pytest.approx(result.model.bic)
+
+
+def test_capability_table_is_explicit():
+    assert set(EXECUTION_CAPABILITIES) == {("mnl", "numpy")}
+    assert supported_validation_methods("mnl", "numpy") == frozenset({
+        "grouped_holdout", "grouped_cv", "temporal_holdout",
+    })
+    assert supported_validation_methods("mnl", "jax") == frozenset()
+    assert supported_validation_methods("nested_logit", "numpy") == frozenset()
+
+
+def test_new_public_helpers_are_exported():
+    import SearchLibrium
+
+    for name in (
+        "EXECUTION_CAPABILITIES", "supported_validation_methods",
+        "CandidateResult", "CandidateSearchResult",
+    ):
+        assert name in SearchLibrium.__all__
+        assert getattr(SearchLibrium, name) is not None
+
+
+def test_optimizer_options_are_passed_to_estimator():
+    frame = _synthetic_choice_frame()
+    config = _run_config(
+        optimizer="bfgs",
+        optimizer_options={"maxiter": 350, "ftol": 1e-7, "gtol": 1e-5},
+    )
+    result = Experiment(config, frame).run()
+    assert result.status == "success"
+    assert result.model.maxiter == 350
+    assert result.model.ftol == 1e-7
+    assert result.model.gtol == 1e-5
+
+
+@pytest.mark.parametrize("bad_options", [
+    {"unknown": 1},
+    {"maxiter": 0},
+    {"maxiter": True},
+    {"maxiter": 2.5},
+    {"ftol": 0},
+    {"ftol": -1e-6},
+    {"ftol": True},
+    {"ftol": "1e-6"},
+    {"ftol": float("nan")},
+    {"gtol": float("inf")},
+    {"gtol": None},
+])
+def test_invalid_optimizer_options_fail_before_fitting(
+    bad_options, tmp_path, monkeypatch,
+):
+    frame = _synthetic_choice_frame()
+    output_dir = tmp_path / "out"
+    config = _run_config(
+        output_dir=str(output_dir), optimizer_options=bad_options,
+    )
+    _forbid_fit(monkeypatch)
+    with pytest.raises(ValueError, match="optimizer"):
+        Experiment(config, frame).run()
+    assert not output_dir.exists()
+
+
+def test_optimizer_options_must_be_a_mapping():
+    with pytest.raises(ValueError, match="optimizer_options must be a mapping"):
+        _run_config(optimizer_options=["ftol"])
+
+
+def test_unsafe_output_dir_fails_before_fitting(tmp_path, monkeypatch):
+    frame = _synthetic_choice_frame()
+    _forbid_fit(monkeypatch)
+    traversal_target = tmp_path / "escape"
+    for value in (
+        str(tmp_path / "nested" / ".." / "escape"),
+        "bad\x00dir",
+    ):
+        with pytest.raises(ValueError, match="output_dir"):
+            Experiment(_run_config(output_dir=value), frame).run()
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    with pytest.raises(ValueError, match="existing file"):
+        Experiment(_run_config(output_dir=str(blocker)), frame).run()
+    assert not traversal_target.exists()
+
+
+def test_unsafe_manifest_path_fails_before_fitting(tmp_path, monkeypatch):
+    frame = _synthetic_choice_frame()
+    _forbid_fit(monkeypatch)
+    output_dir = tmp_path / "out"
+    config = _run_config(output_dir=str(output_dir))
+    traversal_target = tmp_path / "escape.json"
+    for value in (
+        tmp_path / "nested" / ".." / "escape.json",
+        "bad\x00.json",
+    ):
+        with pytest.raises(ValueError, match="manifest_path"):
+            Experiment(config, frame).run(manifest_path=value)
+    with pytest.raises(ValueError, match="existing directory"):
+        Experiment(config, frame).run(manifest_path=tmp_path)
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    with pytest.raises(ValueError, match="parent path is not a directory"):
+        Experiment(config, frame).run(manifest_path=blocker / "manifest.json")
+    assert not traversal_target.exists()
+    assert not output_dir.exists()
+
+
+def test_valid_relative_output_paths_work(tmp_path, monkeypatch):
+    frame = _synthetic_choice_frame()
+    monkeypatch.chdir(tmp_path)
+    config = _run_config(output_dir="results")
+    result = Experiment(config, frame).run(manifest_path="nested/run.json")
+    manifest_path = tmp_path / "nested" / "run.json"
+    assert result.status == "success"
+    assert manifest_path.is_file()
+    assert json.loads(manifest_path.read_text(encoding="utf-8")) == result.manifest
+    assert not (tmp_path / "results").exists()
+
+
+@pytest.mark.parametrize("objective,direction", [
+    ("validation_loglikelihood", "maximize"),
+    ("validation_log_loss", "minimize"),
+    ("bic", "minimize"),
+])
+def test_candidate_search_ranks_by_configured_direction(objective, direction):
+    frame = _synthetic_choice_frame()
+    configs = [
+        _run_config(
+            name="both", utility_variables=("x1", "x2"),
+            selection_objective=objective,
+        ),
+        _run_config(
+            name="x1_only", utility_variables=("x1",),
+            selection_objective=objective,
+        ),
+        _run_config(
+            name="x2_only", utility_variables=("x2",),
+            selection_objective=objective,
+        ),
+    ]
+    search = Experiment(configs[0], frame).search_candidates(configs)
+    assert search.status == "success"
+    assert search.selection_objective == objective
+    assert search.selection_direction == direction
+    successful = [c for c in search.candidates if c.status == "success"]
+    assert len(successful) == len(configs)
+    assert all(candidate.selection_direction == direction for candidate in successful)
+    assert all(
+        candidate.result is not None and candidate.result.status == "success"
+        for candidate in successful
+    )
+    if direction == "maximize":
+        expected = max(candidate.selection_score for candidate in successful)
+    else:
+        expected = min(candidate.selection_score for candidate in successful)
+    assert search.best is not None
+    assert search.best.selection_score == pytest.approx(expected)
+
+
+def test_candidate_search_tie_prefers_earliest_candidate():
+    frame = _synthetic_choice_frame()
+    first = _run_config(name="first")
+    second = _run_config(name="second")
+    search = Experiment(first, frame).search_candidates([first, second])
+    assert search.status == "success"
+    assert [candidate.status for candidate in search.candidates] == [
+        "success", "success",
+    ]
+    assert search.candidates[0].selection_score == pytest.approx(
+        search.candidates[1].selection_score
+    )
+    assert search.best is not None
+    assert search.best.index == 0
+    assert search.best.name == "first"
+
+
+def test_candidate_search_records_failure_and_never_picks_it():
+    frame = _synthetic_choice_frame()
+    good = _run_config(name="good")
+    bad = _run_config(name="bad", utility_variables=("missing_variable",))
+    search = Experiment(good, frame).search_candidates([bad, good])
+    assert search.status == "success"
+    assert search.candidates[0].status == "failed"
+    assert search.candidates[0].selection_score is None
+    assert search.candidates[0].error is not None
+    assert "missing required column" in search.candidates[0].error
+    assert search.candidates[0].result is None
+    assert search.candidates[1].status == "success"
+    assert search.best is not None
+    assert search.best.index == 1
+    assert search.failed == (search.candidates[0],)
+    all_failed = Experiment(bad, frame).search_candidates([bad])
+    assert all_failed.status == "failed"
+    assert all_failed.best is None
+    assert all_failed.failed == all_failed.candidates
+
+
+def test_candidate_search_marks_run_without_score_as_failed(monkeypatch):
+    frame = _synthetic_choice_frame()
+    config = _run_config(name="failed")
+    failed_result = ExperimentResult(
+        config=config,
+        model=None,
+        split=None,
+        manifest={},
+        selection_score=None,
+        selection_direction=config.selection_direction,
+        status="failed",
+    )
+    monkeypatch.setattr(
+        Experiment,
+        "run",
+        lambda self, data=None, manifest_path=None: failed_result,
+    )
+    search = Experiment(config, frame).search_candidates([config])
+    assert search.status == "failed"
+    assert search.best is None
+    assert search.candidates[0].status == "failed"
+    assert "finite selection score" in search.candidates[0].error
+    assert search.candidates[0].result is failed_result
+
+
+@pytest.mark.parametrize("change", [
+    {"selection_objective": "bic"},
+    {"validation_method": "grouped_cv"},
+    {"random_seed": 99},
+])
+def test_candidate_search_rejects_incomparable_configs(change, monkeypatch):
+    frame = _synthetic_choice_frame()
+    first = _run_config(name="first")
+    second = _run_config(name="second", **change)
+
+    def fail_run(*args, **kwargs):
+        raise AssertionError("candidate run must not start when settings differ")
+
+    monkeypatch.setattr(Experiment, "run", fail_run)
+    with pytest.raises(ValueError, match="differing fields"):
+        Experiment(first, frame).search_candidates([first, second])
