@@ -1,11 +1,12 @@
 """Validated, serialisable experiment settings. No estimator behaviour is changed.
 
-This is a configuration foundation; the future Experiment.run facade must
-explicitly translate validated settings into supported estimator APIs.
+``ExperimentConfig`` is the configuration contract for the Python API, CLI and
+future UI. Execution of the initial NumPy MNL contract lives in
+``SearchLibrium.experiment``.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 import json
@@ -16,6 +17,7 @@ MODEL_FAMILIES = frozenset({"mnl", "nested_logit", "mixed_logit", "rrm", "hybrid
 BACKENDS = frozenset({"numpy", "jax", "numba", "larch"})
 SELECTION_OBJECTIVES = frozenset({"validation_loglikelihood", "validation_log_loss", "bic"})
 VALIDATION_METHODS = frozenset({"grouped_holdout", "grouped_cv", "temporal_holdout"})
+OPTIMIZERS = frozenset({"slsqp", "bfgs", "l-bfgs-b"})
 
 
 @dataclass(frozen=True)
@@ -29,8 +31,16 @@ class ExperimentConfig:
     selection_objective: str = "validation_loglikelihood"
     validation_method: str = "grouped_holdout"
     group_column: str = "respondent_id"
+    choice_column: str = "choice"
+    alternative_column: str = "alt"
+    choice_id_column: str | None = None
+    availability_column: str | None = None
+    utility_variables: tuple[str, ...] = ()
+    fit_intercept: bool = False
+    validation_fraction: float = 0.2
     test_fraction: float = 0.2
     random_seed: int = 12345
+    optimizer: str = "slsqp"
     max_iterations: int = 2000
     output_dir: str = "results"
     print_summary: bool = True
@@ -53,14 +63,37 @@ class ExperimentConfig:
             raise ValueError("unsupported selection_objective")
         if self.validation_method not in VALIDATION_METHODS:
             raise ValueError("unsupported validation_method")
-        if not isinstance(self.group_column, str) or not self.group_column.strip():
-            raise ValueError("group_column must be nonempty")
+        for key in ("group_column", "choice_column", "alternative_column"):
+            value = getattr(self, key)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{key} must be nonempty")
+        for key in ("choice_id_column", "availability_column"):
+            value = getattr(self, key)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"{key} must be None or a nonempty string")
+        variables = self.utility_variables
+        if isinstance(variables, str) or not isinstance(variables, (list, tuple)):
+            raise ValueError("utility_variables must be a list or tuple of column names")
+        if any(not isinstance(v, str) or not v.strip() for v in variables):
+            raise ValueError("utility_variables must contain nonempty column names")
+        if len(set(variables)) != len(variables):
+            raise ValueError("utility_variables must not repeat a column")
+        object.__setattr__(self, "utility_variables", tuple(variables))
+        if not isinstance(self.fit_intercept, bool):
+            raise ValueError("fit_intercept must be boolean")
         if isinstance(self.test_fraction, bool) or not isinstance(self.test_fraction, (int, float)) or not math.isfinite(self.test_fraction) or not 0 < self.test_fraction < 1:
             raise ValueError("test_fraction must be strictly between 0 and 1")
+        if isinstance(self.validation_fraction, bool) or not isinstance(self.validation_fraction, (int, float)) or not math.isfinite(self.validation_fraction) or not 0 < self.validation_fraction < 1:
+            raise ValueError("validation_fraction must be strictly between 0 and 1")
+        if self.test_fraction + self.validation_fraction >= 1:
+            raise ValueError("test_fraction + validation_fraction must be less than 1")
         if isinstance(self.random_seed, bool) or not isinstance(self.random_seed, int) or not 0 <= self.random_seed <= 2**32 - 1:
             raise ValueError("random_seed must be a 32-bit unsigned integer")
         if isinstance(self.max_iterations, bool) or not isinstance(self.max_iterations, int) or self.max_iterations <= 0:
             raise ValueError("max_iterations must be a positive integer")
+        if not isinstance(self.optimizer, str) or self.optimizer.strip().lower() not in OPTIMIZERS:
+            raise ValueError(f"unsupported optimizer: {self.optimizer}")
+        object.__setattr__(self, "optimizer", self.optimizer.strip().lower())
         if not isinstance(self.output_dir, str) or not self.output_dir.strip():
             raise ValueError("output_dir must be nonempty")
         for key in ("print_summary", "print_search_progress", "print_iterations", "save_model", "save_predictions", "save_search_history"):
@@ -92,8 +125,10 @@ class ExperimentConfig:
     def validate_execution_support(self) -> None:
         """Prevent config validation being mistaken for implemented fitting support.
 
-        Only NumPy MNL is admitted to the initial public execution contract;
-        actual Experiment.run integration is deliberately not yet exposed.
+        Only NumPy MNL with grouped holdout is admitted to the initial public
+        execution contract. Other combinations fail before any fitting work.
         """
         if (self.model_family, self.backend) != ("mnl", "numpy"):
             raise NotImplementedError("experiment execution adapter not yet validated for this model/backend")
+        if self.validation_method != "grouped_holdout":
+            raise NotImplementedError("experiment execution adapter not yet validated for this validation method")
