@@ -1,0 +1,99 @@
+"""Validated, serialisable experiment settings. No estimator behaviour is changed.
+
+This is a configuration foundation; the future Experiment.run facade must
+explicitly translate validated settings into supported estimator APIs.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+import json
+import math
+
+
+MODEL_FAMILIES = frozenset({"mnl", "nested_logit", "mixed_logit", "rrm", "hybrid_choice", "sd_hybrid"})
+BACKENDS = frozenset({"numpy", "jax", "numba", "larch"})
+SELECTION_OBJECTIVES = frozenset({"validation_loglikelihood", "validation_log_loss", "bic"})
+VALIDATION_METHODS = frozenset({"grouped_holdout", "grouped_cv", "temporal_holdout"})
+
+
+@dataclass(frozen=True)
+class ExperimentConfig:
+    """A reproducible experiment specification, independent of model fitting."""
+
+    name: str
+    model_family: str = "mnl"
+    backend: str = "numpy"
+    estimation_objective: str = "maximum_likelihood"
+    selection_objective: str = "validation_loglikelihood"
+    validation_method: str = "grouped_holdout"
+    group_column: str = "respondent_id"
+    test_fraction: float = 0.2
+    random_seed: int = 12345
+    max_iterations: int = 2000
+    output_dir: str = "results"
+    print_summary: bool = True
+    print_search_progress: bool = False
+    print_iterations: bool = False
+    save_model: bool = True
+    save_predictions: bool = False
+    save_search_history: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("name must be nonempty")
+        if self.model_family not in MODEL_FAMILIES:
+            raise ValueError(f"unknown model_family: {self.model_family}")
+        if self.backend not in BACKENDS:
+            raise ValueError(f"unknown backend: {self.backend}")
+        if self.estimation_objective != "maximum_likelihood":
+            raise ValueError("unsupported estimation_objective")
+        if self.selection_objective not in SELECTION_OBJECTIVES:
+            raise ValueError("unsupported selection_objective")
+        if self.validation_method not in VALIDATION_METHODS:
+            raise ValueError("unsupported validation_method")
+        if not isinstance(self.group_column, str) or not self.group_column.strip():
+            raise ValueError("group_column must be nonempty")
+        if isinstance(self.test_fraction, bool) or not isinstance(self.test_fraction, (int, float)) or not math.isfinite(self.test_fraction) or not 0 < self.test_fraction < 1:
+            raise ValueError("test_fraction must be strictly between 0 and 1")
+        if isinstance(self.random_seed, bool) or not isinstance(self.random_seed, int) or not 0 <= self.random_seed <= 2**32 - 1:
+            raise ValueError("random_seed must be a 32-bit unsigned integer")
+        if isinstance(self.max_iterations, bool) or not isinstance(self.max_iterations, int) or self.max_iterations <= 0:
+            raise ValueError("max_iterations must be a positive integer")
+        if not isinstance(self.output_dir, str) or not self.output_dir.strip():
+            raise ValueError("output_dir must be nonempty")
+        for key in ("print_summary", "print_search_progress", "print_iterations", "save_model", "save_predictions", "save_search_history"):
+            if not isinstance(getattr(self, key), bool):
+                raise ValueError(f"{key} must be boolean")
+
+    @classmethod
+    def from_dict(cls, values: dict[str, Any]) -> "ExperimentConfig":
+        if not isinstance(values, dict):
+            raise ValueError("configuration must be a mapping")
+        allowed = set(cls.__dataclass_fields__)
+        unknown = set(values) - allowed
+        if unknown:
+            raise ValueError(f"unknown configuration fields: {sorted(unknown)}")
+        return cls(**values)
+
+    @classmethod
+    def from_json(cls, path: str | Path) -> "ExperimentConfig":
+        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def to_json(self, path: str | Path) -> None:
+        destination = Path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    def validate_execution_support(self) -> None:
+        """Prevent config validation being mistaken for implemented fitting support.
+
+        Only NumPy MNL is admitted to the initial public execution contract;
+        actual Experiment.run integration is deliberately not yet exposed.
+        """
+        if (self.model_family, self.backend) != ("mnl", "numpy"):
+            raise NotImplementedError("experiment execution adapter not yet validated for this model/backend")
