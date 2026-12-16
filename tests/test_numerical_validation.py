@@ -635,6 +635,7 @@ def test_mixed_random_regret_recovers_coefficients_and_heterogeneity(
         fitted_mrrm):
     """Means and heterogeneity recover the known truth within fixed bounds."""
     model = fitted_mrrm
+    assert model.converged, model.loglik
     assert [str(n) for n in model.coeff_names] == ["x1", "x2", "sd.x2"]
     est = np.asarray(model.coeff_est, dtype=float)
     se = np.asarray(model.stderr, dtype=float)
@@ -649,22 +650,24 @@ def test_mixed_random_regret_recovers_coefficients_and_heterogeneity(
 def test_mixed_random_regret_probabilities_are_valid_and_respect_availability(
         fitted_mrrm):
     """Probabilities are finite, normalized, and zero off the menu."""
-    probs = np.asarray(fitted_mrrm.predict_proba(), dtype=float)
-    n, j = probs.shape
+    model = fitted_mrrm
+    probs = np.asarray(model.predict_proba(), dtype=float)
     assert probs.shape == (400, 3)
     assert np.all(np.isfinite(probs))
     assert np.all(probs >= 0.0)
     np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-12)
 
-    avail = np.ones((120, 3))
+    avail = np.ones((400, 3))
     avail[:10, 1] = 0.0
-    masked_model = _mrrm_model(n=120, seed=31, avail=avail)
-    masked = masked_model._sim_probs_numpy(MRRM_TRUE_THETA)
-    assert masked.shape == (120, 3)
+    masked = np.asarray(model.predict_proba(avail=avail), dtype=float)
+    assert masked.shape == probs.shape
     assert np.all(np.isfinite(masked))
+    assert np.all(masked >= 0.0)
     assert np.all(masked[:10, 1] == 0.0)
     assert np.all(masked[:10, [0, 2]] > 0.0)
     np.testing.assert_allclose(masked.sum(axis=1), 1.0, atol=1e-12)
+    # Passing a mask must not overwrite the fitted model's cached probabilities.
+    np.testing.assert_allclose(model.predict_proba(), probs, rtol=0, atol=1e-12)
 
 
 def test_jax_gradient_matches_finite_differences_mixed_random_regret(
@@ -716,6 +719,7 @@ def test_mixed_random_regret_standard_errors_match_an_independent_hessian(
     assert cov.shape == (est.size, est.size)
     assert np.all(np.isfinite(cov))
     assert np.all(se > 0.0)
+    assert np.all(np.linalg.eigvalsh(cov) > 0.0)
     np.testing.assert_allclose(cov, cov.T, atol=1e-12)
     np.testing.assert_allclose(np.sqrt(np.diag(cov)), se, rtol=1e-10, atol=1e-12)
     np.testing.assert_allclose(np.asarray(model.zvalues, dtype=float),

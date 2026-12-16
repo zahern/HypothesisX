@@ -458,8 +458,7 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
             from .rrm import assess_convergence
         self.converged = bool(
             assess_convergence(res, n_obs=self._n())[0])
-        # A new fit starts from a new theta-scale covariance.
-        self._Hinv_theta = None
+        # A new fit starts from a new covariance.
         self.Hinv = None
         self._post_process_mixed()
 
@@ -482,16 +481,14 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
                             [f"sd.{v}" for v in rand_names])
         self.labels = np.array(self.coeff_names)
         hess_inv = getattr(self.result, 'hess_inv', None)
+        theta_cov = None
         try:
             cov = np.asarray(hess_inv, dtype=float)
             if (cov.shape != (theta.size, theta.size)
                     or not np.all(np.isfinite(cov))):
                 raise ValueError("hess_inv is not a finite square matrix")
-            # Store the covariance on theta scale.  A real fit used to leave
-            # self.Hinv unset, so cov_params() failed after fit().
-            self._Hinv_theta = cov.copy()
-            self.Hinv = cov.copy()
-            se = np.sqrt(np.clip(np.diag(cov), 1e-30, None))
+            theta_cov = cov.copy()
+            se = np.sqrt(np.clip(np.diag(theta_cov), 1e-30, None))
         except Exception:
             se = np.full(len(theta), np.nan)
         # ``theta`` carries the log-sd.  A reader of ``sd.<var>`` wants the
@@ -509,19 +506,14 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
             # The same move applies to the covariance, or ``cov_params()``
             # would label a log-sd variance with an sd name.  With
             # J = diag(exp) on the sd rows, Cov(est) = J Cov(theta) J.
-            # Scale the theta-scale matrix kept in ``_Hinv_theta``, so a
-            # second call does not put the scale on the sd rows twice.
-            # ``fit`` clears that copy for every new fit.
-            Hinv = getattr(self, 'Hinv', None)
-            if Hinv is not None:
-                base = getattr(self, '_Hinv_theta', None)
-                if base is None:
-                    base = np.asarray(Hinv, dtype=float).copy()
-                    self._Hinv_theta = base
-                if base.shape == (theta.size, theta.size):
-                    jac = np.ones(theta.size)
-                    jac[sd_slice] = scale
-                    self.Hinv = jac[:, None] * base * jac[None, :]
+            if theta_cov is None:
+                self.Hinv = None
+            else:
+                jac = np.ones(theta.size)
+                jac[sd_slice] = scale
+                self.Hinv = jac[:, None] * theta_cov * jac[None, :]
+        else:
+            self.Hinv = theta_cov
         self.coeff_est = est
         self.stderr = err
         with np.errstate(divide='ignore', invalid='ignore'):
@@ -564,7 +556,7 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
                 B[:, self.rand_idx[k], :] = mu[:, k, :] + sd[:, k, :] * tri
         return B
 
-    def _sim_probs_numpy(self, theta, eta=None, uni=None):
+    def _sim_probs_numpy(self, theta, eta=None, uni=None, avail=None):
         X = np.asarray(self.X, dtype=float)
         N, J, M = X.shape
         D = X[:, None, :, :] - X[:, :, None, :]
@@ -573,9 +565,10 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
         B = self._beta_numpy(theta, eta, uni)
         inner = np.log1p(np.exp(np.clip(B[:, None, None, :, :] * D[..., None], -700, 700)))
         mask = 1.0 - np.eye(J)[None, :, :]
-        avail = None
-        if self.avail is not None:
-            avail = np.asarray(self.avail, dtype=float).reshape(N, J)
+        if avail is None:
+            avail = self.avail
+        if avail is not None:
+            avail = np.asarray(avail, dtype=float).reshape(N, J)
             available = (avail > 0).astype(float)
             mask = mask * available[:, :, None] * available[:, None, :]
         reg = (inner.sum(axis=3) * mask[..., None]).sum(axis=2)
@@ -623,7 +616,10 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
             raise NotImplementedError(
                 "MixedRandomRegret.predict_proba supports in-sample (X=None) "
                 "only; refit or simulate manually for new data.")
-        return np.asarray(getattr(self, 'prob', None))
+        if avail is None:
+            return np.asarray(getattr(self, 'prob', None))
+        theta = np.asarray(getattr(self, 'beta', None), dtype=float)
+        return self._sim_probs_numpy(theta, avail=avail)
 
     def report(self):
         print("=" * 100)

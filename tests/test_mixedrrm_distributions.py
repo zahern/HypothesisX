@@ -19,31 +19,16 @@ def _model(distribution):
     return model
 
 
-def test_triangular_is_supported_and_bounded():
-    model = _model("t")
-    assert model.dist_ids == [4]
-
-    eta = np.zeros((1, 1, 4))
-    uni = np.array([[[0.1, 0.4, 0.6, 0.9]]])
-    theta = np.array([0.25, -1.0, np.log(0.5)])  # fixed, mu, log-sd
-    draws = model._beta_numpy(theta, eta, uni)[0, 1, :]
-
-    tri = np.array([np.sqrt(2 * 0.1) - 1,
-                    np.sqrt(2 * 0.4) - 1,
-                    1 - np.sqrt(2 * 0.4),
-                    1 - np.sqrt(2 * 0.1)])
-    expected = -1.0 + 0.5 * tri
-    assert np.allclose(draws, expected)
-    assert np.all(draws >= -1.5 - 1e-12)
-    assert np.all(draws <= -0.5 + 1e-12)
-
-
-@pytest.mark.parametrize("distribution", ["n", "ln", "tn", "u", "t"])
-def test_every_supported_distribution_respects_its_support(distribution):
+@pytest.mark.parametrize("distribution, dist_id", [
+    ("n", 0), ("ln", 1), ("tn", 2), ("u", 3), ("t", 4),
+])
+def test_every_supported_distribution_respects_its_support(
+        distribution, dist_id):
     """Draws stay in each distribution's support (JAX shares these branches)."""
     model = _model(distribution)
-    eta = np.array([[[-1.2, 0.0, 1.4]]])
-    uni = np.array([[[0.1, 0.5, 0.9]]])
+    assert model.dist_ids == [dist_id]
+    eta = np.array([[[-1.2, 0.0, 1.4, 0.8]]])
+    uni = np.array([[[0.1, 0.4, 0.6, 0.9]]])
     theta = np.array([0.25, -1.0, np.log(0.5)])  # fixed, mu, log-sd
     draws = model._beta_numpy(theta, eta, uni)[0, 1, :]
 
@@ -61,6 +46,11 @@ def test_every_supported_distribution_respects_its_support(distribution):
         assert np.all(draws <= -0.5 + 1e-12)
         np.testing.assert_allclose(draws, -1.0 + 0.5 * (2.0 * uni[0, 0] - 1.0))
     else:  # triangular, support [-1, 1] scaled by sd around mu
+        tri = np.array([np.sqrt(2 * 0.1) - 1,
+                        np.sqrt(2 * 0.4) - 1,
+                        1 - np.sqrt(2 * 0.4),
+                        1 - np.sqrt(2 * 0.1)])
+        np.testing.assert_allclose(draws, -1.0 + 0.5 * tri)
         assert np.all(draws >= -1.5 - 1e-12)
         assert np.all(draws <= -0.5 + 1e-12)
 
@@ -193,7 +183,6 @@ def test_the_sd_covariance_transform_survives_a_second_call():
     model.fit_start_time = 0.0
     model.beta = np.array([0.25, 0.5, -1.0])
     model.result = SimpleNamespace(hess_inv=np.diag([1e-2, 1e-2, 1e-2]))
-    model.Hinv = np.diag([1e-2, 1e-2, 1e-2])
 
     model._post_process_mixed()
     first_cov = np.array(model.Hinv, copy=True)
@@ -203,6 +192,29 @@ def test_the_sd_covariance_transform_survives_a_second_call():
 
     assert np.allclose(model.Hinv, first_cov)
     assert np.allclose(model.stderr, first_err)
+
+
+@pytest.mark.parametrize("hess_inv", [
+    None,
+    np.eye(2),
+    np.array([[1.0, 0.0, 0.0], [0.0, np.nan, 0.0], [0.0, 0.0, 1.0]]),
+])
+def test_invalid_hess_inv_clears_covariance_and_reports_nan_stderr(hess_inv):
+    from types import SimpleNamespace
+
+    model = _model("n")
+    model.n_draws = 8
+    model.fit_start_time = 0.0
+    model.beta = np.array([0.25, 0.5, -1.0])
+    model.Hinv = np.eye(3)  # stale covariance from an earlier fit
+    model.result = SimpleNamespace(hess_inv=hess_inv)
+
+    model._post_process_mixed()
+
+    assert model.Hinv is None
+    assert np.all(np.isnan(model.stderr))
+    with pytest.raises(ValueError, match="no covariance available"):
+        model.cov_params()
 
 
 def test_unknown_distribution_still_falls_back_to_normal():

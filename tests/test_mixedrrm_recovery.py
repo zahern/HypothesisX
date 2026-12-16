@@ -1,8 +1,7 @@
-"""Recovery check for MixedRandomRegret.
+"""Determinism and masking checks for MixedRandomRegret.
 
-Data are simulated from known coefficients and a known standard deviation, and
-the fit must read them back.  This is the numerical check issue #8 asks for;
-until now only the shares and the distribution mapping were tested.
+Data are simulated from known coefficients and a known standard deviation, so
+the same draw bank can be reused across fitted checks.
 """
 import numpy as np
 import pytest
@@ -11,9 +10,6 @@ from SearchLibrium.mixedrrm import MixedRandomRegret
 
 N, J, M = 400, 3, 2
 B1, MU2, SD2 = 0.8, -0.5, 0.4
-# Absolute Monte Carlo tolerances fixed before fitting (400 situations, 128
-# draws): each coefficient mean and the standard deviation.
-RECOVERY_ATOL = np.array([0.15, 0.15, 0.25])
 
 
 def _simulate(n_draws=128, seed=2024):
@@ -35,30 +31,6 @@ def _simulate(n_draws=128, seed=2024):
     y = (rng.random((N, 1)) > cum).sum(axis=1).clip(0, J - 1)
     model.y = y
     return model
-
-
-def test_mixed_rrm_recovers_its_coefficients_and_standard_deviation():
-    model = _simulate()
-    model.fit(n_draws=128)
-
-    assert [str(n) for n in model.coeff_names] == ["x1", "x2", "sd.x2"]
-    est = np.asarray(model.coeff_est, dtype=float)
-    se = np.asarray(model.stderr, dtype=float)
-    truth = np.array([B1, MU2, SD2])
-
-    assert np.all(np.isfinite(est))
-    assert np.all(np.isfinite(se))
-    # The tolerances are fixed constants, not scaled by the fitted standard
-    # errors, and the heterogeneity must come back finite and positive.
-    assert np.all(np.abs(est - truth) < RECOVERY_ATOL), (
-        est, truth, se, RECOVERY_ATOL)
-    assert model.coeff_est[2] > 0.0
-    assert np.isfinite(model.loglik)
-    probs = model.predict_proba()
-    assert probs.shape == (N, J)
-    assert np.all(np.isfinite(probs))
-    assert np.all(probs >= 0.0)
-    np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-12)
 
 
 def test_fixed_draws_are_reproducible_and_two_fits_repeat():
@@ -109,3 +81,11 @@ def test_masked_alternatives_stay_zero_after_fit_and_predict_proba():
     assert np.all(probs >= 0.0)
     assert np.all(probs[:, 2] == 0.0)
     np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-12)
+
+    # An explicit mask on predict_proba must override the fitted mask.
+    override = np.ones((n, j))
+    override[:5, 0] = 0.0
+    masked = model.predict_proba(avail=override)
+    assert np.all(masked[:5, 0] == 0.0)
+    assert np.all(masked[:5, 1:] > 0.0)
+    np.testing.assert_allclose(masked.sum(axis=1), 1.0, atol=1e-12)
