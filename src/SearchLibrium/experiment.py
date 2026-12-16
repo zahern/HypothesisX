@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import platform
 import re
 from bisect import bisect_left, bisect_right
@@ -144,7 +145,8 @@ def build_run_manifest(
     """Return a JSON-serialisable manifest for an experiment run.
 
     The manifest records the configuration, runtime versions, and links to
-    saved run artifacts only. It does not copy any experiment data.
+    saved run artifacts only. It does not copy any experiment data. Artifact
+    links should be relative to the manifest location.
     """
     if not isinstance(config, ExperimentConfig):
         raise TypeError("config must be an ExperimentConfig")
@@ -282,6 +284,26 @@ def _write_artifact(artifact: dict[str, Any], path: str | Path) -> None:
     )
 
 
+def _manifest_artifact_link(
+    artifact_path: Path, manifest_path: str | Path | None,
+) -> str:
+    """Return a portable artifact link relative to the manifest location.
+
+    When no manifest path is given, the link is relative to the current
+    working directory, where an in-memory manifest is read from.
+    """
+    if manifest_path is None:
+        manifest_dir = Path.cwd()
+    else:
+        manifest_dir = Path(manifest_path).resolve(strict=False).parent
+    try:
+        relative = os.path.relpath(artifact_path, manifest_dir)
+    except ValueError:
+        # Windows cannot make a relative path across different drives.
+        return artifact_path.as_posix()
+    return Path(relative).as_posix()
+
+
 def _finalize_run(
     result: "ExperimentResult",
     artifact_path: Path | None,
@@ -290,7 +312,7 @@ def _finalize_run(
     artifacts = None
     if artifact_path is not None:
         _write_artifact(_build_run_artifact(result), artifact_path)
-        artifacts = {"run": str(artifact_path)}
+        artifacts = {"run": _manifest_artifact_link(artifact_path, manifest_path)}
     manifest = build_run_manifest(result.config, artifacts)
     if manifest_path is not None:
         _write_manifest(manifest, manifest_path)

@@ -459,8 +459,10 @@ def test_schema_version_appears_in_manifest_and_artifact(tmp_path):
     assert result.manifest["config"]["schema_version"] == CONFIG_SCHEMA_VERSION
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["config"]["schema_version"] == CONFIG_SCHEMA_VERSION
+    artifact_link = manifest["artifacts"]["run"]
+    assert artifact_link == "out/synthetic_mnl_run_artifact.json"
     artifact = json.loads(
-        Path(result.manifest["artifacts"]["run"]).read_text(encoding="utf-8")
+        (manifest_path.parent / artifact_link).read_text(encoding="utf-8")
     )
     assert artifact["config_schema_version"] == CONFIG_SCHEMA_VERSION
 
@@ -487,7 +489,7 @@ def test_run_manifest_records_config_and_package_versions(
     expected_config["utility_variables"] = list(config.utility_variables)
     assert result.manifest == {
         "config": expected_config,
-        "artifacts": {"run": str(artifact_path)},
+        "artifacts": {"run": "../out/synthetic_mnl_run_artifact.json"},
         "package_versions": versions,
         "python_version": platform.python_version(),
     }
@@ -502,8 +504,11 @@ def test_run_manifest_records_config_and_package_versions(
 def test_grouped_holdout_run_saves_artifact_linked_from_manifest(tmp_path):
     frame = _synthetic_choice_frame()
     config = _run_config(output_dir=str(tmp_path / "out"))
-    result = Experiment(config, frame).run()
-    artifact_path = Path(result.manifest["artifacts"]["run"])
+    manifest_path = tmp_path / "manifest.json"
+    result = Experiment(config, frame).run(manifest_path=manifest_path)
+    artifact_link = result.manifest["artifacts"]["run"]
+    assert artifact_link == "out/synthetic_mnl_run_artifact.json"
+    artifact_path = manifest_path.parent / artifact_link
     assert artifact_path.is_file()
     artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
     assert artifact["schema_version"] == 1
@@ -539,8 +544,9 @@ def test_grouped_cv_run_saves_fold_coefficients_and_scores(tmp_path):
         validation_method="grouped_cv", validation_folds=3,
         output_dir=str(tmp_path / "out"),
     )
-    result = Experiment(config, frame).run()
-    artifact_path = Path(result.manifest["artifacts"]["run"])
+    manifest_path = tmp_path / "manifest.json"
+    result = Experiment(config, frame).run(manifest_path=manifest_path)
+    artifact_path = manifest_path.parent / result.manifest["artifacts"]["run"]
     assert artifact_path.is_file()
     artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
     assert artifact["status"] == result.status == "success"
@@ -580,8 +586,9 @@ def test_temporal_holdout_run_saves_artifact(tmp_path):
         validation_method="temporal_holdout", time_column="time",
         output_dir=str(tmp_path / "out"),
     )
-    result = Experiment(config, frame).run()
-    artifact_path = Path(result.manifest["artifacts"]["run"])
+    manifest_path = tmp_path / "manifest.json"
+    result = Experiment(config, frame).run(manifest_path=manifest_path)
+    artifact_path = manifest_path.parent / result.manifest["artifacts"]["run"]
     assert artifact_path.is_file()
     artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
     assert artifact["validation_method"] == "temporal_holdout"
@@ -604,9 +611,12 @@ def test_run_artifact_does_not_copy_row_level_data(tmp_path):
     )
     frame["private_note"] = "row_level_secret"
     config = _run_config(output_dir=str(tmp_path / "out"))
-    result = Experiment(config, frame).run()
-    artifact_text = Path(
-        result.manifest["artifacts"]["run"]
+    manifest_path = tmp_path / "manifest.json"
+    result = Experiment(config, frame).run(manifest_path=manifest_path)
+    artifact_link = result.manifest["artifacts"]["run"]
+    assert not Path(artifact_link).is_absolute()
+    artifact_text = (
+        manifest_path.parent / artifact_link
     ).read_text(encoding="utf-8")
     manifest_text = json.dumps(result.manifest)
     for secret in (
@@ -630,8 +640,9 @@ def test_run_artifact_records_failed_status(tmp_path, monkeypatch):
         experiment_module, "_selection_score",
         lambda *args, **kwargs: (None, "failed"),
     )
-    result = Experiment(config, frame).run()
-    artifact_path = Path(result.manifest["artifacts"]["run"])
+    manifest_path = tmp_path / "manifest.json"
+    result = Experiment(config, frame).run(manifest_path=manifest_path)
+    artifact_path = manifest_path.parent / result.manifest["artifacts"]["run"]
     artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
     assert result.status == "failed"
     assert artifact["status"] == "failed"
@@ -1183,7 +1194,9 @@ def test_valid_relative_output_paths_work(tmp_path, monkeypatch):
     assert result.status == "success"
     assert manifest_path.is_file()
     assert json.loads(manifest_path.read_text(encoding="utf-8")) == result.manifest
-    artifact_path = Path(result.manifest["artifacts"]["run"])
+    artifact_link = result.manifest["artifacts"]["run"]
+    assert artifact_link == "../results/synthetic_mnl_run_artifact.json"
+    artifact_path = (manifest_path.parent / artifact_link).resolve()
     assert artifact_path.is_file()
     assert artifact_path.parent == (tmp_path / "results").resolve()
     assert json.loads(artifact_path.read_text(encoding="utf-8"))["status"] == "success"

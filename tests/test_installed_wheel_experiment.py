@@ -83,7 +83,9 @@ def main():
             manifest["package_versions"][package]
             == importlib.metadata.version(package)
         )
-    artifact_path = Path(manifest["artifacts"]["run"])
+    artifact_link = manifest["artifacts"]["run"]
+    assert artifact_link == "results/wheel_mnl_run_artifact.json"
+    artifact_path = manifest_path.parent / artifact_link
     assert artifact_path.is_file()
     assert artifact_path.name == "wheel_mnl_run_artifact.json"
     artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
@@ -278,7 +280,9 @@ def test_installed_wheel_runs_yaml_mnl_and_writes_manifest(tmp_path):
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["config"]["name"] == "wheel_mnl"
     assert manifest["package_versions"]["SearchLibrium"] == expected_version
-    artifact_path = Path(manifest["artifacts"]["run"])
+    artifact_link = manifest["artifacts"]["run"]
+    assert artifact_link == "results/wheel_mnl_run_artifact.json"
+    artifact_path = (manifest_path.parent / artifact_link).resolve()
     assert artifact_path.is_file()
     assert artifact_path.parent == (run_dir / "results").resolve()
     artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
