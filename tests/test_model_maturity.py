@@ -43,7 +43,7 @@ EXPECTED = {
     BinaryProbit: BETA,
     HeckmanTwoStep: BETA,
     LatentClassMixedLogit: BETA,
-    MixedLogitGSE: BETA,
+    MixedLogitGSE: STABLE,
     HybridChoiceModel: BETA,
     MixedExplodedLogit: BETA,
     ExplodedLogit: BETA,
@@ -125,6 +125,16 @@ STABLE_EVIDENCE = {
             "test_jax_gradient_matches_finite_differences_mixed_random_regret",
         "covariance":
             "test_mixed_random_regret_standard_errors_match_an_independent_hessian",
+    },
+    MixedLogitGSE: {
+        "recovery":
+            "test_mixed_logit_gse_recovers_means_and_gradient_loading",
+        "probability":
+            "test_mixed_logit_gse_probabilities_are_valid_and_respect_availability",
+        "gradient":
+            "test_mixed_logit_gse_gradient_matches_finite_differences",
+        "covariance":
+            "test_mixed_logit_gse_standard_errors_match_an_independent_hessian",
     },
 }
 

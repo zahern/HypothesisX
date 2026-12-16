@@ -468,7 +468,7 @@ The status is on the class itself (`Model.__status__`):
 | `BinaryProbit` / `HeckmanTwoStep` | `BETA` |
 | `LatentClassMixedLogit` | `BETA` |
 | `ZeroInflatedOrderedProbit` (`"zero_inflated_probit"`) | `BETA` — joint participation/activity MLE with its own tests in `tests/test_zero_inflated_ordered_probit.py`, including finite/non-negative/sum-to-one probabilities and a hand-checked structural-zero mixture; no covariance validation yet. |
-| `MixedLogitGSE` | `BETA` |
+| `MixedLogitGSE` | `STABLE` — recovery of fixed coefficients, random means and gradient loadings (including random-gamma loadings and tau), probability/availability invariants, gradient/finite-difference agreement and covariance against an independent scalar-likelihood Hessian are validated in `tests/test_numerical_validation.py`. |
 | `HybridChoiceModel` (`"hybrid_choice"`) | `BETA` — recovery, gradient, inference and prediction tests exist in `tests/test_hybrid_choice.py`, its likelihood is checked against Biogeme 3.3 and an exact integral in `tests/test_hybrid_benchmark.py`, and a one-off fitted comparison with Biogeme 3.3 on a two-indicator model with shared draws matched the estimates to about 1e-5 and the classical standard errors to about 3e-4 relative (`benchmarks/bench_iclv_biogeme_fit.py` reproduces it). The same run matched Biogeme's robust (sandwich) errors to about 6e-4 relative; `robust_se` and `cov_params(robust=True)` hold them and `stderr` stays classical. Its limitations are documented under Known limitations and it is not in the cross-model validation suite. |
 | `MDCEVModel` | `BETA` — translated-utility allocator (moment fit plus JAX MLE); not in the cross-model validation suite. |
 | `MixedRandomRegret` | `STABLE` — NumPy, JAX and Numba likelihoods match frozen references with and without availability masks; recovery within fixed tolerances, probability and availability invariants, distribution support and NumPy/JAX parity, gradient/finite-difference agreement, covariance/inference against an independent Hessian and deterministic-draw tests are in place. |
@@ -500,6 +500,12 @@ combination has been exercised. The limits below bound what a status means.
   the reported standard errors come from a numeric Hessian of that simulated
   objective, uncorrected for simulation noise; raise `n_draws` to reduce it.
   `cov_params()` needs a stored `Hinv` and raises without one.
+- **`MixedLogitGSE`.** The likelihood is simulated from fixed draws, and the
+  reported standard errors come from finite differences of the analytic
+  gradient of the simulated objective, uncorrected for simulation noise;
+  raise `n_draws` to reduce it. The covariance test uses `random_gamma=False`;
+  random-gamma recovery, probability, gradient and draw creation are tested
+  separately, but random-gamma covariance is not checked.
 - **`MultinomialProbit`.** Inference uses the BHHH (outer-product)
   covariance, an asymptotic approximation rather than the exact Hessian.
 - **`RandomRegret`.** `compute_stderr` inverts a finite-difference Hessian and
@@ -553,7 +559,7 @@ combination has been exercised. The limits below bound what a status means.
   refinement; neither is covered by the cross-model validation suite.
 - **`BETA` choice models** (`NestedLogit`, `MultiLayerNestedLogit`,
   `OrderedLogit`, `OrderedLogitLong`, `BinaryProbit`, `HeckmanTwoStep`,
-  `ZeroInflatedOrderedProbit`, `LatentClassMixedLogit`, `MixedLogitGSE`,
+  `ZeroInflatedOrderedProbit`, `LatentClassMixedLogit`,
   `HybridChoiceModel`) have recovery or smoke coverage at most and no
   cross-model probability and covariance validation.
 - **`EXPERIMENTAL` models** (`MixedNested`) warn on construction; their
