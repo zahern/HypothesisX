@@ -12,6 +12,8 @@ from typing import Any
 import json
 import math
 
+import yaml
+
 
 MODEL_FAMILIES = frozenset({"mnl", "nested_logit", "mixed_logit", "rrm", "hybrid_choice", "sd_hybrid"})
 BACKENDS = frozenset({"numpy", "jax", "numba", "larch"})
@@ -113,6 +115,15 @@ class ExperimentConfig:
     @classmethod
     def from_json(cls, path: str | Path) -> "ExperimentConfig":
         return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+    @classmethod
+    def from_yaml(cls, path: str | Path) -> "ExperimentConfig":
+        """Load configuration from YAML without constructing Python objects."""
+        try:
+            values = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        except (yaml.YAMLError, UnicodeDecodeError) as exc:
+            raise ValueError(f"invalid YAML configuration: {exc}") from exc
+        return cls.from_dict(values)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

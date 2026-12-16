@@ -1,5 +1,7 @@
 """Configuration, grouped-split and NumPy MNL run-contract tests."""
+import importlib.metadata
 import json
+import platform
 
 import numpy as np
 import pandas as pd
@@ -19,6 +21,66 @@ def test_defaults_and_round_trip(tmp_path):
     assert ExperimentConfig.from_json(path) == config
     assert json.loads(path.read_text())["test_fraction"] == 0.2
     assert config.utility_variables == ("x1", "x2")
+
+
+def test_yaml_round_trip(tmp_path):
+    config = ExperimentConfig(
+        name="mnl_yaml",
+        utility_variables=("x1", "x2"),
+        choice_id_column="case_id",
+        optimizer="l-bfgs-b",
+    )
+    path = tmp_path / "nested" / "config.yaml"
+    path.parent.mkdir()
+    path.write_text(
+        "name: mnl_yaml\n"
+        "utility_variables:\n"
+        "  - x1\n"
+        "  - x2\n"
+        "choice_id_column: case_id\n"
+        "optimizer: l-bfgs-b\n",
+        encoding="utf-8",
+    )
+    assert ExperimentConfig.from_yaml(path) == config
+
+
+def test_yaml_empty_and_non_mapping_roots_rejected(tmp_path):
+    path = tmp_path / "config.yaml"
+    for content in ("", "- name\n- test\n", "just a string\n", "[]\n"):
+        path.write_text(content, encoding="utf-8")
+        with pytest.raises(ValueError, match="configuration must be a mapping"):
+            ExperimentConfig.from_yaml(path)
+
+
+def test_yaml_malformed_rejected(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("name: [unclosed\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid YAML configuration"):
+        ExperimentConfig.from_yaml(path)
+
+
+def test_yaml_unsafe_object_rejected(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "!!python/object/apply:os.system ['echo unsafe']\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="invalid YAML configuration"):
+        ExperimentConfig.from_yaml(path)
+
+
+def test_yaml_unknown_field_rejected(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("name: test\nunrecognised: 1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="unknown configuration fields"):
+        ExperimentConfig.from_yaml(path)
+
+
+def test_yaml_invalid_value_rejected(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("name: test\ntest_fraction: 0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="test_fraction"):
+        ExperimentConfig.from_yaml(path)
 
 
 def test_unknown_field_rejected():
@@ -236,3 +298,29 @@ def test_experiment_run_validates_data_contract():
     missing_column = frame.drop(columns=["x2"])
     with pytest.raises(ValueError, match="missing required column"):
         Experiment(_run_config(), missing_column).run()
+
+
+def test_run_manifest_records_config_and_package_versions(
+    tmp_path, monkeypatch,
+):
+    versions = {
+        "SearchLibrium": "0.0.320",
+        "numpy": "2.0.0",
+        "scipy": "1.10.0",
+        "pandas": "2.0.0",
+    }
+    monkeypatch.setattr(
+        importlib.metadata, "version", lambda name: versions[name],
+    )
+    frame = _synthetic_choice_frame()
+    config = _run_config()
+    manifest_path = tmp_path / "run" / "manifest.json"
+    result = Experiment(config, frame).run(manifest_path=manifest_path)
+    expected_config = config.to_dict()
+    expected_config["utility_variables"] = list(config.utility_variables)
+    assert result.manifest == {
+        "config": expected_config,
+        "package_versions": versions,
+        "python_version": platform.python_version(),
+    }
+    assert json.loads(manifest_path.read_text(encoding="utf-8")) == result.manifest

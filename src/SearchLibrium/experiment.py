@@ -7,7 +7,11 @@ to the existing ``MultinomialLogit`` estimator and fits the training rows only.
 """
 from __future__ import annotations
 
+import json
+import platform
 from dataclasses import dataclass
+from importlib import metadata
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -18,6 +22,7 @@ from .multinomial_logit import MultinomialLogit
 
 
 _MNL_METHODS = {"slsqp": "slsqp", "bfgs": "bfgs", "l-bfgs-b": "L-BFGS-B"}
+_MANIFEST_PACKAGES = ("SearchLibrium", "numpy", "scipy", "pandas")
 
 
 @dataclass(frozen=True)
@@ -39,6 +44,48 @@ class ExperimentResult:
     config: ExperimentConfig
     model: MultinomialLogit
     split: ExperimentSplit
+    manifest: dict[str, Any]
+
+
+def _package_version(name: str) -> str:
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        if name == "SearchLibrium":
+            version_file = Path(__file__).with_name("version.txt")
+            try:
+                return version_file.read_text(encoding="utf-8").strip() or "unknown"
+            except OSError:
+                pass
+        return "unknown"
+
+
+def build_run_manifest(config: ExperimentConfig) -> dict[str, Any]:
+    """Return a JSON-serialisable manifest for an experiment run.
+
+    The manifest records the configuration and runtime versions only. It does
+    not copy any experiment data.
+    """
+    if not isinstance(config, ExperimentConfig):
+        raise TypeError("config must be an ExperimentConfig")
+    config_payload = config.to_dict()
+    config_payload["utility_variables"] = list(config.utility_variables)
+    return {
+        "config": config_payload,
+        "package_versions": {
+            name: _package_version(name) for name in _MANIFEST_PACKAGES
+        },
+        "python_version": platform.python_version(),
+    }
+
+
+def _write_manifest(manifest: dict[str, Any], path: str | Path) -> None:
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
 
 
 def grouped_split(data: pd.DataFrame, config: ExperimentConfig) -> ExperimentSplit:
@@ -107,7 +154,11 @@ class Experiment:
         self.config = config
         self.data = data
 
-    def run(self, data: pd.DataFrame | None = None) -> ExperimentResult:
+    def run(
+        self,
+        data: pd.DataFrame | None = None,
+        manifest_path: str | Path | None = None,
+    ) -> ExperimentResult:
         config = self.config
         config.validate_execution_support()
         frame = self.data if data is None else data
@@ -146,7 +197,12 @@ class Experiment:
             return_hess=True,
         )
         model.fit()
-        return ExperimentResult(config=config, model=model, split=split)
+        manifest = build_run_manifest(config)
+        if manifest_path is not None:
+            _write_manifest(manifest, manifest_path)
+        return ExperimentResult(
+            config=config, model=model, split=split, manifest=manifest,
+        )
 
     def _validate_data(self, frame: pd.DataFrame) -> str:
         config = self.config
