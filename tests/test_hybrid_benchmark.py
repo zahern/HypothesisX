@@ -263,6 +263,7 @@ def _exact_loglik(data, nodes=160):
     return total
 
 
+@pytest.mark.slow
 def test_simulated_likelihood_matches_the_exact_integral():
     """The draw average converges on the exact integrated likelihood."""
     data = _data()

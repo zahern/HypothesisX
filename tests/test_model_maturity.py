@@ -14,10 +14,10 @@ import pytest
 from SearchLibrium import (BinaryProbit, ExplodedLogit, HeckmanTwoStep,
                            LatentClassMixedLogit, LogisticRegression, MDCEVModel,
                            MixedExplodedLogit, MixedLogit, MixedLogitGSE,
-                           MixedNested, MultiLayerNestedLogit,
-                           MultinomialLogit, MultinomialProbit,
-                           NestedLogit, OrderedLogit, OrderedLogitLong,
-                           ZeroInflatedOrderedProbit)
+                           MixedNested, MixedRandomRegret,
+                           MultiLayerNestedLogit, MultinomialLogit,
+                           MultinomialProbit, NestedLogit, OrderedLogit,
+                           OrderedLogitLong, ZeroInflatedOrderedProbit)
 from SearchLibrium import _maturity
 from SearchLibrium.multinomial_nested import CrossNestedLogit
 from SearchLibrium.hybrid_choice import HybridChoiceModel
@@ -33,6 +33,7 @@ EXPECTED = {
     MultinomialProbit: STABLE,
     LogisticRegression: STABLE,
     RandomRegret: STABLE,
+    MixedRandomRegret: STABLE,
     NestedLogit: BETA,
     MultiLayerNestedLogit: BETA,
     MDCEVModel: BETA,
@@ -62,16 +63,12 @@ def test_statuses_match_the_issue_verdicts():
 
 
 def test_experimental_models_are_marked_and_warn():
-    """The incomplete models must be EXPERIMENTAL, not quietly BETA.
+    """The incomplete model must be EXPERIMENTAL, not quietly BETA.
 
-    In particular the subclasses that inherit a STABLE model override it:
-    MixedRandomRegret extends RandomRegret and MixedNested extends MixedLogit,
-    so an inherited status would have promoted them.
+    MixedNested extends MixedLogit, so an inherited status would have
+    promoted it above EXPERIMENTAL.
     """
-    from SearchLibrium import MixedRandomRegret
-
-    for cls in (MixedRandomRegret, MixedNested):
-        assert status_of(cls) == EXPERIMENTAL, cls.__name__
+    assert status_of(MixedNested) == EXPERIMENTAL
 
 
 REQUIRED_EVIDENCE = ("recovery", "probability", "gradient", "covariance")
@@ -118,6 +115,16 @@ STABLE_EVIDENCE = {
         "gradient": "test_jax_gradient_matches_finite_differences_random_regret",
         "covariance":
             "test_random_regret_standard_errors_match_an_independent_hessian",
+    },
+    MixedRandomRegret: {
+        "recovery":
+            "test_mixed_random_regret_recovers_coefficients_and_heterogeneity",
+        "probability":
+            "test_mixed_random_regret_probabilities_are_valid_and_respect_availability",
+        "gradient":
+            "test_jax_gradient_matches_finite_differences_mixed_random_regret",
+        "covariance":
+            "test_mixed_random_regret_standard_errors_match_an_independent_hessian",
     },
 }
 
