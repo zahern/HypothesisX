@@ -7,7 +7,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from SearchLibrium.experiment import Experiment, grouped_split
+from SearchLibrium.experiment import (
+    Experiment,
+    grouped_cv_splits,
+    grouped_split,
+    temporal_holdout_split,
+)
 from SearchLibrium.experiment_config import ExperimentConfig
 from SearchLibrium.multinomial_logit import MultinomialLogit
 
@@ -92,7 +97,10 @@ def test_unknown_field_rejected():
     {"model_family": "unknown"}, {"backend": "gpu"},
     {"selection_objective": "training_accuracy"},
     {"validation_method": "random_rows"},
-    {"estimation_objective": "bic"},
+    {"validation_method": "temporal_holdout"},
+    {"validation_folds": 1}, {"validation_folds": True},
+    {"validation_folds": 2.5}, {"time_column": ""},
+    {"time_column": 4}, {"estimation_objective": "bic"},
     {"test_fraction": 0}, {"test_fraction": 1},
     {"test_fraction": float("nan")}, {"test_fraction": float("inf")},
     {"validation_fraction": 0}, {"validation_fraction": 1},
@@ -117,13 +125,38 @@ def test_unsupported_execution_fails_explicitly():
     with pytest.raises(NotImplementedError, match="not yet validated"):
         ExperimentConfig(name="test", model_family="hybrid_choice", backend="jax").validate_execution_support()
     with pytest.raises(NotImplementedError, match="not yet validated"):
-        ExperimentConfig(name="test", validation_method="grouped_cv").validate_execution_support()
+        ExperimentConfig(
+            name="test", model_family="nested_logit", backend="numpy",
+            validation_method="grouped_cv",
+        ).validate_execution_support()
+    with pytest.raises(NotImplementedError, match="not yet validated"):
+        ExperimentConfig(
+            name="test", model_family="mnl", backend="jax",
+            validation_method="temporal_holdout", time_column="time",
+        ).validate_execution_support()
+    frame = _synthetic_choice_frame()
+    with pytest.raises(NotImplementedError, match="not yet validated"):
+        Experiment(
+            _run_config(model_family="mixed_logit", validation_method="grouped_cv"),
+            frame,
+        ).run()
+    with pytest.raises(NotImplementedError, match="not yet validated"):
+        Experiment(
+            _run_config(backend="jax", validation_method="grouped_cv"), frame,
+        ).run()
 
 
 def test_supported_configuration_is_not_a_claim_of_fit():
-    config = ExperimentConfig(name="test", model_family="mnl", backend="numpy")
-    assert config.validate_execution_support() is None
-    assert not hasattr(config, "run")
+    for overrides in (
+        {},
+        {"validation_method": "grouped_cv"},
+        {"validation_method": "temporal_holdout", "time_column": "time"},
+    ):
+        config = ExperimentConfig(
+            name="test", model_family="mnl", backend="numpy", **overrides,
+        )
+        assert config.validate_execution_support() is None
+        assert not hasattr(config, "run")
 
 
 def _synthetic_choice_frame(n_groups=24, cases_per_group=2, seed=41):
@@ -324,3 +357,293 @@ def test_run_manifest_records_config_and_package_versions(
         "python_version": platform.python_version(),
     }
     assert json.loads(manifest_path.read_text(encoding="utf-8")) == result.manifest
+
+
+def _direct_train_fit(frame, train_idx, config):
+    train = frame.iloc[train_idx]
+    direct = MultinomialLogit(_jax=False)
+    direct.setup(
+        X=train[list(config.utility_variables)].to_numpy(dtype=float),
+        y=train[config.choice_column].astype(float).to_numpy(),
+        varnames=list(config.utility_variables),
+        alts=train[config.alternative_column].to_numpy(),
+        ids=train[config.choice_id_column].to_numpy(),
+        isvars=[],
+        transvars=[],
+        avail=None,
+        fit_intercept=config.fit_intercept,
+        maxiter=config.max_iterations,
+        method="bfgs",
+        scipy_optimisation=True,
+        l1_penalty=0.0,
+        l2_penalty=0.0,
+        ftol=1e-6,
+        gtol=1e-6,
+    )
+    direct.fit()
+    return direct
+
+
+def test_grouped_cv_splits_keep_groups_whole_and_isolate_test():
+    frame = _synthetic_choice_frame()
+    config = _run_config(validation_method="grouped_cv", validation_folds=3)
+    splits = grouped_cv_splits(frame, config)
+    assert len(splits) == 3
+    all_groups = set(frame["respondent_id"])
+    test_groups = set(splits[0].test_groups)
+    assert test_groups
+    validated_groups = []
+    for split in splits:
+        train_groups = set(split.train_groups)
+        validation_groups = set(split.validation_groups)
+        assert train_groups
+        assert validation_groups
+        assert set(split.test_groups) == test_groups
+        assert train_groups.isdisjoint(validation_groups)
+        assert train_groups.isdisjoint(test_groups)
+        assert validation_groups.isdisjoint(test_groups)
+        assert train_groups | validation_groups | test_groups == all_groups
+        train_idx = set(split.train_idx)
+        validation_idx = set(split.validation_idx)
+        test_idx = set(split.test_idx)
+        assert train_idx.isdisjoint(validation_idx)
+        assert train_idx.isdisjoint(test_idx)
+        assert validation_idx.isdisjoint(test_idx)
+        assert train_idx | validation_idx | test_idx == set(range(len(frame)))
+        assert set(frame.iloc[split.train_idx]["respondent_id"]) == train_groups
+        assert (
+            set(frame.iloc[split.validation_idx]["respondent_id"])
+            == validation_groups
+        )
+        assert set(frame.iloc[split.test_idx]["respondent_id"]) == test_groups
+        validated_groups.append(validation_groups)
+    combined_validation = set().union(*validated_groups)
+    assert combined_validation.isdisjoint(test_groups)
+    assert combined_validation | test_groups == all_groups
+    assert (
+        sum(len(groups) for groups in validated_groups)
+        == len(combined_validation)
+    )
+
+
+def test_grouped_cv_splits_are_reproducible_by_seed():
+    frame = _synthetic_choice_frame()
+    settings = dict(
+        validation_method="grouped_cv", validation_folds=3, random_seed=13,
+    )
+    first = grouped_cv_splits(frame, _run_config(**settings))
+    same = grouped_cv_splits(frame, _run_config(**settings))
+    other = grouped_cv_splits(frame, _run_config(**{**settings, "random_seed": 14}))
+    for left, right in zip(first, same):
+        for name in ("train_idx", "validation_idx", "test_idx"):
+            np.testing.assert_array_equal(getattr(left, name), getattr(right, name))
+        assert left.train_groups == right.train_groups
+        assert left.validation_groups == right.validation_groups
+        assert left.test_groups == right.test_groups
+    assert any(
+        not np.array_equal(left.train_idx, right.train_idx)
+        or not np.array_equal(left.validation_idx, right.validation_idx)
+        for left, right in zip(first, other)
+    )
+
+
+def test_grouped_cv_run_matches_direct_estimator_and_aggregates_scores():
+    frame = _synthetic_choice_frame()
+    config = _run_config(validation_method="grouped_cv", validation_folds=3)
+    result = Experiment(config, frame).run()
+    assert result.model is None
+    assert result.split is None
+    assert result.validation_loglik is None
+    assert len(result.folds) == 3
+    assert [fold.fold for fold in result.folds] == [0, 1, 2]
+    assert result.mean_validation_loglik == pytest.approx(
+        np.mean([fold.validation_loglik for fold in result.folds])
+    )
+    for fold in result.folds:
+        assert fold.model.converged is True
+        assert np.isfinite(fold.validation_loglik)
+        assert set(fold.split.test_idx).isdisjoint(fold.split.train_idx)
+        assert set(fold.split.test_idx).isdisjoint(fold.split.validation_idx)
+        assert set(fold.split.train_idx).isdisjoint(fold.split.validation_idx)
+    fold = result.folds[0]
+    direct = _direct_train_fit(frame, fold.split.train_idx, config)
+    assert list(fold.model.coeff_names) == list(direct.coeff_names)
+    np.testing.assert_allclose(
+        fold.model.coeff_est, direct.coeff_est, rtol=0, atol=1e-10,
+    )
+    assert fold.model.loglik == pytest.approx(direct.loglik, abs=1e-10)
+    train = frame.iloc[fold.split.train_idx]
+    assert fold.model.N == train["choice_id"].nunique()
+
+
+def test_grouped_cv_run_ignores_test_rows():
+    frame = _synthetic_choice_frame()
+    config = _run_config(validation_method="grouped_cv", validation_folds=3)
+    first = Experiment(config, frame).run()
+    changed = frame.copy()
+    test_rows = changed.index[first.folds[0].split.test_idx]
+    changed.loc[test_rows, "x1"] *= 100.0
+    second = Experiment(config, changed).run()
+    for left, right in zip(first.folds, second.folds):
+        np.testing.assert_allclose(
+            left.model.coeff_est, right.model.coeff_est, rtol=0, atol=1e-12,
+        )
+        assert left.validation_loglik == pytest.approx(
+            right.validation_loglik, abs=1e-12,
+        )
+
+
+def test_grouped_cv_rejects_too_many_folds_and_missing_groups():
+    frame = _synthetic_choice_frame(n_groups=6)
+    config = _run_config(validation_method="grouped_cv", validation_folds=6)
+    with pytest.raises(ValueError, match="non-test groups"):
+        Experiment(config, frame).run()
+    missing = frame.drop(columns=["respondent_id"])
+    with pytest.raises(ValueError, match="group column"):
+        grouped_cv_splits(
+            missing,
+            _run_config(validation_method="grouped_cv", validation_folds=2),
+        )
+
+
+def test_temporal_holdout_split_orders_rows_and_keeps_groups_whole():
+    frame = _synthetic_choice_frame(n_groups=8, seed=43)
+    frame["time"] = frame["respondent_id"]
+    reordered = pd.concat(
+        [
+            frame[frame["respondent_id"] == group]
+            for group in reversed(range(8))
+        ],
+        ignore_index=True,
+    )
+    config = _run_config(
+        validation_method="temporal_holdout", time_column="time",
+    )
+    split = temporal_holdout_split(reordered, config)
+    train_idx = set(split.train_idx)
+    validation_idx = set(split.validation_idx)
+    test_idx = set(split.test_idx)
+    assert train_idx.isdisjoint(validation_idx)
+    assert train_idx.isdisjoint(test_idx)
+    assert validation_idx.isdisjoint(test_idx)
+    assert train_idx | validation_idx | test_idx == set(range(len(reordered)))
+    assert set(split.train_groups) == {0, 1, 2, 3, 4}
+    assert set(split.validation_groups) == {5}
+    assert set(split.test_groups) == {6, 7}
+    for indices, expected in (
+        (split.train_idx, set(split.train_groups)),
+        (split.validation_idx, set(split.validation_groups)),
+        (split.test_idx, set(split.test_groups)),
+    ):
+        assert set(reordered.iloc[indices]["respondent_id"]) == expected
+    train_times = reordered.iloc[split.train_idx]["time"]
+    validation_times = reordered.iloc[split.validation_idx]["time"]
+    test_times = reordered.iloc[split.test_idx]["time"]
+    assert train_times.max() < validation_times.min()
+    assert validation_times.max() < test_times.min()
+
+
+def test_temporal_holdout_adjusts_cutoffs_around_spanning_group():
+    frame = _synthetic_choice_frame(n_groups=8, seed=44)
+    frame["time"] = frame["respondent_id"].map(
+        {0: 1, 1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 7, 7: 9}
+    )
+    group_cases = frame.loc[
+        frame["respondent_id"] == 3, "choice_id"
+    ].unique()
+    assert len(group_cases) == 2
+    frame.loc[
+        (frame["respondent_id"] == 3) & (frame["choice_id"] == group_cases[1]),
+        "time",
+    ] = 8
+    config = _run_config(
+        validation_method="temporal_holdout", time_column="time",
+    )
+    split = temporal_holdout_split(frame, config)
+    assert set(split.train_groups) == {0, 1, 2}
+    assert set(split.validation_groups) == {3, 4, 5, 6}
+    assert set(split.test_groups) == {7}
+    for indices, expected in (
+        (split.train_idx, set(split.train_groups)),
+        (split.validation_idx, set(split.validation_groups)),
+        (split.test_idx, set(split.test_groups)),
+    ):
+        assert set(frame.iloc[indices]["respondent_id"]) == expected
+    train_times = frame.iloc[split.train_idx]["time"]
+    validation_times = frame.iloc[split.validation_idx]["time"]
+    test_times = frame.iloc[split.test_idx]["time"]
+    assert train_times.max() < validation_times.min()
+    assert validation_times.max() < test_times.min()
+
+
+def test_temporal_holdout_rejects_split_when_group_crosses_every_cutoff():
+    frame = _synthetic_choice_frame(n_groups=4, seed=45)
+    frame["time"] = frame["respondent_id"].map({0: 1, 1: 2, 2: 3, 3: 4})
+    group_cases = frame.loc[
+        frame["respondent_id"] == 0, "choice_id"
+    ].unique()
+    frame.loc[
+        (frame["respondent_id"] == 0) & (frame["choice_id"] == group_cases[1]),
+        "time",
+    ] = 100
+    config = _run_config(
+        validation_method="temporal_holdout", time_column="time",
+    )
+    with pytest.raises(ValueError, match="two time cutoffs"):
+        temporal_holdout_split(frame, config)
+
+
+def test_temporal_holdout_run_matches_direct_estimator_and_ignores_test_rows():
+    frame = _synthetic_choice_frame(n_groups=8, seed=46)
+    frame["time"] = frame["respondent_id"]
+    config = _run_config(
+        validation_method="temporal_holdout", time_column="time",
+    )
+    result = Experiment(config, frame).run()
+    assert result.model is not None
+    assert result.split is not None
+    assert result.folds == ()
+    assert result.mean_validation_loglik is None
+    assert result.model.converged is True
+    assert np.isfinite(result.validation_loglik)
+    direct = _direct_train_fit(frame, result.split.train_idx, config)
+    assert list(result.model.coeff_names) == list(direct.coeff_names)
+    np.testing.assert_allclose(
+        result.model.coeff_est, direct.coeff_est, rtol=0, atol=1e-10,
+    )
+    assert result.model.loglik == pytest.approx(direct.loglik, abs=1e-10)
+    train = frame.iloc[result.split.train_idx]
+    assert result.model.N == train["choice_id"].nunique()
+    changed = frame.copy()
+    test_rows = changed.index[result.split.test_idx]
+    changed.loc[test_rows, "x1"] *= 100.0
+    second = Experiment(config, changed).run()
+    np.testing.assert_allclose(
+        result.model.coeff_est, second.model.coeff_est, rtol=0, atol=1e-12,
+    )
+    assert result.validation_loglik == pytest.approx(
+        second.validation_loglik, abs=1e-12,
+    )
+
+
+def test_temporal_holdout_validates_time_data():
+    frame = _synthetic_choice_frame(n_groups=6, seed=47)
+    config = _run_config(
+        validation_method="temporal_holdout", time_column="time",
+    )
+    with pytest.raises(ValueError, match="missing required column"):
+        Experiment(config, frame).run()
+    frame["time"] = frame["respondent_id"]
+    missing = frame.copy()
+    missing.loc[missing.index[0], "time"] = np.nan
+    with pytest.raises(ValueError, match="contains missing values"):
+        temporal_holdout_split(missing, config)
+    mixed_case = frame.copy()
+    mixed_case.loc[mixed_case.index[0], "time"] = 999
+    with pytest.raises(ValueError, match="single time value"):
+        temporal_holdout_split(mixed_case, config)
+    unorderable = frame.copy()
+    unorderable["time"] = unorderable["time"].astype(object)
+    unorderable.loc[unorderable["respondent_id"] == 0, "time"] = "early"
+    with pytest.raises(ValueError, match="mutually comparable"):
+        temporal_holdout_split(unorderable, config)

@@ -51,6 +51,8 @@ class ExperimentConfig:
     save_model: bool = True
     save_predictions: bool = False
     save_search_history: bool = True
+    validation_folds: int = 5
+    time_column: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -89,6 +91,12 @@ class ExperimentConfig:
             raise ValueError("validation_fraction must be strictly between 0 and 1")
         if self.test_fraction + self.validation_fraction >= 1:
             raise ValueError("test_fraction + validation_fraction must be less than 1")
+        if isinstance(self.validation_folds, bool) or not isinstance(self.validation_folds, int) or self.validation_folds < 2:
+            raise ValueError("validation_folds must be an integer of at least 2")
+        if self.time_column is not None and (not isinstance(self.time_column, str) or not self.time_column.strip()):
+            raise ValueError("time_column must be None or a nonempty string")
+        if self.validation_method == "temporal_holdout" and self.time_column is None:
+            raise ValueError("time_column is required for temporal_holdout")
         if isinstance(self.random_seed, bool) or not isinstance(self.random_seed, int) or not 0 <= self.random_seed <= 2**32 - 1:
             raise ValueError("random_seed must be a 32-bit unsigned integer")
         if isinstance(self.max_iterations, bool) or not isinstance(self.max_iterations, int) or self.max_iterations <= 0:
@@ -136,10 +144,8 @@ class ExperimentConfig:
     def validate_execution_support(self) -> None:
         """Prevent config validation being mistaken for implemented fitting support.
 
-        Only NumPy MNL with grouped holdout is admitted to the initial public
-        execution contract. Other combinations fail before any fitting work.
+        NumPy MNL supports grouped holdout, grouped cross-validation and temporal
+        holdout. Other combinations fail before any fitting work.
         """
         if (self.model_family, self.backend) != ("mnl", "numpy"):
             raise NotImplementedError("experiment execution adapter not yet validated for this model/backend")
-        if self.validation_method != "grouped_holdout":
-            raise NotImplementedError("experiment execution adapter not yet validated for this validation method")

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import platform
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from scipy.special import logsumexp
 
 from .experiment_config import ExperimentConfig
 from .multinomial_logit import MultinomialLogit
@@ -38,13 +40,31 @@ class ExperimentSplit:
 
 
 @dataclass(frozen=True)
+class ExperimentFoldResult:
+    """One fitted fold of grouped cross-validation."""
+
+    fold: int
+    split: ExperimentSplit
+    model: MultinomialLogit
+    validation_loglik: float
+
+
+@dataclass(frozen=True)
 class ExperimentResult:
-    """Result of ``Experiment.run()``."""
+    """Result of ``Experiment.run()``.
+
+    Holdout methods set ``model``, ``split`` and ``validation_loglik``.
+    Grouped cross-validation sets ``folds`` and ``mean_validation_loglik``
+    instead, leaving ``model`` and ``split`` as ``None``.
+    """
 
     config: ExperimentConfig
-    model: MultinomialLogit
-    split: ExperimentSplit
+    model: MultinomialLogit | None
+    split: ExperimentSplit | None
     manifest: dict[str, Any]
+    validation_loglik: float | None = None
+    folds: tuple[ExperimentFoldResult, ...] = ()
+    mean_validation_loglik: float | None = None
 
 
 def _package_version(name: str) -> str:
@@ -88,13 +108,7 @@ def _write_manifest(manifest: dict[str, Any], path: str | Path) -> None:
     )
 
 
-def grouped_split(data: pd.DataFrame, config: ExperimentConfig) -> ExperimentSplit:
-    """Split rows by whole ``config.group_column`` values.
-
-    The unique groups are sorted, shuffled with ``config.random_seed`` and cut
-    into test, validation and training groups. Every row of a group stays in
-    exactly one partition, and the three partitions cover all rows.
-    """
+def _validated_groups(data: pd.DataFrame, config: ExperimentConfig):
     if not isinstance(data, pd.DataFrame):
         raise TypeError("data must be a pandas DataFrame")
     if not isinstance(config, ExperimentConfig):
@@ -110,6 +124,21 @@ def grouped_split(data: pd.DataFrame, config: ExperimentConfig) -> ExperimentSpl
         unique_groups = sorted(unique_groups)
     except TypeError as exc:
         raise ValueError("group column values must be mutually comparable") from exc
+    return groups.to_numpy(), unique_groups
+
+
+def _indices_for_groups(group_values: np.ndarray, selected: list[Any]) -> np.ndarray:
+    return np.flatnonzero(np.isin(group_values, selected))
+
+
+def grouped_split(data: pd.DataFrame, config: ExperimentConfig) -> ExperimentSplit:
+    """Split rows by whole ``config.group_column`` values.
+
+    The unique groups are sorted, shuffled with ``config.random_seed`` and cut
+    into test, validation and training groups. Every row of a group stays in
+    exactly one partition, and the three partitions cover all rows.
+    """
+    group_values, unique_groups = _validated_groups(data, config)
     n_groups = len(unique_groups)
     if n_groups < 3:
         raise ValueError("grouped split needs at least 3 groups")
@@ -128,19 +157,230 @@ def grouped_split(data: pd.DataFrame, config: ExperimentConfig) -> ExperimentSpl
     test_groups = [unique_groups[i] for i in order[:n_test]]
     validation_groups = [unique_groups[i] for i in order[n_test:n_test + n_validation]]
     train_groups = [unique_groups[i] for i in order[n_test + n_validation:]]
-    group_values = groups.to_numpy()
-
-    def _rows(selected: list[Any]) -> np.ndarray:
-        return np.flatnonzero(np.isin(group_values, selected))
 
     return ExperimentSplit(
-        train_idx=_rows(train_groups),
-        validation_idx=_rows(validation_groups),
-        test_idx=_rows(test_groups),
+        train_idx=_indices_for_groups(group_values, train_groups),
+        validation_idx=_indices_for_groups(group_values, validation_groups),
+        test_idx=_indices_for_groups(group_values, test_groups),
         train_groups=tuple(train_groups),
         validation_groups=tuple(validation_groups),
         test_groups=tuple(test_groups),
     )
+
+
+def grouped_cv_splits(
+    data: pd.DataFrame, config: ExperimentConfig,
+) -> tuple[ExperimentSplit, ...]:
+    """Create grouped cross-validation folds with a held-out test set.
+
+    Test groups are reserved first using ``config.test_fraction``. The other
+    groups are shuffled with ``config.random_seed`` and divided into
+    ``config.validation_folds`` folds. Each fold validates on one whole fold
+    and trains on the remaining non-test groups. The test groups stay outside
+    training and validation in every fold.
+    """
+    group_values, unique_groups = _validated_groups(data, config)
+    n_groups = len(unique_groups)
+    n_test = max(1, int(round(config.test_fraction * n_groups)))
+    n_folds = config.validation_folds
+    n_pool = n_groups - n_test
+    if n_pool < n_folds + 1:
+        raise ValueError(
+            f"grouped_cv needs at least {n_folds + 1} non-test groups for "
+            f"{n_folds} folds with non-empty training folds; only "
+            f"{n_pool} remain after reserving {n_test} test group(s)"
+        )
+    order = np.random.default_rng(config.random_seed).permutation(n_groups)
+    shuffled = [unique_groups[i] for i in order]
+    test_groups = shuffled[:n_test]
+    pool = shuffled[n_test:]
+    test_idx = _indices_for_groups(group_values, test_groups)
+    test_groups_tuple = tuple(test_groups)
+    splits = []
+    for fold_positions in np.array_split(np.arange(len(pool)), n_folds):
+        validation_positions = set(fold_positions.tolist())
+        validation_groups = [pool[i] for i in fold_positions]
+        train_groups = [
+            group for i, group in enumerate(pool)
+            if i not in validation_positions
+        ]
+        train_idx = _indices_for_groups(group_values, train_groups)
+        validation_idx = _indices_for_groups(group_values, validation_groups)
+        splits.append(ExperimentSplit(
+            train_idx=train_idx,
+            validation_idx=validation_idx,
+            test_idx=test_idx,
+            train_groups=tuple(train_groups),
+            validation_groups=tuple(validation_groups),
+            test_groups=test_groups_tuple,
+        ))
+    return tuple(splits)
+
+
+def temporal_holdout_split(
+    data: pd.DataFrame, config: ExperimentConfig,
+) -> ExperimentSplit:
+    """Create a chronological train/validation/test split by whole groups.
+
+    Rows are ordered by ``config.time_column`` and cut at two time gaps. A gap
+    is eligible only when no group crosses it and all rows on the later side
+    have a strictly later time. The cutoffs are placed near the configured
+    validation and test fractions.
+    """
+    if not isinstance(data, pd.DataFrame):
+        raise TypeError("data must be a pandas DataFrame")
+    if not isinstance(config, ExperimentConfig):
+        raise TypeError("config must be an ExperimentConfig")
+    if config.time_column is None:
+        raise ValueError("time_column is required for temporal_holdout")
+    group_values, unique_groups = _validated_groups(data, config)
+    time_column = config.time_column
+    if time_column not in data.columns:
+        raise ValueError(f"time column {time_column!r} is not in the data")
+    times = data[time_column]
+    if times.isna().any():
+        raise ValueError(f"time column {time_column!r} contains missing values")
+    case_column = config.choice_id_column or config.group_column
+    if case_column not in data.columns:
+        raise ValueError(f"case column {case_column!r} is not in the data")
+    case_times = data.groupby(case_column, sort=False)[time_column].nunique(
+        dropna=False,
+    )
+    if (case_times > 1).any():
+        raise ValueError(
+            "each choice situation must have a single time value for temporal holdout"
+        )
+    if len(unique_groups) < 3:
+        raise ValueError("temporal holdout needs at least 3 groups")
+    times_array = times.to_numpy()
+    try:
+        sorted_positions = np.argsort(times_array, kind="stable")
+        sorted_times = times_array[sorted_positions]
+        time_increases = np.asarray(sorted_times[:-1] < sorted_times[1:], dtype=bool)
+    except TypeError as exc:
+        raise ValueError("time column values must be mutually comparable") from exc
+    group_codes, _ = pd.factorize(group_values, sort=False)
+    sorted_codes = group_codes[sorted_positions]
+    n_rows = len(sorted_positions)
+    last_position = np.full(len(unique_groups), -1, dtype=int)
+    np.maximum.at(last_position, sorted_codes, np.arange(n_rows))
+    group_end = last_position[sorted_codes]
+    prefix_max_end = np.maximum.accumulate(group_end)
+    boundary_positions = np.arange(1, n_rows)
+    valid = (prefix_max_end[:-1] < boundary_positions) & time_increases
+    candidates = (np.flatnonzero(valid) + 1).tolist()
+    if len(candidates) < 2:
+        raise ValueError(
+            "temporal holdout needs two time cutoffs that do not split any group"
+        )
+    target_train = (
+        1.0 - config.validation_fraction - config.test_fraction
+    ) * n_rows
+    target_validation_end = (1.0 - config.test_fraction) * n_rows
+    best_pair = None
+    best_key = None
+    for first_cut in candidates:
+        start = bisect_right(candidates, first_cut)
+        if start >= len(candidates):
+            continue
+        position = bisect_left(candidates, target_validation_end, start)
+        for candidate_index in (position - 1, position):
+            if start <= candidate_index < len(candidates):
+                second_cut = candidates[candidate_index]
+                cost = (
+                    abs(first_cut - target_train)
+                    + abs(second_cut - target_validation_end)
+                )
+                key = (cost, first_cut, second_cut)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_pair = (first_cut, second_cut)
+    if best_pair is None:
+        raise ValueError(
+            "temporal holdout needs two time cutoffs that do not split any group"
+        )
+    first_cut, second_cut = best_pair
+    sorted_groups = group_values[sorted_positions]
+    return ExperimentSplit(
+        train_idx=sorted_positions[:first_cut],
+        validation_idx=sorted_positions[first_cut:second_cut],
+        test_idx=sorted_positions[second_cut:],
+        train_groups=tuple(pd.unique(sorted_groups[:first_cut])),
+        validation_groups=tuple(pd.unique(sorted_groups[first_cut:second_cut])),
+        test_groups=tuple(pd.unique(sorted_groups[second_cut:])),
+    )
+
+
+def _new_mnl(
+    config: ExperimentConfig, X, y, alts, ids, avail,
+) -> MultinomialLogit:
+    model = MultinomialLogit(_jax=False)
+    model.setup(
+        X=X,
+        y=y,
+        varnames=list(config.utility_variables),
+        alts=alts,
+        ids=ids,
+        isvars=[],
+        transvars=[],
+        avail=avail,
+        fit_intercept=config.fit_intercept,
+        maxiter=config.max_iterations,
+        method=_MNL_METHODS[config.optimizer],
+        scipy_optimisation=True,
+        l1_penalty=0.0,
+        l2_penalty=0.0,
+        ftol=1e-6,
+        gtol=1e-6,
+        return_grad=True,
+        return_hess=True,
+    )
+    return model
+
+
+def _fit_and_score(
+    config: ExperimentConfig,
+    split: ExperimentSplit,
+    X_all,
+    y_all,
+    alts_all,
+    ids_all,
+    avail_all,
+):
+    train_idx = split.train_idx
+    train_avail = None if avail_all is None else avail_all[train_idx]
+    model = _new_mnl(
+        config,
+        X_all[train_idx],
+        y_all[train_idx],
+        alts_all[train_idx],
+        ids_all[train_idx],
+        train_avail,
+    )
+    model.fit()
+    validation_idx = split.validation_idx
+    validation_avail = (
+        None if avail_all is None else avail_all[validation_idx]
+    )
+    evaluator = _new_mnl(
+        config,
+        X_all[validation_idx],
+        y_all[validation_idx],
+        alts_all[validation_idx],
+        ids_all[validation_idx],
+        validation_avail,
+    )
+    betas = np.asarray(model.coeff_est, dtype=float)
+    utility = evaluator._mnl_utility(betas, evaluator.X)
+    masked = (
+        np.where(evaluator.avail > 0, utility, -np.inf)
+        if evaluator.avail is not None else utility
+    )
+    logp = (
+        np.sum(evaluator.y * utility, axis=1)
+        - logsumexp(masked, axis=1)
+    )
+    return model, float(np.sum(logp))
 
 
 class Experiment:
@@ -168,40 +408,51 @@ class Experiment:
         X_all, y_all, alts_all, ids_all, avail_all = self._mnl_frame_arrays(
             frame, case_column,
         )
-        split = grouped_split(frame, config)
-        train_idx = split.train_idx
-        X = X_all[train_idx]
-        y = y_all[train_idx]
-        alts = alts_all[train_idx]
-        ids = ids_all[train_idx]
-        avail = None if avail_all is None else avail_all[train_idx]
-        model = MultinomialLogit(_jax=False)
-        model.setup(
-            X=X,
-            y=y,
-            varnames=list(config.utility_variables),
-            alts=alts,
-            ids=ids,
-            isvars=[],
-            transvars=[],
-            avail=avail,
-            fit_intercept=config.fit_intercept,
-            maxiter=config.max_iterations,
-            method=_MNL_METHODS[config.optimizer],
-            scipy_optimisation=True,
-            l1_penalty=0.0,
-            l2_penalty=0.0,
-            ftol=1e-6,
-            gtol=1e-6,
-            return_grad=True,
-            return_hess=True,
+        if config.validation_method == "grouped_cv":
+            folds = []
+            for fold_index, fold_split in enumerate(
+                grouped_cv_splits(frame, config)
+            ):
+                model, validation_loglik = _fit_and_score(
+                    config, fold_split,
+                    X_all, y_all, alts_all, ids_all, avail_all,
+                )
+                folds.append(ExperimentFoldResult(
+                    fold=fold_index,
+                    split=fold_split,
+                    model=model,
+                    validation_loglik=validation_loglik,
+                ))
+            manifest = build_run_manifest(config)
+            if manifest_path is not None:
+                _write_manifest(manifest, manifest_path)
+            fold_tuple = tuple(folds)
+            return ExperimentResult(
+                config=config,
+                model=None,
+                split=None,
+                manifest=manifest,
+                folds=fold_tuple,
+                mean_validation_loglik=float(np.mean(
+                    [fold.validation_loglik for fold in fold_tuple]
+                )),
+            )
+        if config.validation_method == "temporal_holdout":
+            split = temporal_holdout_split(frame, config)
+        else:
+            split = grouped_split(frame, config)
+        model, validation_loglik = _fit_and_score(
+            config, split, X_all, y_all, alts_all, ids_all, avail_all,
         )
-        model.fit()
         manifest = build_run_manifest(config)
         if manifest_path is not None:
             _write_manifest(manifest, manifest_path)
         return ExperimentResult(
-            config=config, model=model, split=split, manifest=manifest,
+            config=config,
+            model=model,
+            split=split,
+            manifest=manifest,
+            validation_loglik=validation_loglik,
         )
 
     def _validate_data(self, frame: pd.DataFrame) -> str:
@@ -218,18 +469,25 @@ class Experiment:
             required.append(config.choice_id_column)
         if config.availability_column is not None:
             required.append(config.availability_column)
+        if config.validation_method == "temporal_holdout":
+            if config.time_column is None:
+                raise ValueError("time_column is required for temporal_holdout")
+            required.append(config.time_column)
         missing = [name for name in dict.fromkeys(required) if name not in frame.columns]
         if missing:
             raise ValueError(f"data is missing required column(s): {missing}")
         if frame.empty:
             raise ValueError("data is empty")
         case_column = config.choice_id_column or config.group_column
-        for name in (
+        checked_columns = [
             config.group_column,
             config.choice_column,
             config.alternative_column,
             case_column,
-        ):
+        ]
+        if config.validation_method == "temporal_holdout":
+            checked_columns.append(config.time_column)
+        for name in checked_columns:
             if frame[name].isna().any():
                 raise ValueError(f"column {name!r} contains missing values")
         cases_per_group = frame[[case_column, config.group_column]].drop_duplicates()
