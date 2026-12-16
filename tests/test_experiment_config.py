@@ -2,6 +2,7 @@
 import importlib.metadata
 import json
 import platform
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -21,6 +22,11 @@ from SearchLibrium.experiment_config import (
     supported_validation_methods,
 )
 from SearchLibrium.multinomial_logit import MultinomialLogit
+
+
+@pytest.fixture(autouse=True)
+def _isolate_working_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
 
 
 def test_defaults_and_round_trip(tmp_path):
@@ -352,17 +358,175 @@ def test_run_manifest_records_config_and_package_versions(
         importlib.metadata, "version", lambda name: versions[name],
     )
     frame = _synthetic_choice_frame()
-    config = _run_config()
+    config = _run_config(output_dir=str(tmp_path / "out"))
     manifest_path = tmp_path / "run" / "manifest.json"
     result = Experiment(config, frame).run(manifest_path=manifest_path)
+    artifact_path = (tmp_path / "out" / "synthetic_mnl_run_artifact.json").resolve()
+    assert artifact_path.is_file()
     expected_config = config.to_dict()
     expected_config["utility_variables"] = list(config.utility_variables)
     assert result.manifest == {
         "config": expected_config,
+        "artifacts": {"run": str(artifact_path)},
         "package_versions": versions,
         "python_version": platform.python_version(),
     }
     assert json.loads(manifest_path.read_text(encoding="utf-8")) == result.manifest
+    artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert artifact["status"] == "success"
+    assert artifact["holdout"]["validation_loglik"] == pytest.approx(
+        result.validation_loglik
+    )
+
+
+def test_grouped_holdout_run_saves_artifact_linked_from_manifest(tmp_path):
+    frame = _synthetic_choice_frame()
+    config = _run_config(output_dir=str(tmp_path / "out"))
+    result = Experiment(config, frame).run()
+    artifact_path = Path(result.manifest["artifacts"]["run"])
+    assert artifact_path.is_file()
+    artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert artifact["schema_version"] == 1
+    assert artifact["kind"] == "experiment_run"
+    assert artifact["name"] == config.name
+    assert artifact["status"] == result.status == "success"
+    assert artifact["validation_method"] == "grouped_holdout"
+    assert artifact["estimation_objective"] == config.estimation_objective
+    assert artifact["selection_objective"] == config.selection_objective
+    assert artifact["selection_direction"] == "maximize"
+    assert artifact["selection_score"] == pytest.approx(result.selection_score)
+    assert artifact["folds"] == []
+    assert artifact["mean_validation_loglik"] is None
+    assert artifact["mean_validation_log_loss"] is None
+    holdout = artifact["holdout"]
+    assert holdout["validation_loglik"] == pytest.approx(result.validation_loglik)
+    assert holdout["validation_log_loss"] == pytest.approx(
+        result.validation_log_loss
+    )
+    assert list(holdout["coefficients"]) == list(result.model.coeff_names)
+    np.testing.assert_allclose(
+        list(holdout["coefficients"].values()), result.model.coeff_est,
+        rtol=0, atol=1e-15,
+    )
+    assert holdout["diagnostics"]["converged"] is True
+    assert holdout["diagnostics"]["loglik"] == pytest.approx(result.model.loglik)
+    assert holdout["diagnostics"]["bic"] == pytest.approx(result.model.bic)
+
+
+def test_grouped_cv_run_saves_fold_coefficients_and_scores(tmp_path):
+    frame = _synthetic_choice_frame()
+    config = _run_config(
+        validation_method="grouped_cv", validation_folds=3,
+        output_dir=str(tmp_path / "out"),
+    )
+    result = Experiment(config, frame).run()
+    artifact_path = Path(result.manifest["artifacts"]["run"])
+    assert artifact_path.is_file()
+    artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert artifact["status"] == result.status == "success"
+    assert artifact["validation_method"] == "grouped_cv"
+    assert artifact["holdout"] is None
+    assert artifact["mean_validation_loglik"] == pytest.approx(
+        result.mean_validation_loglik
+    )
+    assert artifact["mean_validation_log_loss"] == pytest.approx(
+        result.validation_log_loss
+    )
+    assert artifact["selection_score"] == pytest.approx(result.selection_score)
+    assert [entry["fold"] for entry in artifact["folds"]] == [0, 1, 2]
+    for entry, fold in zip(artifact["folds"], result.folds):
+        assert entry["fold"] == fold.fold
+        assert entry["validation_loglik"] == pytest.approx(
+            fold.validation_loglik
+        )
+        assert entry["validation_log_loss"] == pytest.approx(
+            fold.validation_log_loss
+        )
+        assert list(entry["coefficients"]) == list(fold.model.coeff_names)
+        np.testing.assert_allclose(
+            list(entry["coefficients"].values()), fold.model.coeff_est,
+            rtol=0, atol=1e-15,
+        )
+        assert entry["diagnostics"]["converged"] is True
+        assert entry["diagnostics"]["loglik"] == pytest.approx(
+            fold.model.loglik
+        )
+
+
+def test_temporal_holdout_run_saves_artifact(tmp_path):
+    frame = _synthetic_choice_frame(n_groups=8, seed=46)
+    frame["time"] = frame["respondent_id"]
+    config = _run_config(
+        validation_method="temporal_holdout", time_column="time",
+        output_dir=str(tmp_path / "out"),
+    )
+    result = Experiment(config, frame).run()
+    artifact_path = Path(result.manifest["artifacts"]["run"])
+    assert artifact_path.is_file()
+    artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert artifact["validation_method"] == "temporal_holdout"
+    assert artifact["status"] == result.status == "success"
+    assert artifact["holdout"]["validation_loglik"] == pytest.approx(
+        result.validation_loglik
+    )
+    assert list(artifact["holdout"]["coefficients"]) == list(
+        result.model.coeff_names
+    )
+
+
+def test_run_artifact_does_not_copy_row_level_data(tmp_path):
+    frame = _synthetic_choice_frame()
+    frame["respondent_id"] = frame["respondent_id"].map(
+        lambda value: f"respondent_secret_{value}"
+    )
+    frame["choice_id"] = frame["choice_id"].map(
+        lambda value: f"choice_secret_{value}"
+    )
+    frame["private_note"] = "row_level_secret"
+    config = _run_config(output_dir=str(tmp_path / "out"))
+    result = Experiment(config, frame).run()
+    artifact_text = Path(
+        result.manifest["artifacts"]["run"]
+    ).read_text(encoding="utf-8")
+    manifest_text = json.dumps(result.manifest)
+    for secret in (
+        "respondent_secret_", "choice_secret_", "row_level_secret",
+    ):
+        assert secret not in artifact_text
+        assert secret not in manifest_text
+    artifact = json.loads(artifact_text)
+    for key in (
+        "rows", "indices", "split", "train_idx", "validation_idx",
+        "test_idx", "train_groups", "validation_groups", "test_groups",
+        "respondent_id", "choice_id", "choice", "alt",
+    ):
+        assert key not in artifact
+
+
+def test_run_artifact_records_failed_status(tmp_path, monkeypatch):
+    frame = _synthetic_choice_frame()
+    config = _run_config(output_dir=str(tmp_path / "out"))
+    monkeypatch.setattr(
+        experiment_module, "_selection_score",
+        lambda *args, **kwargs: (None, "failed"),
+    )
+    result = Experiment(config, frame).run()
+    artifact_path = Path(result.manifest["artifacts"]["run"])
+    artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert result.status == "failed"
+    assert artifact["status"] == "failed"
+    assert artifact["selection_score"] is None
+    assert artifact["holdout"]["coefficients"]
+    assert artifact["holdout"]["diagnostics"]["converged"] is True
+
+
+def test_save_model_false_skips_artifact_but_keeps_manifest(tmp_path):
+    frame = _synthetic_choice_frame()
+    output_dir = tmp_path / "out"
+    config = _run_config(output_dir=str(output_dir), save_model=False)
+    result = Experiment(config, frame).run()
+    assert result.manifest["artifacts"] == {}
+    assert not output_dir.exists()
 
 
 def _direct_train_fit(frame, train_idx, config):
@@ -898,7 +1062,10 @@ def test_valid_relative_output_paths_work(tmp_path, monkeypatch):
     assert result.status == "success"
     assert manifest_path.is_file()
     assert json.loads(manifest_path.read_text(encoding="utf-8")) == result.manifest
-    assert not (tmp_path / "results").exists()
+    artifact_path = Path(result.manifest["artifacts"]["run"])
+    assert artifact_path.is_file()
+    assert artifact_path.parent == (tmp_path / "results").resolve()
+    assert json.loads(artifact_path.read_text(encoding="utf-8"))["status"] == "success"
 
 
 @pytest.mark.parametrize("objective,direction", [

@@ -10,9 +10,10 @@ from __future__ import annotations
 import json
 import math
 import platform
+import re
 from bisect import bisect_left, bisect_right
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from importlib import metadata
 from pathlib import Path
 from typing import Any
@@ -136,18 +137,24 @@ def _package_version(name: str) -> str:
         return "unknown"
 
 
-def build_run_manifest(config: ExperimentConfig) -> dict[str, Any]:
+def build_run_manifest(
+    config: ExperimentConfig,
+    artifacts: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     """Return a JSON-serialisable manifest for an experiment run.
 
-    The manifest records the configuration and runtime versions only. It does
-    not copy any experiment data.
+    The manifest records the configuration, runtime versions, and links to
+    saved run artifacts only. It does not copy any experiment data.
     """
     if not isinstance(config, ExperimentConfig):
         raise TypeError("config must be an ExperimentConfig")
+    if artifacts is not None and not isinstance(artifacts, Mapping):
+        raise TypeError("artifacts must be a mapping when provided")
     config_payload = config.to_dict()
     config_payload["utility_variables"] = list(config.utility_variables)
     return {
         "config": config_payload,
+        "artifacts": dict(artifacts) if artifacts else {},
         "package_versions": {
             name: _package_version(name) for name in _MANIFEST_PACKAGES
         },
@@ -162,6 +169,130 @@ def _write_manifest(manifest: dict[str, Any], path: str | Path) -> None:
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
+
+
+def _finite_number(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _safe_artifact_stem(name: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._-")
+    return (stem or "experiment")[:80]
+
+
+def _run_artifact_path(config: ExperimentConfig) -> Path:
+    filename = f"{_safe_artifact_stem(config.name)}_run_artifact.json"
+    return (Path(config.output_dir) / filename).resolve(strict=False)
+
+
+def _validate_artifact_destination(
+    artifact_path: Path, manifest_path: str | Path | None,
+) -> None:
+    if artifact_path.exists() and artifact_path.is_dir():
+        raise ValueError("run artifact path points to an existing directory")
+    if artifact_path.parent.exists() and not artifact_path.parent.is_dir():
+        raise ValueError("run artifact parent path is not a directory")
+    if manifest_path is not None:
+        manifest_resolved = Path(manifest_path).resolve(strict=False)
+        if manifest_resolved == artifact_path:
+            raise ValueError(
+                "manifest_path must differ from the run artifact path"
+            )
+
+
+def _model_coefficients(model: MultinomialLogit) -> dict[str, float | None]:
+    names_raw = getattr(model, "coeff_names", None)
+    names = [] if names_raw is None else list(names_raw)
+    raw = getattr(model, "coeff_est", None)
+    if raw is None:
+        return {}
+    try:
+        values = np.asarray(raw, dtype=float).ravel().tolist()
+    except (TypeError, ValueError):
+        return {}
+    coefficients: dict[str, float | None] = {}
+    for index, value in enumerate(values):
+        name = str(names[index]) if index < len(names) else f"param_{index}"
+        coefficients[name] = _finite_number(value)
+    return coefficients
+
+
+def _model_diagnostics(model: MultinomialLogit) -> dict[str, Any]:
+    return {
+        "converged": bool(getattr(model, "converged", False)),
+        "loglik": _finite_number(getattr(model, "loglik", None)),
+        "aic": _finite_number(getattr(model, "aic", None)),
+        "bic": _finite_number(getattr(model, "bic", None)),
+    }
+
+
+def _build_run_artifact(result: "ExperimentResult") -> dict[str, Any]:
+    config = result.config
+    holdout = None
+    if result.model is not None:
+        holdout = {
+            "validation_loglik": _finite_number(result.validation_loglik),
+            "validation_log_loss": _finite_number(result.validation_log_loss),
+            "coefficients": _model_coefficients(result.model),
+            "diagnostics": _model_diagnostics(result.model),
+        }
+    folds = []
+    for fold in result.folds:
+        folds.append({
+            "fold": fold.fold,
+            "validation_loglik": _finite_number(fold.validation_loglik),
+            "validation_log_loss": _finite_number(fold.validation_log_loss),
+            "coefficients": _model_coefficients(fold.model),
+            "diagnostics": _model_diagnostics(fold.model),
+        })
+    mean_validation_log_loss = (
+        _finite_number(result.validation_log_loss) if result.folds else None
+    )
+    return {
+        "schema_version": 1,
+        "kind": "experiment_run",
+        "name": config.name,
+        "status": result.status,
+        "validation_method": config.validation_method,
+        "estimation_objective": config.estimation_objective,
+        "selection_objective": config.selection_objective,
+        "selection_score": _finite_number(result.selection_score),
+        "selection_direction": result.selection_direction,
+        "holdout": holdout,
+        "folds": folds,
+        "mean_validation_loglik": _finite_number(result.mean_validation_loglik),
+        "mean_validation_log_loss": mean_validation_log_loss,
+    }
+
+
+def _write_artifact(artifact: dict[str, Any], path: str | Path) -> None:
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(
+        json.dumps(artifact, indent=2, sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _finalize_run(
+    result: "ExperimentResult",
+    artifact_path: Path | None,
+    manifest_path: str | Path | None,
+) -> "ExperimentResult":
+    artifacts = None
+    if artifact_path is not None:
+        _write_artifact(_build_run_artifact(result), artifact_path)
+        artifacts = {"run": str(artifact_path)}
+    manifest = build_run_manifest(result.config, artifacts)
+    if manifest_path is not None:
+        _write_manifest(manifest, manifest_path)
+    return replace(result, manifest=manifest)
 
 
 def _validated_groups(data: pd.DataFrame, config: ExperimentConfig):
@@ -482,6 +613,9 @@ class Experiment:
     ) -> ExperimentResult:
         config = self.config
         config.validate_preflight(manifest_path)
+        artifact_path = _run_artifact_path(config) if config.save_model else None
+        if artifact_path is not None:
+            _validate_artifact_destination(artifact_path, manifest_path)
         frame = self.data if data is None else data
         if not isinstance(frame, pd.DataFrame):
             raise TypeError("data must be a pandas DataFrame")
@@ -505,9 +639,6 @@ class Experiment:
                     validation_loglik=validation_loglik,
                     validation_log_loss=validation_log_loss,
                 ))
-            manifest = build_run_manifest(config)
-            if manifest_path is not None:
-                _write_manifest(manifest, manifest_path)
             fold_tuple = tuple(folds)
             mean_validation_loglik = float(np.mean(
                 [fold.validation_loglik for fold in fold_tuple]
@@ -521,17 +652,21 @@ class Experiment:
                 mean_validation_log_loss,
                 [fold.model for fold in fold_tuple],
             )
-            return ExperimentResult(
-                config=config,
-                model=None,
-                split=None,
-                manifest=manifest,
-                folds=fold_tuple,
-                mean_validation_loglik=mean_validation_loglik,
-                validation_log_loss=mean_validation_log_loss,
-                selection_score=selection_score,
-                selection_direction=config.selection_direction,
-                status=status,
+            return _finalize_run(
+                ExperimentResult(
+                    config=config,
+                    model=None,
+                    split=None,
+                    manifest={},
+                    folds=fold_tuple,
+                    mean_validation_loglik=mean_validation_loglik,
+                    validation_log_loss=mean_validation_log_loss,
+                    selection_score=selection_score,
+                    selection_direction=config.selection_direction,
+                    status=status,
+                ),
+                artifact_path,
+                manifest_path,
             )
         if config.validation_method == "temporal_holdout":
             split = temporal_holdout_split(frame, config)
@@ -540,22 +675,23 @@ class Experiment:
         model, validation_loglik, validation_log_loss = _fit_and_score(
             config, split, X_all, y_all, alts_all, ids_all, avail_all,
         )
-        manifest = build_run_manifest(config)
-        if manifest_path is not None:
-            _write_manifest(manifest, manifest_path)
         selection_score, status = _selection_score(
             config, validation_loglik, validation_log_loss, [model],
         )
-        return ExperimentResult(
-            config=config,
-            model=model,
-            split=split,
-            manifest=manifest,
-            validation_loglik=validation_loglik,
-            validation_log_loss=validation_log_loss,
-            selection_score=selection_score,
-            selection_direction=config.selection_direction,
-            status=status,
+        return _finalize_run(
+            ExperimentResult(
+                config=config,
+                model=model,
+                split=split,
+                manifest={},
+                validation_loglik=validation_loglik,
+                validation_log_loss=validation_log_loss,
+                selection_score=selection_score,
+                selection_direction=config.selection_direction,
+                status=status,
+            ),
+            artifact_path,
+            manifest_path,
         )
 
     def search_candidates(
