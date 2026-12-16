@@ -17,6 +17,7 @@ from SearchLibrium.experiment import (
     temporal_holdout_split,
 )
 from SearchLibrium.experiment_config import (
+    CONFIG_SCHEMA_VERSION,
     EXECUTION_CAPABILITIES,
     ExperimentConfig,
     supported_validation_methods,
@@ -38,6 +39,111 @@ def test_defaults_and_round_trip(tmp_path):
     assert ExperimentConfig.from_json(path) == config
     assert json.loads(path.read_text())["test_fraction"] == 0.2
     assert config.utility_variables == ("x1", "x2")
+
+
+def test_config_schema_version_defaults_and_round_trips(tmp_path):
+    assert CONFIG_SCHEMA_VERSION == 1
+    config = ExperimentConfig(name="schema_defaults")
+    assert config.schema_version == CONFIG_SCHEMA_VERSION
+    assert ExperimentConfig.from_dict(
+        {"name": "legacy"}
+    ).schema_version == CONFIG_SCHEMA_VERSION
+    assert ExperimentConfig.from_dict(
+        {"name": "explicit", "schema_version": CONFIG_SCHEMA_VERSION}
+    ) == ExperimentConfig(name="explicit")
+
+    legacy_yaml = tmp_path / "legacy.yaml"
+    legacy_yaml.write_text("name: legacy_yaml\n", encoding="utf-8")
+    assert ExperimentConfig.from_yaml(
+        legacy_yaml
+    ).schema_version == CONFIG_SCHEMA_VERSION
+
+    path = tmp_path / "config.json"
+    config.to_json(path)
+    assert ExperimentConfig.from_json(path) == config
+    assert json.loads(
+        path.read_text(encoding="utf-8")
+    )["schema_version"] == CONFIG_SCHEMA_VERSION
+
+
+@pytest.mark.parametrize("version", [0, -1, True, "1", 1.5, None])
+def test_invalid_config_schema_versions_rejected(version):
+    with pytest.raises(ValueError, match="schema_version"):
+        ExperimentConfig.from_dict({"name": "bad", "schema_version": version})
+    with pytest.raises(ValueError, match="schema_version"):
+        ExperimentConfig(name="bad", schema_version=version)
+
+
+def test_future_config_schema_version_rejected():
+    future = CONFIG_SCHEMA_VERSION + 1
+    with pytest.raises(ValueError, match="unsupported config schema_version"):
+        ExperimentConfig.from_dict({"name": "future", "schema_version": future})
+    with pytest.raises(ValueError, match="unsupported config schema_version"):
+        ExperimentConfig(name="future", schema_version=future)
+
+
+def test_canonical_serialization_is_stable_across_input_order(tmp_path):
+    values_a = {
+        "name": "canonical",
+        "utility_variables": ["x1", "x2"],
+        "optimizer": "bfgs",
+        "optimizer_options": {"gtol": 1e-5, "maxiter": 250, "ftol": 1e-7},
+    }
+    values_b = {
+        "optimizer_options": {"ftol": 1e-7, "maxiter": 250, "gtol": 1e-5},
+        "optimizer": "bfgs",
+        "utility_variables": ["x1", "x2"],
+        "name": "canonical",
+    }
+    first = ExperimentConfig.from_dict(values_a)
+    second = ExperimentConfig.from_dict(values_b)
+    assert first == second
+    payload = first.to_dict()
+    assert list(payload) == sorted(payload)
+    assert payload["schema_version"] == CONFIG_SCHEMA_VERSION
+    assert payload["utility_variables"] == ["x1", "x2"]
+    assert list(payload["optimizer_options"]) == ["ftol", "gtol", "maxiter"]
+    json.dumps(payload, allow_nan=False)
+    assert ExperimentConfig.from_dict(payload) == first
+
+    first_path = tmp_path / "first.json"
+    second_path = tmp_path / "second.json"
+    first.to_json(first_path)
+    second.to_json(second_path)
+    first_text = first_path.read_text(encoding="utf-8")
+    assert first_text == second_path.read_text(encoding="utf-8")
+    assert first_text.endswith("\n")
+    assert json.loads(first_text) == payload
+
+    yaml_a = tmp_path / "a.yaml"
+    yaml_b = tmp_path / "b.yaml"
+    yaml_a.write_text(
+        "schema_version: 1\n"
+        "name: canonical\n"
+        "utility_variables: [x1, x2]\n"
+        "optimizer: bfgs\n"
+        "optimizer_options:\n"
+        "  gtol: 1.0e-5\n"
+        "  maxiter: 250\n"
+        "  ftol: 1.0e-7\n",
+        encoding="utf-8",
+    )
+    yaml_b.write_text(
+        "optimizer_options:\n"
+        "  maxiter: 250\n"
+        "  ftol: 1.0e-7\n"
+        "  gtol: 1.0e-5\n"
+        "optimizer: bfgs\n"
+        "utility_variables: [x1, x2]\n"
+        "name: canonical\n",
+        encoding="utf-8",
+    )
+    yaml_first = ExperimentConfig.from_yaml(yaml_a)
+    yaml_second = ExperimentConfig.from_yaml(yaml_b)
+    assert yaml_first == yaml_second == first
+    yaml_json = tmp_path / "yaml.json"
+    yaml_second.to_json(yaml_json)
+    assert yaml_json.read_text(encoding="utf-8") == first_text
 
 
 def test_yaml_round_trip(tmp_path):
@@ -343,6 +449,20 @@ def test_experiment_run_validates_data_contract():
     missing_column = frame.drop(columns=["x2"])
     with pytest.raises(ValueError, match="missing required column"):
         Experiment(_run_config(), missing_column).run()
+
+
+def test_schema_version_appears_in_manifest_and_artifact(tmp_path):
+    frame = _synthetic_choice_frame()
+    config = _run_config(output_dir=str(tmp_path / "out"))
+    manifest_path = tmp_path / "manifest.json"
+    result = Experiment(config, frame).run(manifest_path=manifest_path)
+    assert result.manifest["config"]["schema_version"] == CONFIG_SCHEMA_VERSION
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["config"]["schema_version"] == CONFIG_SCHEMA_VERSION
+    artifact = json.loads(
+        Path(result.manifest["artifacts"]["run"]).read_text(encoding="utf-8")
+    )
+    assert artifact["config_schema_version"] == CONFIG_SCHEMA_VERSION
 
 
 def test_run_manifest_records_config_and_package_versions(
@@ -962,8 +1082,9 @@ def test_new_public_helpers_are_exported():
     import SearchLibrium
 
     for name in (
-        "EXECUTION_CAPABILITIES", "supported_validation_methods",
-        "CandidateResult", "CandidateSearchResult",
+        "CONFIG_SCHEMA_VERSION", "EXECUTION_CAPABILITIES",
+        "supported_validation_methods", "CandidateResult",
+        "CandidateSearchResult",
     ):
         assert name in SearchLibrium.__all__
         assert getattr(SearchLibrium, name) is not None

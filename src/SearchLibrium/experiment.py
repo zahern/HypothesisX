@@ -151,7 +151,6 @@ def build_run_manifest(
     if artifacts is not None and not isinstance(artifacts, Mapping):
         raise TypeError("artifacts must be a mapping when provided")
     config_payload = config.to_dict()
-    config_payload["utility_variables"] = list(config.utility_variables)
     return {
         "config": config_payload,
         "artifacts": dict(artifacts) if artifacts else {},
@@ -166,7 +165,9 @@ def _write_manifest(manifest: dict[str, Any], path: str | Path) -> None:
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        json.dumps(
+            manifest, indent=2, sort_keys=True, allow_nan=False,
+        ) + "\n",
         encoding="utf-8",
     )
 
@@ -256,6 +257,7 @@ def _build_run_artifact(result: "ExperimentResult") -> dict[str, Any]:
     )
     return {
         "schema_version": 1,
+        "config_schema_version": config.schema_version,
         "kind": "experiment_run",
         "name": config.name,
         "status": result.status,

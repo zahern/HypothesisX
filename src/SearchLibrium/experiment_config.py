@@ -27,6 +27,7 @@ SELECTION_DIRECTIONS = {
 VALIDATION_METHODS = frozenset({"grouped_holdout", "grouped_cv", "temporal_holdout"})
 OPTIMIZERS = frozenset({"slsqp", "bfgs", "l-bfgs-b"})
 OPTIMIZER_OPTIONS = frozenset({"maxiter", "ftol", "gtol"})
+CONFIG_SCHEMA_VERSION = 1
 
 # Only combinations that have a tested execution adapter belong here. A model
 # family or backend being present in the schema does not make it runnable.
@@ -137,10 +138,22 @@ class ExperimentConfig:
     save_search_history: bool = True
     validation_folds: int = 5
     time_column: str | None = None
+    schema_version: int = CONFIG_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("name must be nonempty")
+        if (
+            isinstance(self.schema_version, bool)
+            or not isinstance(self.schema_version, int)
+            or self.schema_version < 1
+        ):
+            raise ValueError("schema_version must be a positive integer")
+        if self.schema_version != CONFIG_SCHEMA_VERSION:
+            raise ValueError(
+                f"unsupported config schema_version: {self.schema_version}; "
+                f"current version is {CONFIG_SCHEMA_VERSION}"
+            )
         if self.model_family not in MODEL_FAMILIES:
             raise ValueError(f"unknown model_family: {self.model_family}")
         if self.backend not in BACKENDS:
@@ -201,11 +214,22 @@ class ExperimentConfig:
     def from_dict(cls, values: dict[str, Any]) -> "ExperimentConfig":
         if not isinstance(values, dict):
             raise ValueError("configuration must be a mapping")
+        payload = dict(values)
+        if "schema_version" not in payload:
+            payload["schema_version"] = CONFIG_SCHEMA_VERSION
+        version = payload["schema_version"]
+        if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+            raise ValueError("schema_version must be a positive integer")
+        if version > CONFIG_SCHEMA_VERSION:
+            raise ValueError(
+                f"unsupported config schema_version: {version}; "
+                f"current version is {CONFIG_SCHEMA_VERSION}"
+            )
         allowed = set(cls.__dataclass_fields__)
-        unknown = set(values) - allowed
+        unknown = set(payload) - allowed
         if unknown:
             raise ValueError(f"unknown configuration fields: {sorted(unknown)}")
-        return cls(**values)
+        return cls(**payload)
 
     @classmethod
     def from_json(cls, path: str | Path) -> "ExperimentConfig":
@@ -221,12 +245,25 @@ class ExperimentConfig:
         return cls.from_dict(values)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        """Return a canonical, JSON-safe mapping for this configuration."""
+        payload = asdict(self)
+        payload["utility_variables"] = list(self.utility_variables)
+        payload["optimizer_options"] = {
+            key: payload["optimizer_options"][key]
+            for key in sorted(payload["optimizer_options"])
+        }
+        return {key: payload[key] for key in sorted(payload)}
 
     def to_json(self, path: str | Path) -> None:
+        """Write canonical JSON with deterministic key order and formatting."""
         destination = Path(path)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        destination.write_text(
+            json.dumps(
+                self.to_dict(), indent=2, sort_keys=True, allow_nan=False,
+            ) + "\n",
+            encoding="utf-8",
+        )
 
     @property
     def selection_direction(self) -> str:
