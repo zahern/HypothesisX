@@ -1466,3 +1466,189 @@ def test_latent_class_mixed_logit_recovers_class_coefficients():
         betas[best], LATENT_CLASS_TRUE_BETA, atol=0.30)
     shares = np.asarray(model.class_probs, dtype=float)
     np.testing.assert_allclose(shares[best], true_share, atol=0.10)
+
+
+# ---------------------------------------------------------------------------
+# BETA models: JAX likelihood gradients
+# ---------------------------------------------------------------------------
+
+def test_binary_probit_jax_gradient_matches_finite_differences(jax_x64):
+    jax, jnp = jax_x64
+    from SearchLibrium.selection_models import BinaryProbit
+
+    rng = np.random.default_rng(31)
+    X = rng.normal(size=(60, 2))
+    y = (rng.random(60) < 0.5).astype(float)
+    model = BinaryProbit(_jax=True)
+    model.setup(X, y)
+    X_design = jnp.asarray(model._X_design)
+    y_jax = jnp.asarray(model.y)
+    theta = np.array([0.2, -0.4, 0.3])
+
+    def f(params):
+        return model._negloglik_jax(params, X_design, y_jax)
+
+    value, grad = jax.value_and_grad(f)(jnp.asarray(theta))
+    assert np.isfinite(float(value))
+    grad = np.asarray(grad, dtype=float)
+    assert np.all(np.isfinite(grad))
+    eps = 1e-6
+    numeric = np.empty_like(grad)
+    for i in range(grad.size):
+        step = np.zeros_like(theta)
+        step[i] = eps
+        numeric[i] = (float(f(jnp.asarray(theta + step)))
+                      - float(f(jnp.asarray(theta - step)))) / (2.0 * eps)
+    np.testing.assert_allclose(grad, numeric, rtol=1e-5, atol=1e-5)
+
+
+def test_nested_logit_jax_gradient_matches_finite_differences(jax_x64):
+    jax, jnp = jax_x64
+    pytest.importorskip("jaxopt")
+    from SearchLibrium.multinomial_nested import NestedLogit
+
+    rng = np.random.default_rng(4)
+    n, j, k = 24, 4, 2
+    X3 = rng.normal(size=(n, j, k))
+    y3 = np.zeros((n, j))
+    y3[np.arange(n), rng.integers(0, j, n)] = 1.0
+    model = NestedLogit(_jax=True)
+    model.setup(
+        X=X3.reshape(-1, k), y=y3.ravel(), varnames=["x1", "x2"],
+        alts=np.tile([0, 1, 2, 3], n), ids=np.repeat(np.arange(n), j),
+        isvars=[], nests={"g1": [0, 1], "g2": [2, 3]},
+    )
+    assert model._jax
+    theta = np.array([0.25, -0.35, 0.4, -0.1])
+    X_jax = jnp.asarray(model.X)
+    y_jax = jnp.asarray(model.y)
+
+    def f(betas):
+        return model.loglik_fn(betas, X_jax, y_jax, None, None)
+
+    value, grad = jax.value_and_grad(f)(jnp.asarray(theta))
+    assert np.isfinite(float(value))
+    grad = np.asarray(grad, dtype=float)
+    assert np.all(np.isfinite(grad))
+    assert np.all(np.abs(grad) > 1e-8)
+    eps = 1e-6
+    numeric = np.empty_like(grad)
+    for i in range(grad.size):
+        step = np.zeros_like(theta)
+        step[i] = eps
+        numeric[i] = (float(f(jnp.asarray(theta + step)))
+                      - float(f(jnp.asarray(theta - step)))) / (2.0 * eps)
+    np.testing.assert_allclose(grad, numeric, rtol=1e-5, atol=1e-5)
+
+
+def _latent_class_jax_fixture(with_membership):
+    rng = np.random.default_rng(2)
+    n, j, k = 40, 3, 2
+    X = rng.normal(size=(n * j, k + 1))
+    z = rng.normal(size=n)
+    X[:, 2] = np.repeat(z, j)
+    chosen = rng.integers(0, j, size=n)
+    y = np.zeros((n, j))
+    y[np.arange(n), chosen] = 1.0
+    ids = np.repeat(np.arange(n), j)
+    alts = np.tile(np.arange(j), n)
+    model = LatentClassMixedLogit(
+        n_classes=2, maxiter=2, _jax=True, engine="jax",
+        l1_penalty=0.0, l2_penalty=0.0, membership_intercept=True)
+    kwargs = {}
+    if with_membership:
+        kwargs = dict(membership_vars=["z"])
+    model.setup(
+        X=X, y=y.ravel(), varnames=["x1", "x2", "z"], ids=ids, alts=alts,
+        class_params_spec=[["x1", "x2"], ["x1", "x2"]], **kwargs)
+    return model, rng
+
+
+@pytest.mark.parametrize("with_membership", [False, True])
+def test_latent_class_jax_full_objective_gradient_matches_finite_differences(
+        jax_x64, with_membership):
+    jax, jnp = jax_x64
+    model, _ = _latent_class_jax_fixture(with_membership)
+    objective, grad_fn = model._build_jax_full_objective()
+    npar = ((model.n_classes - 1)
+            + model.n_classes * int(model._Ks[0])
+            + ((model.n_classes - 1) * model.K_membership
+               if with_membership else 0))
+    theta = np.linspace(0.1, 0.6, npar)
+    value, grad = grad_fn(jnp.asarray(theta))
+    assert np.isfinite(float(value))
+    grad = np.asarray(grad, dtype=float)
+    assert np.all(np.isfinite(grad))
+    eps = 1e-6
+    numeric = np.empty_like(grad)
+    for i in range(grad.size):
+        step = np.zeros_like(theta)
+        step[i] = eps
+        numeric[i] = (float(objective(jnp.asarray(theta + step)))
+                      - float(objective(jnp.asarray(theta - step)))) / (2.0 * eps)
+    np.testing.assert_allclose(grad, numeric, rtol=1e-4, atol=1e-4)
+
+
+def test_latent_class_jax_weighted_objective_gradient_matches_finite_differences(
+        jax_x64):
+    jax, jnp = jax_x64
+    model, rng = _latent_class_jax_fixture(with_membership=True)
+    X_c = model.X[:, :, model._class_specs[0]]
+    objective = model._build_jax_weighted_objective(X_c=X_c, class_idx=0)
+    weights = jnp.asarray(rng.random(model.N))
+    theta = np.array([0.3, -0.4])
+
+    def f(beta):
+        return objective(beta, weights)
+
+    value, grad = jax.value_and_grad(f)(jnp.asarray(theta))
+    assert np.isfinite(float(value))
+    grad = np.asarray(grad, dtype=float)
+    assert np.all(np.isfinite(grad))
+    eps = 1e-6
+    numeric = np.empty_like(grad)
+    for i in range(grad.size):
+        step = np.zeros_like(theta)
+        step[i] = eps
+        numeric[i] = (float(f(jnp.asarray(theta + step)))
+                      - float(f(jnp.asarray(theta - step)))) / (2.0 * eps)
+    np.testing.assert_allclose(grad, numeric, rtol=1e-4, atol=1e-4)
+
+
+def test_mdcev_jax_gradient_matches_finite_differences(monkeypatch, jax_x64):
+    import SearchLibrium.mdcev as mdcev_module
+    from SearchLibrium import MDCEVModel
+
+    captured = {}
+
+    class _Result:
+        success = True
+        message = "captured"
+
+        def __init__(self, x):
+            self.x = np.asarray(x, dtype=float)
+
+    def fake_minimize(fun, x0, **kwargs):
+        captured["fun"] = fun
+        captured["x0"] = np.asarray(x0, dtype=float).copy()
+        return _Result(x0)
+
+    monkeypatch.setattr(mdcev_module, "minimize", fake_minimize)
+    rng = np.random.default_rng(23)
+    allocations = rng.uniform(1.0, 5.0, size=(12, 3))
+    model = MDCEVModel(outside_good=None)
+    model.fit_mle(allocations, maxiter=1, l2_penalty=0.0)
+
+    fun = captured["fun"]
+    theta = captured["x0"]
+    value, grad = fun(theta)
+    assert np.isfinite(value)
+    grad = np.asarray(grad, dtype=float)
+    assert np.all(np.isfinite(grad))
+    eps = 1e-5
+    numeric = np.empty_like(grad)
+    for i in range(grad.size):
+        step = np.zeros_like(theta)
+        step[i] = eps
+        numeric[i] = (fun(theta + step)[0] - fun(theta - step)[0]) / (2.0 * eps)
+    np.testing.assert_allclose(grad, numeric, rtol=1e-4, atol=1e-4)

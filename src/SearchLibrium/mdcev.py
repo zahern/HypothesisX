@@ -95,7 +95,21 @@ if _JAX_AVAILABLE:
 
         (_, hi_f), _ = jax.lax.scan(_bisect_step, (_tol, hi), None, length=80)
 
+        # One smooth Newton polish on the budget equation. The bisection
+        # decisions are comparisons, so differentiating through the scan
+        # treats the chosen branches as constants and produces the wrong
+        # derivative. This step uses the bisection root as a warm start and
+        # restores the implicit derivative of the allocation root.
         power = 1.0 / jnp.clip(1.0 - alpha, _tol, None)
+        z = jnp.power(weights / jnp.maximum(hi_f, _tol), power)
+        raw = z - gamma
+        active = raw > 0.0
+        f = jnp.maximum(raw, 0.0).sum() - budget
+        d_raw = -power * z / jnp.maximum(hi_f, _tol)
+        d_sum = jnp.where(active, d_raw, 0.0).sum()
+        safe_d_sum = jnp.where(jnp.abs(d_sum) > _tol, d_sum, 1.0)
+        hi_f = hi_f - jnp.where(jnp.abs(d_sum) > _tol, f / safe_d_sum, 0.0)
+
         raw = jnp.power(weights / jnp.maximum(hi_f, _tol), power) - gamma
         allocation = jnp.maximum(raw, 0.0)
         total = allocation.sum()
