@@ -13,8 +13,6 @@ from typing import Any
 import json
 import math
 
-import yaml
-
 
 MODEL_FAMILIES = frozenset({"mnl", "nested_logit", "mixed_logit", "rrm", "hybrid_choice", "sd_hybrid"})
 BACKENDS = frozenset({"numpy", "jax", "numba", "larch"})
@@ -238,6 +236,13 @@ class ExperimentConfig:
     @classmethod
     def from_yaml(cls, path: str | Path) -> "ExperimentConfig":
         """Load configuration from YAML without constructing Python objects."""
+        try:
+            import yaml
+        except ImportError as exc:
+            raise ImportError(
+                "PyYAML is required to load YAML configurations; "
+                "install it with 'pip install pyyaml'."
+            ) from exc
         try:
             values = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
         except (yaml.YAMLError, UnicodeDecodeError) as exc:
