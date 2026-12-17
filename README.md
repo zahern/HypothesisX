@@ -718,6 +718,16 @@ python -m SearchLibrium --test_search       # MNL/MXL search demo on travel_mode
 python -m SearchLibrium --test_search_nest  # nested-logit search demo
 ```
 
+Run a validated experiment from a JSON or YAML configuration and a CSV data file:
+
+```bash
+searchlibrium run config.yaml --data data.csv --manifest manifest.json
+```
+
+The command writes the run manifest and artifact records. It exits with a
+nonzero status if the configuration is invalid or the run fails. YAML configs
+need the optional `pyyaml` package.
+
 ---
 
 ## Differential Evolution warm start
