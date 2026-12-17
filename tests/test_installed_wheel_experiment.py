@@ -234,7 +234,13 @@ def test_installed_wheel_runs_yaml_mnl_and_writes_manifest(tmp_path):
     wheel_command.append(str(build_source))
     _run_command(wheel_command, cwd=tmp_path, env=build_env)
 
-    wheels = list(dist_dir.glob("SearchLibrium-*.whl"))
+    # Setuptools normalizes the distribution name to lowercase in wheel
+    # filenames, so match the name without depending on case.
+    wheels = [
+        path
+        for path in dist_dir.glob("*.whl")
+        if path.name.lower().startswith("searchlibrium-")
+    ]
     assert len(wheels) == 1, wheels
 
     site_dir = tmp_path / "site"
