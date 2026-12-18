@@ -18,10 +18,9 @@ Individual characteristics Z_ir are constant within a choice set, so they enter
 only through interactions with destination-varying terms. This module enforces
 that rule, the interaction hierarchy and within-choice-set identification.
 
-Status: template. The reference likelihoods here are independent NumPy/SciPy
-implementations used for validation. Wiring into the production
-MultinomialLogit/MixedLogit estimators and the search registry is tracked in
-the linked issue and is not complete.
+Status: reference implementation. Both model forms fit wide ``(N, J)``
+designs and are used to validate the production estimators. Wiring into the
+experiment capability table and production estimators is tracked in #57.
 """
 from __future__ import annotations
 
@@ -114,6 +113,8 @@ class BIACDCSpec:
                 raise ValueError(
                     f"interaction {z}x{t} requires main effect {t!r} in the model"
                 )
+        if not self.coef_names:
+            raise ValueError("specification must include at least one term")
         unknown = set(self.random) - set(self.coef_names)
         if unknown:
             raise ValueError(f"random coefficients not in model: {sorted(unknown)}")

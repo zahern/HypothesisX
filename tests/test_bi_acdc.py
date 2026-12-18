@@ -31,6 +31,16 @@ def test_individual_only_term_rejected():
         BIACDCSpec(landuse=("retail",), interactions=(("income", "income"),))
 
 
+def test_empty_spec_rejected():
+    with pytest.raises(ValueError, match="at least one term"):
+        BIACDCSpec(include_distance=False)
+
+
+def test_public_package_exports_models():
+    from SearchLibrium import BIACDCConditionalLogit as Exported
+    assert Exported is BIACDCConditionalLogit
+
+
 def test_hierarchy_enforced():
     with pytest.raises(ValueError, match="requires main effect"):
         BIACDCSpec(landuse=("retail",), interactions=(("income", "recreation"),))
