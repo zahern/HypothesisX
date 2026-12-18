@@ -670,12 +670,59 @@ def test_mxl_correlated_panel_recovers_covariance():
     assert recovered_correlation == pytest.approx(correlation, abs=0.2)
 
 
-def test_mxl_correlated_panel_gradient_matches_finite_difference(synthetic):
+def test_mxl_sign_constrained_spec_validation():
+    for distribution in ("nln", "tn"):
+        spec = BIACDCSpec(
+            landuse=("retail",), random={"retail": distribution},
+        )
+        assert spec.model_name == "BI-ACDC-MXL"
+    with pytest.raises(ValueError, match="unsupported distributions"):
+        BIACDCSpec(landuse=("retail",), random={"retail": "half"})
+
+
+@pytest.mark.parametrize("distribution", ["nln", "tn"])
+def test_mxl_sign_constrained_draws_follow_distribution(synthetic, distribution):
     data, spec, beta, y = synthetic
     mspec = BIACDCSpec(
         landuse=spec.landuse, acdc=spec.acdc,
         interactions=spec.interactions,
-        random={"ln_dist": "n", "retail": "ln"},
+        random={"ln_dist": "n", "retail": distribution},
+    )
+    model = BIACDCMixedLogit(mspec, n_draws=8, seed=3)
+    model._setup(data, y, None, "distance")
+    model.eps = model._draws(len(y))
+    theta = np.r_[beta, np.log(0.3), np.log(0.2)]
+    betas = model._betas(theta)
+    retail_index = mspec.coef_names.index("retail")
+    latent = beta[retail_index] + model.eps[:, :, 1] * 0.2
+    expected = (
+        -np.exp(latent) if distribution == "nln" else np.abs(latent)
+    )
+    np.testing.assert_allclose(
+        betas[:, :, retail_index], expected, rtol=1e-12, atol=1e-12,
+    )
+    if distribution == "nln":
+        assert np.all(betas[:, :, retail_index] < 0.0)
+    else:
+        assert np.all(betas[:, :, retail_index] >= 0.0)
+
+
+@pytest.mark.parametrize(
+    "random",
+    [
+        {"ln_dist": "n", "retail": "ln"},
+        {"ln_dist": "nln", "retail": "tn"},
+    ],
+    ids=["normal-lognormal", "sign-constrained"],
+)
+def test_mxl_correlated_panel_gradient_matches_finite_difference(
+    synthetic, random,
+):
+    data, spec, beta, y = synthetic
+    mspec = BIACDCSpec(
+        landuse=spec.landuse, acdc=spec.acdc,
+        interactions=spec.interactions,
+        random=random,
     )
     model = BIACDCMixedLogit(mspec, n_draws=6, correlated=True)
     model._setup(data, y, None, "distance")
@@ -684,7 +731,9 @@ def test_mxl_correlated_panel_gradient_matches_finite_difference(synthetic):
     model.n_panels = int(panels.max()) + 1
     model.eps_index = panels
     model.eps = model._draws(model.n_panels)
-    theta = np.r_[beta, np.log(0.3), np.log(0.2), 0.1]
+    means = beta.copy()
+    means[mspec.coef_names.index("retail")] = 2.0
+    theta = np.r_[means, np.log(0.3), np.log(0.2), 0.1]
     step = 1e-6
     analytic = model.gradient(theta)
     finite = np.array([
@@ -727,6 +776,73 @@ def test_bi_acdc_mxl_extension_config_validation():
             random_coefficients={"ln_dist": "n"},
             correlated_random_coefficients=1,
         )
+
+
+def _bi_acdc_sign_frame(n_groups=60, cases_per_group=3, seed=23):
+    rng = np.random.default_rng(seed)
+    site_ids = np.array([10, 20, 30, 40])
+    retail_values = np.array([0.0, 0.5, 1.0, 1.5])
+    rows = []
+    for group in range(n_groups):
+        z1, z2 = rng.standard_normal(2)
+        beta_dist = -np.exp(-1.0 + 0.5 * z1)
+        beta_retail = abs(0.8 + 0.4 * z2)
+        for case in range(cases_per_group):
+            choice_id = group * cases_per_group + case
+            distance = rng.uniform(0.3, 5.0, len(site_ids))
+            utility = (
+                beta_dist * np.log(distance)
+                + beta_retail * retail_values
+                + rng.gumbel(size=len(site_ids))
+            )
+            chosen = site_ids[int(np.argmax(utility))]
+            for pos, site in enumerate(site_ids):
+                rows.append({
+                    "respondent_id": group,
+                    "choice_id": choice_id,
+                    "alt": int(site),
+                    "choice": int(site == chosen),
+                    "distance": float(distance[pos]),
+                    "retail": float(retail_values[pos]),
+                })
+    return pd.DataFrame(rows)
+
+
+def test_bi_acdc_mxl_sign_constrained_runs_through_experiment(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.chdir(tmp_path)
+    frame = _bi_acdc_sign_frame()
+    config = ExperimentConfig(
+        name="bi_mxl_sign", model_family="bi_acdc_mxl",
+        choice_id_column="choice_id",
+        landuse_variables=("retail",),
+        random_coefficients={"ln_dist": "nln", "retail": "tn"},
+        random_draws=20,
+        optimizer="l-bfgs-b", optimizer_options={"maxiter": 500},
+        validation_method="grouped_holdout",
+        validation_fraction=0.2, test_fraction=0.2,
+        random_seed=7, output_dir="results", save_model=True,
+    )
+    result = Experiment(config, frame).run(manifest_path="manifest.json")
+    assert result.status == "success"
+    assert result.model is not None
+    assert set(result.model.coeff_names) == {
+        "ln_dist", "retail", "sd_ln_dist", "sd_retail",
+    }
+    assert result.model.result_["coef"]["sd_ln_dist"] > 0.0
+    assert result.model.result_["coef"]["sd_retail"] > 0.0
+    assert np.isfinite(result.validation_loglik)
+    assert np.isfinite(result.validation_log_loss)
+    artifact = json.loads(
+        (tmp_path / "results" / "bi_mxl_sign_run_artifact.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    assert artifact["status"] == "success"
+    assert set(artifact["holdout"]["coefficients"]) == set(
+        result.model.coeff_names
+    )
 
 
 def test_bi_acdc_mxl_panel_correlated_runs_through_experiment(

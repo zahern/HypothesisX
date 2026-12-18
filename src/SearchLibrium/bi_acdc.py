@@ -35,7 +35,7 @@ from scipy.special import logsumexp
 from .spatial.acdc import expanded_acdc2, map_acdc2_to_alternatives
 
 DIST = "ln_dist"
-RANDOM_DISTRIBUTIONS = frozenset({"n", "ln"})
+RANDOM_DISTRIBUTIONS = frozenset({"n", "ln", "nln", "tn"})
 _FIT_METHODS = {
     "bfgs": "BFGS",
     "l-bfgs-b": "L-BFGS-B",
@@ -78,8 +78,8 @@ class BIACDCSpec:
     acdc : land-use categories g with precomputed ``AC_g`` / ``AS_g`` columns.
     interactions : (individual_column, target) pairs. ``target`` is
         ``"ln_dist"``, a land-use name, ``"AC_<g>"`` or ``"AS_<g>"``.
-    random : mapping of coefficient name -> distribution (``"n"`` or
-        ``"ln"``). Empty for BI-ACDC-CL.
+    random : mapping of coefficient name -> distribution (``"n"``,
+        ``"ln"``, ``"nln"`` or ``"tn"``). Empty for BI-ACDC-CL.
     include_distance : include beta_d ln(d_ij).
     """
 
@@ -371,23 +371,47 @@ def _mix_chosen(
     return loglike, panel_weights[panel_index]
 
 
-def _mix_betas(mu, factor, eps, rand_idx, rand_dist):
-    """Expand random coefficients for each case and draw."""
-    n, n_draws = eps.shape[:2]
-    latent = eps @ factor.T
+def _random_transform(value, dist):
+    if dist == "ln":
+        return np.exp(value)
+    if dist == "nln":
+        return -np.exp(value)
+    if dist == "tn":
+        return np.abs(value)
+    return value
+
+
+def _random_slope(value, dist):
+    if dist in ("ln", "nln"):
+        return _random_transform(value, dist)
+    if dist == "tn":
+        return np.sign(value)
+    return np.ones_like(value)
+
+
+def _mix_betas_from_latent(mu, latent, rand_idx, rand_dist):
+    n, n_draws = latent.shape[:2]
     betas = np.broadcast_to(mu, (n, n_draws, len(mu))).copy()
     for position, (coef_index, dist) in enumerate(zip(rand_idx, rand_dist)):
         value = mu[coef_index] + latent[:, :, position]
-        betas[:, :, coef_index] = np.exp(value) if dist == "ln" else value
+        betas[:, :, coef_index] = _random_transform(value, dist)
     return betas
 
 
-class BIACDCMixedLogit(BIACDCConditionalLogit):
-    """BI-ACDC-MXL: normal / lognormal random coefficients.
+def _mix_betas(mu, factor, eps, rand_idx, rand_dist):
+    """Expand random coefficients for each case and draw."""
+    return _mix_betas_from_latent(mu, eps @ factor.T, rand_idx, rand_dist)
 
-    Parameters are ordered [means | log-sd of random ones | below-diagonal
-    Cholesky loadings when ``correlated`` is true]. Lognormal coefficients use
-    mean/sd of the underlying normal on the log scale. With ``correlated=True``
+
+class BIACDCMixedLogit(BIACDCConditionalLogit):
+    """BI-ACDC-MXL: normal, lognormal and sign-constrained coefficients.
+
+    Distributions are normal (``"n"``), lognormal (``"ln"``), negative
+    lognormal (``"nln"``) and folded normal (``"tn"``). Parameters are ordered
+    [means | log-sd of random ones | below-diagonal Cholesky loadings when
+    ``correlated`` is true]. Lognormal coefficients use mean/sd of the
+    underlying normal on the log scale; folded-normal coefficients use the
+    latent normal mean/sd and take the absolute value. With ``correlated=True``
     the random coefficients share a full covariance matrix, reported as the
     Cholesky factor L with covariance L L'. Panel integration shares one draw
     across all cases of a panel when ``fit`` or :func:`fitted_loglik` gets
@@ -460,8 +484,9 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
         theta = np.asarray(theta, float)
         mu, factor = self._factor(theta)
         eps = self._case_eps()
-        betas = _mix_betas(
-            mu, factor, eps, self.rand_idx, self.rand_dist,
+        latent = eps @ factor.T
+        betas = _mix_betas_from_latent(
+            mu, latent, self.rand_idx, self.rand_dist,
         )
         k = self.X.shape[2]
         n = self.X.shape[0]
@@ -483,10 +508,11 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
         for position, (coef_index, dist) in enumerate(
             zip(self.rand_idx, self.rand_dist)
         ):
-            term = weights * score[:, :, coef_index]
-            if dist == "ln":
-                term = term * betas[:, :, coef_index]
-                gradient[coef_index] = term.sum()
+            value = mu[coef_index] + latent[:, :, position]
+            term = weights * score[:, :, coef_index] * _random_slope(
+                value, dist,
+            )
+            gradient[coef_index] = term.sum()
             gradient[k + position] = (
                 term * factor[position, position] * eps[:, :, position]
             ).sum()
