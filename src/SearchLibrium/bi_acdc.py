@@ -48,6 +48,23 @@ _METHOD_OPTION_KEYS = {
 }
 
 
+def _trace_callback(trace, last, loglike):
+    def record(xk):
+        theta = np.asarray(xk, dtype=float)
+        if (
+            last["theta"] is not None
+            and np.array_equal(theta, last["theta"])
+        ):
+            value = last["value"]
+        else:
+            value = loglike(theta)
+        trace.append({
+            "iteration": len(trace),
+            "loglike": float(value),
+        })
+    return record
+
+
 def _resolve_fit_method(method, options):
     """Map a method name to SciPy and reject options that method ignores."""
     key = str(method).strip().lower()
@@ -300,13 +317,26 @@ class BIACDCConditionalLogit:
         self._setup(data, choice, availability, distance)
         method_name, fit_options = _resolve_fit_method(method, options)
         k = self.X.shape[2]
-        res = minimize(lambda b: -self.loglike(b), np.zeros(k) if start is None else start,
-                       jac=lambda b: -self.gradient(b), method=method_name,
-                       options=fit_options)
+        x0 = np.zeros(k) if start is None else np.asarray(start, dtype=float)
+        initial = float(self.loglike(x0))
+        trace = [{"iteration": 0, "loglike": initial}]
+        last = {"theta": x0.copy(), "value": initial}
+
+        def objective(beta):
+            value = -self.loglike(beta)
+            last["theta"] = np.asarray(beta, dtype=float).copy()
+            last["value"] = -value
+            return value
+
+        res = minimize(
+            objective, x0, jac=lambda b: -self.gradient(b),
+            method=method_name, options=fit_options,
+            callback=_trace_callback(trace, last, self.loglike),
+        )
         self.result_ = {
             "model": self.spec.model_name, "coef": dict(zip(self.spec.coef_names, res.x)),
             "loglike": -res.fun, "success": bool(res.success), "n_params": k,
-            "bic": 2 * res.fun + k * np.log(len(self.y)),
+            "bic": 2 * res.fun + k * np.log(len(self.y)), "trace": trace,
         }
         return self
 
@@ -550,12 +580,21 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
                     f"start must have shape ({self.n_params},)"
                 )
             x0 = start_array
+        initial = float(self.loglike(x0))
+        trace = [{"iteration": 0, "loglike": initial}]
+        last = {"theta": x0.copy(), "value": initial}
+
         def objective(theta):
             value, grad = self._evaluate(theta)
+            last["theta"] = np.asarray(theta, dtype=float).copy()
+            last["value"] = value
             return -value, -grad
 
-        res = minimize(objective, x0, jac=True, method=method_name,
-                       options=fit_options)
+        res = minimize(
+            objective, x0, jac=True, method=method_name,
+            options=fit_options,
+            callback=_trace_callback(trace, last, self.loglike),
+        )
         names = list(self.spec.coef_names) + [
             f"sd_{self.spec.coef_names[c]}" for c in self.rand_idx
         ] + [
@@ -571,7 +610,7 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
             "n_params": len(names),
             "bic": 2 * res.fun + len(names) * np.log(n_cases),
             "correlated": self.correlated, "panel": panels is not None,
-            "n_panels": int(self.n_panels),
+            "n_panels": int(self.n_panels), "trace": trace,
         }
         return self
 
@@ -591,6 +630,63 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
         covariance = self.random_covariance()
         sd = np.sqrt(np.diag(covariance))
         return covariance / np.outer(sd, sd)
+
+
+def warm_start_vector(
+    previous_model: BIACDCConditionalLogit,
+    spec: BIACDCSpec,
+    *,
+    correlated: bool = False,
+) -> np.ndarray | None:
+    """Return a raw start vector for ``spec`` from a fitted BI-ACDC model.
+
+    Shared coefficient means are copied by name. Mixed-logit standard
+    deviations are converted back to log-sd parameters, and matching Cholesky
+    loadings are copied. Returns ``None`` when no coefficient name is shared.
+    """
+    if not isinstance(spec, BIACDCSpec):
+        raise TypeError("spec must be a BIACDCSpec")
+    if not isinstance(previous_model, BIACDCConditionalLogit):
+        return None
+    result = getattr(previous_model, "result_", None)
+    if not result or not result.get("success"):
+        return None
+    previous_coef = result.get("coef", {})
+    k = len(spec.coef_names)
+    means = np.zeros(k)
+    shared = False
+    for index, name in enumerate(spec.coef_names):
+        if name not in previous_coef:
+            continue
+        value = float(previous_coef[name])
+        if np.isfinite(value):
+            means[index] = value
+            shared = True
+    if not shared:
+        return None
+    if not spec.random:
+        return means
+    rand_names = list(spec.random)
+    r = len(rand_names)
+    chol_pairs = _chol_pairs(r) if correlated else ()
+    start = np.zeros(k + r + len(chol_pairs))
+    start[:k] = means
+    start[k:k + r] = np.log(0.5)
+    for position, name in enumerate(rand_names):
+        sd = previous_coef.get(f"sd_{name}")
+        if sd is None:
+            continue
+        sd = float(sd)
+        if np.isfinite(sd) and sd > 0:
+            start[k + position] = np.log(sd)
+    offset = k + r
+    for index, (row, col) in enumerate(chol_pairs):
+        value = previous_coef.get(
+            f"chol_{rand_names[row]}_{rand_names[col]}"
+        )
+        if value is not None and np.isfinite(float(value)):
+            start[offset + index] = float(value)
+    return start
 
 
 def _scoring_design(model, data, choice, availability, distance):

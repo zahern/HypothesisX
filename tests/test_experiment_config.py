@@ -1396,6 +1396,42 @@ def test_candidate_search_records_failure_and_never_picks_it():
     assert all_failed.failed == all_failed.candidates
 
 
+def test_candidate_search_saves_comparison_history(tmp_path):
+    frame = _synthetic_choice_frame()
+    first = _run_config(name="first", output_dir=str(tmp_path / "out"))
+    second = _run_config(
+        name="x1_only", utility_variables=("x1",),
+        output_dir=str(tmp_path / "out"),
+    )
+    search = Experiment(first, frame).search_candidates([first, second])
+    assert search.status == "success"
+    assert search.history_path == "out/first_search_history.json"
+    history_path = tmp_path / "out" / "first_search_history.json"
+    assert history_path.is_file()
+    history = json.loads(history_path.read_text(encoding="utf-8"))
+    assert history["kind"] == "candidate_search"
+    assert history["status"] == "success"
+    assert history["selection_objective"] == "validation_loglikelihood"
+    assert history["selection_direction"] == "maximize"
+    assert history["best"]["name"] == search.best.name
+    by_name = {entry["name"]: entry for entry in history["candidates"]}
+    assert by_name["first"]["status"] == "success"
+    assert by_name["first"]["selection_score"] == pytest.approx(
+        search.candidates[0].selection_score
+    )
+    assert by_name["first"]["converged"] is True
+    assert by_name["first"]["trace"] == []
+    assert by_name["x1_only"]["status"] == "success"
+
+    disabled = _run_config(
+        name="disabled", output_dir=str(tmp_path / "disabled"),
+        save_search_history=False, save_model=False,
+    )
+    disabled_search = Experiment(disabled, frame).search_candidates([disabled])
+    assert disabled_search.history_path is None
+    assert not (tmp_path / "disabled").exists()
+
+
 def test_candidate_search_marks_run_without_score_as_failed(monkeypatch):
     frame = _synthetic_choice_frame()
     config = _run_config(name="failed")

@@ -26,9 +26,11 @@ from scipy.special import logsumexp
 from .bi_acdc import (
     BIACDCConditionalLogit,
     BIACDCMixedLogit,
+    BIACDCSpec,
     fitted_loglik,
     prepare_acdc2_fold,
     prepare_acdc2_frame,
+    warm_start_vector,
 )
 from .experiment_config import BI_ACDC_FAMILIES, ExperimentConfig
 from .multinomial_logit import MultinomialLogit
@@ -120,6 +122,7 @@ class CandidateSearchResult:
     selection_direction: str
     candidates: tuple[CandidateResult, ...]
     best: CandidateResult | None
+    history_path: str | None = None
 
     @property
     def status(self) -> str:
@@ -234,12 +237,29 @@ def _model_coefficients(model: MultinomialLogit) -> dict[str, float | None]:
     return coefficients
 
 
+def _model_trace(model) -> list[dict[str, Any]]:
+    result = getattr(model, "result_", None)
+    raw_trace = result.get("trace") if isinstance(result, Mapping) else None
+    if not raw_trace:
+        return []
+    trace = []
+    for entry in raw_trace:
+        if not isinstance(entry, Mapping):
+            continue
+        trace.append({
+            "iteration": entry.get("iteration"),
+            "loglike": _finite_number(entry.get("loglike")),
+        })
+    return trace
+
+
 def _model_diagnostics(model: MultinomialLogit) -> dict[str, Any]:
     return {
         "converged": bool(getattr(model, "converged", False)),
         "loglik": _finite_number(getattr(model, "loglik", None)),
         "aic": _finite_number(getattr(model, "aic", None)),
         "bic": _finite_number(getattr(model, "bic", None)),
+        "trace": _model_trace(model),
     }
 
 
@@ -280,6 +300,81 @@ def _build_run_artifact(result: "ExperimentResult") -> dict[str, Any]:
         "folds": folds,
         "mean_validation_loglik": _finite_number(result.mean_validation_loglik),
         "mean_validation_log_loss": mean_validation_log_loss,
+    }
+
+
+def _candidate_trace(candidate: CandidateResult) -> list[dict[str, Any]]:
+    result = candidate.result
+    if result is None:
+        return []
+    if result.model is not None:
+        return _model_trace(result.model)
+    return [
+        {"fold": fold.fold, "trace": _model_trace(fold.model)}
+        for fold in result.folds
+    ]
+
+
+def _candidate_comparison_entry(candidate: CandidateResult) -> dict[str, Any]:
+    result = candidate.result
+    entry = {
+        "index": candidate.index,
+        "name": candidate.name,
+        "status": candidate.status,
+        "selection_score": _finite_number(candidate.selection_score),
+        "selection_direction": candidate.selection_direction,
+        "error": candidate.error,
+        "validation_loglik": None,
+        "validation_log_loss": None,
+        "converged": False,
+        "bic": None,
+        "trace": _candidate_trace(candidate),
+    }
+    if result is None:
+        return entry
+    entry["validation_loglik"] = _finite_number(result.validation_loglik)
+    entry["validation_log_loss"] = _finite_number(result.validation_log_loss)
+    model = result.model
+    if model is not None:
+        entry["converged"] = bool(getattr(model, "converged", False))
+        entry["bic"] = _finite_number(getattr(model, "bic", None))
+    elif result.folds:
+        entry["converged"] = all(
+            bool(getattr(fold.model, "converged", False))
+            for fold in result.folds
+        )
+        bics = [getattr(fold.model, "bic", None) for fold in result.folds]
+        if bics and all(bic is not None for bic in bics):
+            entry["bic"] = _finite_number(
+                np.mean([float(bic) for bic in bics])
+            )
+    return entry
+
+
+def _search_artifact_path(config: ExperimentConfig) -> Path:
+    filename = f"{_safe_artifact_stem(config.name)}_search_history.json"
+    return (Path(config.output_dir) / filename).resolve(strict=False)
+
+
+def _build_search_artifact(
+    search: CandidateSearchResult,
+) -> dict[str, Any]:
+    best = search.best
+    return {
+        "schema_version": 1,
+        "kind": "candidate_search",
+        "status": search.status,
+        "selection_objective": search.selection_objective,
+        "selection_direction": search.selection_direction,
+        "best": None if best is None else {
+            "index": best.index,
+            "name": best.name,
+            "selection_score": _finite_number(best.selection_score),
+        },
+        "candidates": [
+            _candidate_comparison_entry(candidate)
+            for candidate in search.candidates
+        ],
     }
 
 
@@ -798,6 +893,7 @@ def _fit_and_score_bi_acdc(
     case_column: str,
     site_attributes: pd.DataFrame | None,
     site_distances,
+    warm_start=None,
 ):
     train_frame, validation_frame, spec = _prepare_bi_acdc_fold(
         frame, config, split, site_attributes, site_distances,
@@ -815,6 +911,8 @@ def _fit_and_score_bi_acdc(
     fit_kwargs = _bi_acdc_fit_kwargs(config)
     if config.panel_integration:
         fit_kwargs["panels"] = train_panels
+    if warm_start is not None:
+        fit_kwargs["start"] = warm_start
     model.fit(
         train_data, y_train, availability=avail_train,
         distance=config.distance_column,
@@ -900,6 +998,50 @@ def _selection_score(
     return float(score), "success"
 
 
+def _bi_acdc_spec_distance(left: BIACDCSpec, right: BIACDCSpec) -> int:
+    """Return how many coefficient and random terms differ between specs."""
+    terms = set(left.coef_names) ^ set(right.coef_names)
+    random_terms = set(left.random.items()) ^ set(right.random.items())
+    return len(terms) + len(random_terms)
+
+
+def _candidate_warm_start(outcomes, candidate, candidate_spec):
+    """Use the nearest earlier successful BI-ACDC fit as a warm start."""
+    best = None
+    for outcome in outcomes:
+        result = outcome.result
+        if outcome.status != "success" or result is None:
+            continue
+        if candidate.validation_method == "grouped_cv":
+            models = [fold.model for fold in result.folds]
+        elif result.model is not None:
+            models = [result.model]
+        else:
+            continue
+        if not models or any(
+            not isinstance(model, BIACDCConditionalLogit)
+            for model in models
+        ):
+            continue
+        distance = _bi_acdc_spec_distance(
+            outcome.config.bi_acdc_spec(), candidate_spec,
+        )
+        starts = tuple(
+            warm_start_vector(
+                model, candidate_spec,
+                correlated=candidate.correlated_random_coefficients,
+            )
+            for model in models
+        )
+        if all(start is None for start in starts):
+            continue
+        key = (distance, -outcome.index)
+        if best is None or key < best[0]:
+            value = starts[0] if len(starts) == 1 else starts
+            best = (key, value)
+    return None if best is None else best[1]
+
+
 class Experiment:
     """Run one validated experiment configuration against long-format data."""
 
@@ -927,8 +1069,11 @@ class Experiment:
         *,
         site_attributes: pd.DataFrame | None = None,
         site_distances=None,
+        warm_start=None,
     ) -> ExperimentResult:
         config = self.config
+        if warm_start is not None and config.model_family not in BI_ACDC_FAMILIES:
+            raise ValueError("warm_start is only supported for BI-ACDC models")
         config.validate_preflight(manifest_path)
         artifact_path = _run_artifact_path(config) if config.save_model else None
         if artifact_path is not None:
@@ -946,7 +1091,7 @@ class Experiment:
         if config.model_family in BI_ACDC_FAMILIES:
             return self._run_bi_acdc(
                 frame, case_column, artifact_path, manifest_path,
-                site_attributes, site_distances,
+                site_attributes, site_distances, warm_start,
             )
         X_all, y_all, alts_all, ids_all, avail_all = self._mnl_frame_arrays(
             frame, case_column,
@@ -1071,12 +1216,21 @@ class Experiment:
         direction = reference.selection_direction
         outcomes = []
         for index, candidate in enumerate(candidates):
+            warm_start = None
+            if candidate.model_family in BI_ACDC_FAMILIES:
+                warm_start = _candidate_warm_start(
+                    outcomes, candidate, candidate.bi_acdc_spec(),
+                )
             try:
-                run_result = Experiment(
+                experiment = Experiment(
                     candidate, frame,
                     site_attributes=site_attributes,
                     site_distances=site_distances,
-                ).run()
+                )
+                run_result = (
+                    experiment.run() if warm_start is None
+                    else experiment.run(warm_start=warm_start)
+                )
             except Exception as exc:
                 outcomes.append(CandidateResult(
                     index=index,
@@ -1131,12 +1285,21 @@ class Experiment:
                 successful,
                 key=lambda outcome: (outcome.selection_score, outcome.index),
             )
-        return CandidateSearchResult(
+        search = CandidateSearchResult(
             selection_objective=reference.selection_objective,
             selection_direction=direction,
             candidates=tuple(outcomes),
             best=best,
         )
+        if self.config.save_search_history:
+            history_path = _search_artifact_path(self.config)
+            _validate_artifact_destination(history_path, None)
+            _write_artifact(_build_search_artifact(search), history_path)
+            search = replace(
+                search,
+                history_path=_manifest_artifact_link(history_path, None),
+            )
+        return search
 
     def _run_bi_acdc(
         self,
@@ -1146,6 +1309,7 @@ class Experiment:
         manifest_path: str | Path | None,
         site_attributes: pd.DataFrame | None,
         site_distances,
+        warm_start=None,
     ) -> ExperimentResult:
         config = self.config
         if config.validation_method == "grouped_cv":
@@ -1153,10 +1317,18 @@ class Experiment:
             for fold_index, fold_split in enumerate(
                 grouped_cv_splits(frame, config)
             ):
+                if isinstance(warm_start, (list, tuple)):
+                    fold_start = (
+                        warm_start[fold_index]
+                        if fold_index < len(warm_start) else None
+                    )
+                else:
+                    fold_start = warm_start
                 model, validation_loglik, validation_log_loss = (
                     _fit_and_score_bi_acdc(
                         self, config, fold_split, frame, case_column,
                         site_attributes, site_distances,
+                        warm_start=fold_start,
                     )
                 )
                 folds.append(ExperimentFoldResult(
@@ -1203,7 +1375,7 @@ class Experiment:
             split = grouped_split(frame, config)
         model, validation_loglik, validation_log_loss = _fit_and_score_bi_acdc(
             self, config, split, frame, case_column,
-            site_attributes, site_distances,
+            site_attributes, site_distances, warm_start=warm_start,
         )
         selection_score, status = _selection_score(
             config, validation_loglik, validation_log_loss, [model],

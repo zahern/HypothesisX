@@ -8,7 +8,7 @@ from SearchLibrium.bi_acdc import (
     BIACDCConditionalLogit, BIACDCMixedLogit, BIACDCSearchSpace, BIACDCSpec,
     build_design, fitted_case_loglik, fitted_loglik,
     identification_report,
-    prepare_acdc2_frame, prepare_acdc2_fold,
+    prepare_acdc2_frame, prepare_acdc2_fold, warm_start_vector,
 )
 from SearchLibrium.experiment import Experiment, grouped_split
 from SearchLibrium.experiment_config import ExperimentConfig
@@ -362,7 +362,12 @@ def test_bi_acdc_cl_runs_through_experiment_path(tmp_path, monkeypatch):
     assert set(coefficients) == set(result.model.coeff_names)
     for name, value in zip(result.model.coeff_names, result.model.coeff_est):
         assert coefficients[name] == pytest.approx(value)
-    assert artifact["holdout"]["diagnostics"]["converged"] is True
+    diagnostics = artifact["holdout"]["diagnostics"]
+    assert diagnostics["converged"] is True
+    assert diagnostics["trace"]
+    assert all(
+        np.isfinite(entry["loglike"]) for entry in diagnostics["trace"]
+    )
 
 
 def test_bi_acdc_cl_grouped_cv_builds_fold_local_columns(
@@ -459,6 +464,11 @@ def test_bi_acdc_mxl_runs_through_experiment_path(tmp_path, monkeypatch):
     assert set(artifact["holdout"]["coefficients"]) == {
         "ln_dist", "retail", "sd_ln_dist",
     }
+    diagnostics = artifact["holdout"]["diagnostics"]
+    assert diagnostics["trace"]
+    assert all(
+        np.isfinite(entry["loglike"]) for entry in diagnostics["trace"]
+    )
 
 
 def test_bi_acdc_fit_rejects_unsupported_optimizer_options(synthetic):
@@ -582,6 +592,229 @@ def test_search_candidates_runs_bi_acdc_with_site_data_and_ranks(
     assert search.best is not None
     assert search.best.name == "full"
     assert search.best.selection_score == pytest.approx(max(scores))
+    assert search.history_path == "results/full_search_history.json"
+    history = json.loads(
+        (tmp_path / "results" / "full_search_history.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert history["kind"] == "candidate_search"
+    assert history["status"] == "success"
+    assert history["best"]["name"] == "full"
+    entries = {entry["name"]: entry for entry in history["candidates"]}
+    assert entries["bad_column"]["status"] == "failed"
+    assert entries["bad_column"]["trace"] == []
+    assert entries["full"]["status"] == "success"
+    assert entries["full"]["selection_score"] == pytest.approx(
+        by_name["full"].selection_score
+    )
+    trace = entries["full"]["trace"]
+    assert trace
+    assert [entry["iteration"] for entry in trace] == list(range(len(trace)))
+    assert all(np.isfinite(entry["loglike"]) for entry in trace)
+
+
+def test_bi_acdc_cl_fit_records_convergence_trace(synthetic):
+    data, spec, beta, y = synthetic
+    model = BIACDCConditionalLogit(spec).fit(
+        data, y, method="bfgs", options={"maxiter": 5},
+    )
+    trace = model.result_["trace"]
+    assert trace[0]["iteration"] == 0
+    assert trace[0]["loglike"] == pytest.approx(
+        model.loglike(np.zeros(len(beta))), abs=1e-9,
+    )
+    assert [entry["iteration"] for entry in trace] == list(range(len(trace)))
+    assert all(np.isfinite(entry["loglike"]) for entry in trace)
+
+
+def test_warm_start_vector_maps_shared_parameters():
+    cl_spec = BIACDCSpec(landuse=("retail", "recreation"))
+    previous = BIACDCConditionalLogit(cl_spec)
+    previous.result_ = {
+        "model": "BI-ACDC-CL",
+        "coef": {"ln_dist": -1.2, "retail": 0.8, "recreation": 0.5},
+        "loglike": -10.0, "success": True, "n_params": 3, "bic": 20.0,
+    }
+    target = BIACDCSpec(
+        landuse=("retail", "recreation", "leisure"),
+        random={"retail": "nln", "recreation": "tn"},
+    )
+    start = warm_start_vector(previous, target)
+    assert start is not None
+    k = len(target.coef_names)
+    np.testing.assert_allclose(start[:k], [-1.2, 0.8, 0.5, 0.0])
+    np.testing.assert_allclose(
+        start[k:], [np.log(0.5), np.log(0.5)],
+    )
+
+    previous_mxl = BIACDCMixedLogit(
+        BIACDCSpec(
+            landuse=("retail", "recreation"),
+            random={"ln_dist": "n", "retail": "n"},
+        ),
+        correlated=True,
+    )
+    previous_mxl.result_ = {
+        "model": "BI-ACDC-MXL",
+        "coef": {
+            "ln_dist": -1.2, "retail": 0.8, "recreation": 0.5,
+            "sd_ln_dist": 0.3, "sd_retail": 0.2,
+            "chol_retail_ln_dist": 0.1,
+        },
+        "loglike": -9.0, "success": True, "n_params": 6, "bic": 18.0,
+        "correlated": True, "panel": False, "n_panels": 10,
+    }
+    target_mxl = BIACDCSpec(
+        landuse=("retail", "recreation"),
+        random={"ln_dist": "nln", "retail": "tn"},
+    )
+    start_mxl = warm_start_vector(
+        previous_mxl, target_mxl, correlated=True,
+    )
+    assert start_mxl is not None
+    k = len(target_mxl.coef_names)
+    np.testing.assert_allclose(start_mxl[:k], [-1.2, 0.8, 0.5])
+    np.testing.assert_allclose(
+        start_mxl[k:k + 2], [np.log(0.3), np.log(0.2)],
+    )
+    assert start_mxl[k + 2] == pytest.approx(0.1)
+
+    unrelated = BIACDCSpec(landuse=("leisure",), include_distance=False)
+    assert warm_start_vector(previous, unrelated) is None
+
+
+def test_search_candidates_warm_starts_bi_acdc_from_nearest_fit(
+    tmp_path, monkeypatch,
+):
+    import SearchLibrium.bi_acdc as bi_acdc_module
+
+    monkeypatch.chdir(tmp_path)
+    frame, site_attributes, distances = _bi_acdc_frame(n_groups=36)
+    starts = []
+    real_minimize = bi_acdc_module.minimize
+
+    def recording_minimize(fun, x0, *args, **kwargs):
+        starts.append(np.asarray(x0, float).copy())
+        return real_minimize(fun, x0, *args, **kwargs)
+
+    monkeypatch.setattr(bi_acdc_module, "minimize", recording_minimize)
+    shared = dict(
+        model_family="bi_acdc_cl",
+        choice_id_column="choice_id",
+        optimizer="bfgs",
+        validation_method="grouped_holdout",
+        validation_fraction=0.2, test_fraction=0.2,
+        random_seed=7, output_dir="results",
+    )
+    retail_only = ExperimentConfig(
+        name="retail_only", landuse_variables=("retail",), **shared,
+    )
+    recreation_only = ExperimentConfig(
+        name="recreation_only", landuse_variables=("recreation",),
+        include_distance=False, **shared,
+    )
+    combined = ExperimentConfig(
+        name="combined", landuse_variables=("retail", "recreation"),
+        **shared,
+    )
+    search = Experiment(
+        combined, frame, site_attributes=site_attributes,
+        site_distances=distances,
+    ).search_candidates([retail_only, recreation_only, combined])
+    assert search.status == "success"
+    assert len(starts) == 3
+    np.testing.assert_allclose(starts[0], np.zeros(2))
+    np.testing.assert_allclose(starts[1], np.zeros(1))
+    first_model = search.candidates[0].result.model
+    coefficients = first_model.result_["coef"]
+    np.testing.assert_allclose(
+        starts[2], [coefficients["ln_dist"], coefficients["retail"], 0.0],
+    )
+
+
+def test_bi_acdc_pbs_candidate_jobs_write_scripts_and_run_jobs(
+    tmp_path, monkeypatch, capsys,
+):
+    from SearchLibrium.experiment_jobs import (
+        main as job_main, write_pbs_candidate_jobs,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    frame, site_attributes, distances = _bi_acdc_frame(n_groups=36)
+    data_path = tmp_path / "choices.csv"
+    frame.to_csv(data_path, index=False)
+    sites_path = tmp_path / "sites.csv"
+    site_attributes.to_csv(sites_path)
+    distances_path = tmp_path / "distances.csv"
+    distances.to_csv(distances_path)
+    shared = dict(
+        choice_id_column="choice_id",
+        site_id_column="site_id",
+        validation_method="grouped_holdout",
+        validation_fraction=0.2, test_fraction=0.2,
+        random_seed=7, save_model=True,
+    )
+    cl_config = ExperimentConfig(
+        name="candidate_cl", model_family="bi_acdc_cl",
+        landuse_variables=("retail",), acdc_variables=("retail",),
+        output_dir=str(tmp_path / "results_cl"), **shared,
+    )
+    mxl_config = ExperimentConfig(
+        name="candidate_mxl", model_family="bi_acdc_mxl",
+        landuse_variables=("retail",),
+        random_coefficients={"ln_dist": "n"},
+        random_draws=10, optimizer="bfgs",
+        output_dir=str(tmp_path / "results_mxl"), **shared,
+    )
+    jobs = write_pbs_candidate_jobs(
+        [cl_config, mxl_config], data_path, tmp_path / "pbs",
+        site_attributes_path=sites_path,
+        site_distances_path=distances_path,
+        python_executable="/opt/python/bin/python",
+    )
+    assert [job.name for job in jobs] == ["candidate_cl", "candidate_mxl"]
+    for job in jobs:
+        assert job.script_path.name == f"job_{job.name}.pbs"
+        assert job.config_path.is_file()
+        script = job.script_path.read_text(encoding="utf-8")
+        assert script.startswith("#!/bin/bash -l\n")
+        assert f"#PBS -N sl_{job.name}" in script
+        assert "#PBS -l select=1:ncpus=1:mem=16gb" in script
+        assert "/opt/python/bin/python" in script
+        assert "-m SearchLibrium.experiment_jobs" in script
+        assert str(job.config_path) in script
+        assert str(data_path.resolve()) in script
+        assert str(sites_path.resolve()) in script
+        assert str(distances_path.resolve()) in script
+        assert str(job.manifest_path) in script
+    families = ["bi_acdc_cl", "bi_acdc_mxl"]
+    for job, family in zip(jobs, families):
+        exit_code = job_main([
+            "--config", str(job.config_path),
+            "--data", str(data_path),
+            "--site-attributes", str(sites_path),
+            "--site-distances", str(distances_path),
+            "--manifest", str(job.manifest_path),
+        ])
+        assert exit_code == 0
+        output = capsys.readouterr().out.strip().splitlines()[-1]
+        summary = json.loads(output)
+        assert summary["name"] == job.name
+        assert summary["status"] == "success"
+        assert job.manifest_path.is_file()
+        manifest = json.loads(
+            job.manifest_path.read_text(encoding="utf-8")
+        )
+        assert manifest["config"]["name"] == job.name
+        assert manifest["config"]["model_family"] == family
+        artifact_path = (
+            job.manifest_path.parent / manifest["artifacts"]["run"]
+        )
+        assert artifact_path.is_file()
+        artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+        assert artifact["status"] == "success"
+        assert artifact["validation_method"] == "grouped_holdout"
 
 
 def test_bi_acdc_run_requires_site_data_for_acdc_columns(tmp_path, monkeypatch):
