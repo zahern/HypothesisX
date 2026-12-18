@@ -3,7 +3,8 @@ import json
 import numpy as np
 import pandas as pd
 import pytest
-from scipy.special import ndtr
+from scipy.special import logsumexp, ndtr
+from scipy.stats import chi2
 
 from SearchLibrium.bi_acdc import (
     BIACDCConditionalLogit, BIACDCMixedLogit, BIACDCSearchSpace, BIACDCSpec,
@@ -1106,12 +1107,15 @@ def test_mxl_variance_diagnostics_flags_boundaries(synthetic):
     model.result_ = {"coef": {
         **{name: 0.0 for name in mspec.coef_names},
         "sd_ln_dist": 1e-5,
-        "sd_retail": 25.0,
+        "sd_retail": 100.0,
     }}
     diagnostics = model.variance_diagnostics()
     assert diagnostics["at_boundary"] is True
+    assert diagnostics["tolerance_basis"] == (
+        "coefficient_sd * attribute_within_sd"
+    )
     zero = diagnostics["coefficients"]["ln_dist"]
-    assert     zero["distribution"] == "n"
+    assert zero["distribution"] == "n"
     assert zero["at_zero"] is True
     assert zero["at_large"] is False
     assert zero["at_boundary"] is True
@@ -1119,18 +1123,27 @@ def test_mxl_variance_diagnostics_flags_boundaries(synthetic):
     assert zero["latent_variance"] == pytest.approx(1e-10)
     assert zero["coefficient_sd"] == pytest.approx(1e-5)
     assert zero["coefficient_variance"] == pytest.approx(1e-10)
+    assert zero["attribute_within_sd"] > 0.0
+    assert zero["utility_sd"] == pytest.approx(
+        1e-5 * zero["attribute_within_sd"],
+    )
     large = diagnostics["coefficients"]["retail"]
     assert large["distribution"] == "tn"
     assert large["at_zero"] is False
     assert large["at_large"] is True
     assert large["at_boundary"] is True
-    assert large["latent_sd"] == pytest.approx(25.0)
-    assert large["latent_variance"] == pytest.approx(625.0)
-    folded_sd = 25.0 * np.sqrt(1.0 - 2.0 / np.pi)
+    assert large["latent_sd"] == pytest.approx(100.0)
+    assert large["latent_variance"] == pytest.approx(10000.0)
+    folded_sd = 100.0 * np.sqrt(1.0 - 2.0 / np.pi)
     assert large["coefficient_sd"] == pytest.approx(folded_sd)
     assert large["coefficient_variance"] == pytest.approx(folded_sd**2)
+    assert large["attribute_within_sd"] > 0.0
+    assert large["utility_sd"] == pytest.approx(
+        folded_sd * large["attribute_within_sd"],
+    )
+    assert large["utility_sd"] >= diagnostics["large_tolerance"]
     custom = model.variance_diagnostics(
-        zero_tolerance=1e-6, large_tolerance=30.0,
+        zero_tolerance=1e-6, large_tolerance=200.0,
     )
     assert custom["at_boundary"] is False
     with pytest.raises(ValueError, match="zero_tolerance"):
@@ -1139,6 +1152,98 @@ def test_mxl_variance_diagnostics_flags_boundaries(synthetic):
         model.variance_diagnostics(zero_tolerance=1.0, large_tolerance=1.0)
     with pytest.raises(RuntimeError, match="not been fitted"):
         BIACDCMixedLogit(mspec).variance_diagnostics()
+
+
+def test_mxl_variance_tolerances_are_scale_relative(synthetic):
+    data, spec, _beta, y = synthetic
+    mspec = BIACDCSpec(landuse=("retail",), random={"retail": "n"})
+    design = build_design(data, mspec)
+    retail_index = mspec.coef_names.index("retail")
+    retail = design[:, :, retail_index]
+    centered = retail - retail.mean(axis=1, keepdims=True)
+    expected_attr_sd = np.sqrt(np.mean(centered**2))
+
+    def diagnostics_for(scale, coefficient_sd):
+        scaled = dict(data)
+        scaled["retail"] = data["retail"] * scale
+        model = BIACDCMixedLogit(mspec)
+        model._setup(scaled, y, None, "distance")
+        model.result_ = {"coef": {
+            **{name: 0.0 for name in mspec.coef_names},
+            "sd_retail": coefficient_sd,
+        }}
+        return model.variance_diagnostics()["coefficients"]["retail"]
+
+    base_zero = diagnostics_for(1.0, 0.5e-3 / expected_attr_sd)
+    scaled_zero = diagnostics_for(1000.0, 0.5e-6 / expected_attr_sd)
+    assert base_zero["attribute_within_sd"] == pytest.approx(
+        expected_attr_sd,
+    )
+    assert scaled_zero["attribute_within_sd"] == pytest.approx(
+        expected_attr_sd * 1000.0,
+    )
+    assert base_zero["utility_sd"] == pytest.approx(0.5e-3)
+    assert scaled_zero["utility_sd"] == pytest.approx(base_zero["utility_sd"])
+    assert base_zero["at_zero"] is True
+    assert scaled_zero["at_zero"] is True
+    assert base_zero["at_large"] is False
+    assert scaled_zero["at_large"] is False
+
+    base_large = diagnostics_for(1.0, 12.0 / expected_attr_sd)
+    scaled_large = diagnostics_for(1000.0, 12.0e-3 / expected_attr_sd)
+    assert base_large["utility_sd"] == pytest.approx(12.0)
+    assert scaled_large["utility_sd"] == pytest.approx(12.0)
+    assert base_large["at_large"] is True
+    assert scaled_large["at_large"] is True
+    assert base_large["at_zero"] is False
+    assert scaled_large["at_zero"] is False
+
+
+@pytest.mark.parametrize("distribution", ["n", "ln", "nln", "tn"])
+def test_mxl_variance_utility_sd_for_transformed_distributions(
+    synthetic, distribution,
+):
+    data, _spec, _beta, y = synthetic
+    mspec = BIACDCSpec(
+        landuse=("retail",), random={"retail": distribution},
+    )
+    model = BIACDCMixedLogit(mspec)
+    model._setup(data, y, None, "distance")
+    if distribution in ("ln", "nln"):
+        mean, latent_sd = 0.3, 1.2
+        expected_coefficient_sd = (
+            np.sqrt(np.expm1(latent_sd**2))
+            * np.exp(mean + latent_sd**2 / 2.0)
+        )
+    elif distribution == "tn":
+        mean, latent_sd = 0.2, 0.8
+        ratio = mean / latent_sd
+        folded_mean = (
+            latent_sd * np.sqrt(2.0 / np.pi) * np.exp(-0.5 * ratio**2)
+            + mean * (2.0 * ndtr(ratio) - 1.0)
+        )
+        expected_coefficient_sd = np.sqrt(
+            mean**2 + latent_sd**2 - folded_mean**2,
+        )
+    else:
+        mean, latent_sd = 0.4, 0.9
+        expected_coefficient_sd = latent_sd
+    model.result_ = {"coef": {
+        **{name: 0.0 for name in mspec.coef_names},
+        "retail": mean,
+        "sd_retail": latent_sd,
+    }}
+    diagnostics = model.variance_diagnostics(large_tolerance=50.0)
+    entry = diagnostics["coefficients"]["retail"]
+    assert entry["distribution"] == distribution
+    assert entry["coefficient_sd"] == pytest.approx(expected_coefficient_sd)
+    expected_utility_sd = (
+        expected_coefficient_sd * entry["attribute_within_sd"]
+    )
+    assert entry["utility_sd"] == pytest.approx(expected_utility_sd)
+    assert entry["at_zero"] is False
+    assert entry["at_large"] == (expected_utility_sd >= 50.0)
+    assert entry["at_boundary"] == entry["at_large"]
 
 
 def test_mxl_variance_diagnostics_are_json_safe_for_nonfinite_sd(synthetic):
@@ -1176,6 +1281,148 @@ def test_mxl_variance_diagnostics_are_json_safe_for_nonfinite_sd(synthetic):
     assert artifact_diagnostics["variance_boundaries"][
         "coefficients"
     ]["ln_dist"]["latent_sd"] is None
+
+
+def _mxl_panel_dataset(
+    seed, n_panels, cases_per_panel, alternatives, heterogeneous,
+):
+    rng = np.random.default_rng(seed)
+    n_cases = n_panels * cases_per_panel
+    data = {
+        "distance": rng.uniform(0.3, 5.0, (n_cases, alternatives)),
+        "retail": rng.uniform(-2.0, 2.0, (n_cases, alternatives)),
+    }
+    spec = BIACDCSpec(landuse=("retail",))
+    design = build_design(data, spec)
+    retail = spec.coef_names.index("retail")
+    distance = spec.coef_names.index("ln_dist")
+    if heterogeneous:
+        panel_coef = 1.0 + 0.7 * rng.standard_normal(n_panels)
+    else:
+        panel_coef = np.full(n_panels, 1.0)
+    utility = (
+        design[:, :, retail] * np.repeat(
+            panel_coef, cases_per_panel,
+        )[:, None]
+        + design[:, :, distance] * -1.0
+        + rng.gumbel(size=(n_cases, alternatives))
+    )
+    y = utility.argmax(axis=1)
+    panels = np.repeat(np.arange(n_panels), cases_per_panel)
+    return data, spec, y, panels
+
+
+def test_mxl_panel_clustered_sandwich_matches_manual_panel_scores():
+    n_panels = 80
+    data, spec, y, panels = _mxl_panel_dataset(
+        19, n_panels, 3, 4, heterogeneous=True,
+    )
+    mspec = BIACDCSpec(landuse=spec.landuse, random={"retail": "n"})
+    model = BIACDCMixedLogit(mspec, n_draws=20, seed=11)
+    model.fit(
+        data, y, panels=panels, method="bfgs",
+        options={"maxiter": 200, "gtol": 1e-4},
+    )
+    assert model.converged
+    theta = model._theta_fit
+    p = theta.size
+    assert model.Hinv.shape == (p, p)
+    assert model.stderr.shape == (p,)
+    assert model.robust_se.shape == (p,)
+    assert np.all(np.isfinite(model.stderr)) and np.all(model.stderr > 0)
+    assert np.all(np.isfinite(model.robust_se)) and np.all(model.robust_se > 0)
+
+    def panel_logliks(params):
+        betas = model._betas(params)
+        utility = np.einsum("njk,nrk->nrj", model.X, betas)
+        utility = np.where(model.av[:, None, :], utility, -np.inf)
+        logp = utility - logsumexp(utility, axis=2, keepdims=True)
+        chosen = logp[np.arange(len(y)), :, y]
+        panel_logp = np.zeros((n_panels, model.n_draws))
+        np.add.at(panel_logp, panels, chosen)
+        return logsumexp(panel_logp, axis=1) - np.log(model.n_draws)
+
+    step = 1e-5 * np.maximum(1.0, np.abs(theta))
+    scores = np.empty((n_panels, p))
+    for column in range(p):
+        delta = np.zeros(p)
+        delta[column] = step[column]
+        scores[:, column] = (
+            panel_logliks(theta + delta) - panel_logliks(theta - delta)
+        ) / (2 * step[column])
+    np.testing.assert_allclose(
+        model._cluster_scores(theta), scores, rtol=1e-6, atol=1e-7,
+    )
+    expected = model.Hinv @ (scores.T @ scores) @ model.Hinv
+    expected = 0.5 * (expected + expected.T)
+    np.testing.assert_allclose(
+        model.robust_varcov, expected, rtol=1e-8, atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        model.robust_se, np.sqrt(np.abs(np.diag(expected))), rtol=1e-8,
+    )
+    _, case_scores = model._evaluate_case_scores(theta)
+    case_varcov = model.Hinv @ (case_scores.T @ case_scores) @ model.Hinv
+    assert not np.allclose(model.robust_varcov, case_varcov)
+
+
+def test_mxl_boundary_lr_does_not_reject_true_zero_sd():
+    data, spec, y, panels = _mxl_panel_dataset(
+        23, 100, 3, 4, heterogeneous=False,
+    )
+    cl = BIACDCConditionalLogit(spec).fit(
+        data, y, method="bfgs", options={"maxiter": 200},
+    )
+    mspec = BIACDCSpec(landuse=spec.landuse, random={"retail": "n"})
+    model = BIACDCMixedLogit(mspec, n_draws=30, seed=13)
+    model.fit(
+        data, y, panels=panels, method="bfgs",
+        options={"maxiter": 300, "gtol": 1e-4},
+    )
+    assert model.converged
+    result = model.boundary_lr_tests()
+    assert result["test"] == "boundary_likelihood_ratio"
+    entry = result["coefficients"]["retail"]
+    assert entry["restricted_model"] == "BI-ACDC-CL"
+    assert entry["restricted_converged"] is True
+    assert entry["restricted_n_params"] == len(spec.coef_names)
+    assert entry["restricted_loglike"] == pytest.approx(
+        cl.loglik, rel=1e-6, abs=1e-5,
+    )
+    expected_lr = max(0.0, 2.0 * (model.loglik - entry["restricted_loglike"]))
+    assert entry["lr_statistic"] == pytest.approx(expected_lr)
+    assert entry["p_value"] == pytest.approx(
+        0.5 * chi2.sf(entry["lr_statistic"], 1),
+    )
+    assert entry["p_value"] > 0.05
+    with pytest.raises(RuntimeError, match="not been fitted"):
+        BIACDCMixedLogit(mspec).boundary_lr_tests()
+
+
+def test_mxl_boundary_lr_tests_each_random_coefficient():
+    data, spec, y, panels = _mxl_panel_dataset(
+        31, 120, 3, 4, heterogeneous=True,
+    )
+    mspec = BIACDCSpec(
+        landuse=spec.landuse,
+        random={"ln_dist": "n", "retail": "n"},
+    )
+    model = BIACDCMixedLogit(mspec, n_draws=25, seed=17)
+    model.fit(
+        data, y, panels=panels, method="bfgs",
+        options={"maxiter": 300, "gtol": 1e-4},
+    )
+    assert model.converged
+    result = model.boundary_lr_tests()
+    assert set(result["coefficients"]) == {"ln_dist", "retail"}
+    for entry in result["coefficients"].values():
+        assert entry["restricted_model"] == "BI-ACDC-MXL"
+        assert entry["restricted_converged"] is True
+        assert entry["restricted_n_params"] == model.result_["n_params"] - 1
+        assert entry["lr_statistic"] >= 0.0
+        assert 0.0 < entry["p_value"] <= 0.5
+    retail = result["coefficients"]["retail"]
+    assert retail["p_value"] < 0.05
 
 
 def test_mxl_sign_constrained_spec_validation():

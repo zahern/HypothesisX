@@ -24,15 +24,20 @@ to validate the production estimators.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import logging
+from dataclasses import dataclass, field, replace
 from itertools import combinations
 from typing import Iterable, Mapping, Sequence
 
 import numpy as np
 from scipy.optimize import minimize
 from scipy.special import logsumexp, ndtr
+from scipy.stats import chi2
 
+from ._choice_model import sandwich_covariance
 from .spatial.acdc import expanded_acdc2, map_acdc2_to_alternatives
+
+logger = logging.getLogger(__name__)
 
 DIST = "ln_dist"
 RANDOM_DISTRIBUTIONS = frozenset({"n", "ln", "nln", "tn"})
@@ -249,6 +254,11 @@ class BIACDCConditionalLogit:
             raise ValueError("use BIACDCMixedLogit for random coefficients")
         self.spec = spec
         self.result_ = None
+        self._theta_fit = None
+        self.Hinv = None
+        self.stderr = None
+        self.robust_varcov = None
+        self.robust_se = None
 
     @property
     def coeff_names(self) -> list[str]:
@@ -286,12 +296,25 @@ class BIACDCConditionalLogit:
         return float(self.result_["bic"])
 
     def _setup(self, data, choice, availability, distance):
-        self.X = build_design(data, self.spec, distance)
+        X = build_design(data, self.spec, distance)
+        n, j, _ = X.shape
+        y = np.asarray(choice, dtype=int)
+        av = (
+            np.ones((n, j), bool)
+            if availability is None
+            else np.asarray(availability, bool)
+        )
+        self._setup_design(X, y, av)
+
+    def _setup_design(self, X, y, av):
+        self.X = np.asarray(X, dtype=float)
         n, j, _ = self.X.shape
-        self.y = np.asarray(choice, dtype=int)
-        self.av = np.ones((n, j), bool) if availability is None else np.asarray(availability, bool)
+        self.y = np.asarray(y, dtype=int)
+        self.av = np.asarray(av, dtype=bool)
         if self.y.shape != (n,) or np.any(self.y < 0) or np.any(self.y >= j):
             raise ValueError("choice must hold one alternative index per case")
+        if self.av.shape != (n, j):
+            raise ValueError("availability must have shape (N, J)")
         if not self.av.any(axis=1).all():
             raise ValueError("each choice set needs an available alternative")
         if not self.av[np.arange(n), self.y].all():
@@ -312,12 +335,80 @@ class BIACDCConditionalLogit:
         chosen = self.X[np.arange(len(self.y)), self.y]
         return (chosen - np.einsum("nj,njk->nk", p, self.X)).sum(axis=0)
 
-    def fit(self, data, choice, availability=None, distance="distance", start=None,
-            method="BFGS", options=None):
-        self._setup(data, choice, availability, distance)
+    def _cluster_scores(self, theta):
+        beta = np.asarray(theta, float)
+        p = np.exp(self._logp(beta))
+        chosen = self.X[np.arange(len(self.y)), self.y]
+        return chosen - np.einsum("nj,njk->nk", p, self.X)
+
+    def _observed_information(self, theta):
+        theta = np.asarray(theta, float)
+        p = theta.size
+        hessian = np.empty((p, p))
+        step = 1e-5 * np.maximum(1.0, np.abs(theta))
+        for column in range(p):
+            delta = np.zeros(p)
+            delta[column] = step[column]
+            grad_plus = np.asarray(self.gradient(theta + delta), float)
+            grad_minus = np.asarray(self.gradient(theta - delta), float)
+            hessian[:, column] = (
+                (grad_plus - grad_minus) / (2 * step[column])
+            )
+        hessian = 0.5 * (hessian + hessian.T)
+        return -hessian
+
+    def _compute_inference(self):
+        self.Hinv = None
+        self.stderr = None
+        self.robust_varcov = None
+        self.robust_se = None
+        theta = self._theta_fit
+        if theta is None:
+            return
+        try:
+            information = self._observed_information(theta)
+            if not np.all(np.isfinite(information)):
+                return
+            Hinv = np.linalg.pinv(information)
+            if not np.all(np.isfinite(Hinv)):
+                return
+        except (np.linalg.LinAlgError, ValueError, FloatingPointError):
+            logger.warning(
+                "BI-ACDC: observed information failed", exc_info=True,
+            )
+            return
+        self.Hinv = Hinv
+        self.stderr = np.sqrt(np.abs(np.diag(Hinv)))
+        try:
+            scores = np.asarray(self._cluster_scores(theta), float)
+            if (
+                scores.ndim != 2
+                or scores.shape[0] == 0
+                or scores.shape[1] != theta.size
+            ):
+                return
+            varcov = sandwich_covariance(Hinv, scores=scores)
+        except (np.linalg.LinAlgError, ValueError, FloatingPointError):
+            logger.warning(
+                "BI-ACDC: robust covariance failed", exc_info=True,
+            )
+            return
+        self.robust_varcov = varcov
+        self.robust_se = np.sqrt(np.abs(np.diag(varcov)))
+
+    def _fit_prepared(self, start=None, method="BFGS", options=None,
+                      compute_inference=True):
         method_name, fit_options = _resolve_fit_method(method, options)
+        self.fit_method_ = method_name
+        self.fit_options_ = dict(fit_options)
         k = self.X.shape[2]
-        x0 = np.zeros(k) if start is None else np.asarray(start, dtype=float)
+        x0 = (
+            np.zeros(k)
+            if start is None
+            else np.asarray(start, dtype=float)
+        )
+        if x0.shape != (k,):
+            raise ValueError(f"start must have shape ({k},)")
         initial = float(self.loglike(x0))
         trace = [{"iteration": 0, "loglike": initial}]
         last = {"theta": x0.copy(), "value": initial}
@@ -333,12 +424,22 @@ class BIACDCConditionalLogit:
             method=method_name, options=fit_options,
             callback=_trace_callback(trace, last, self.loglike),
         )
+        self._theta_fit = np.asarray(res.x, dtype=float).copy()
         self.result_ = {
             "model": self.spec.model_name, "coef": dict(zip(self.spec.coef_names, res.x)),
             "loglike": -res.fun, "success": bool(res.success), "n_params": k,
             "bic": 2 * res.fun + k * np.log(len(self.y)), "trace": trace,
         }
+        if compute_inference:
+            self._compute_inference()
         return self
+
+    def fit(self, data, choice, availability=None, distance="distance", start=None,
+            method="BFGS", options=None):
+        self._setup(data, choice, availability, distance)
+        return self._fit_prepared(
+            start=start, method=method, options=options,
+        )
 
 
 def _chol_pairs(n_random: int) -> tuple[tuple[int, int], ...]:
@@ -465,6 +566,16 @@ def _coefficient_sd(dist, mean, latent_sd):
     raise ValueError(f"unsupported distribution: {dist}")
 
 
+def _within_choice_sd(X, availability):
+    """Return the within-choice-set SD of each design column."""
+    X = np.asarray(X, dtype=float)
+    av = np.asarray(availability, dtype=bool)
+    weights = av / av.sum(axis=1, keepdims=True)
+    centered = X - np.einsum("nj,njk->nk", weights, X)[:, None, :]
+    values = centered[av]
+    return np.sqrt(np.mean(values * values, axis=0))
+
+
 def _canonicalize_random_means(
     est, rand_idx, rand_dist, chol_pairs, k, r,
 ):
@@ -558,8 +669,8 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
             mu, factor, self._case_eps(), self.rand_idx, self.rand_dist,
         )
 
-    def _evaluate(self, theta):
-        """Return the log likelihood and its gradient at raw parameters."""
+    def _evaluate_case_scores(self, theta):
+        """Return the log likelihood and per-case score contributions."""
         theta = np.asarray(theta, float)
         mu, factor = self._factor(theta)
         eps = self._case_eps()
@@ -580,8 +691,8 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
         expected = np.einsum("nrj,njk->nrk", probabilities, self.X)
         chosen_x = self.X[np.arange(n), self.y, :]
         score = chosen_x[:, None, :] - expected
-        gradient = np.zeros(self.n_params)
-        gradient[:k] = np.einsum("nr,nrk->k", weights, score)
+        case_scores = np.zeros((n, self.n_params))
+        case_scores[:, :k] = np.einsum("nr,nrk->nk", weights, score)
         offset = k + len(self.rand_idx)
         terms = []
         for position, (coef_index, dist) in enumerate(
@@ -591,14 +702,29 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
             term = weights * score[:, :, coef_index] * _random_slope(
                 value, dist,
             )
-            gradient[coef_index] = term.sum()
-            gradient[k + position] = (
+            case_scores[:, coef_index] = term.sum(axis=1)
+            case_scores[:, k + position] = (
                 term * factor[position, position] * eps[:, :, position]
-            ).sum()
+            ).sum(axis=1)
             terms.append(term)
         for index, (row, col) in enumerate(self.chol_pairs):
-            gradient[offset + index] = (terms[row] * eps[:, :, col]).sum()
-        return loglike, gradient
+            case_scores[:, offset + index] = (
+                terms[row] * eps[:, :, col]
+            ).sum(axis=1)
+        return loglike, case_scores
+
+    def _evaluate(self, theta):
+        """Return the log likelihood and its gradient at raw parameters."""
+        loglike, case_scores = self._evaluate_case_scores(theta)
+        return loglike, case_scores.sum(axis=0)
+
+    def _cluster_scores(self, theta):
+        _, case_scores = self._evaluate_case_scores(theta)
+        if self.panel_index is None:
+            return case_scores
+        scores = np.zeros((self.n_panels, self.n_params))
+        np.add.at(scores, self.panel_index, case_scores)
+        return scores
 
     def loglike(self, theta) -> float:
         return self._evaluate(theta)[0]
@@ -609,7 +735,6 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
     def fit(self, data, choice, availability=None, distance="distance",
             start=None, method="BFGS", options=None, panels=None):
         self._setup(data, choice, availability, distance)
-        method_name, fit_options = _resolve_fit_method(method, options)
         n_cases = len(self.y)
         if panels is None:
             self.panel_index = None
@@ -619,6 +744,16 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
             self.panel_index, self.n_panels = _panel_index(panels, n_cases)
             self.eps_index = self.panel_index
         self.eps = self._draws(self.n_panels)
+        return self._fit_prepared(
+            start=start, method=method, options=options,
+        )
+
+    def _fit_prepared(self, start=None, method="BFGS", options=None,
+                      compute_inference=True):
+        method_name, fit_options = _resolve_fit_method(method, options)
+        self.fit_method_ = method_name
+        self.fit_options_ = dict(fit_options)
+        n_cases = len(self.y)
         k, r = self.X.shape[2], len(self.rand_idx)
         x0 = np.zeros(self.n_params)
         for index, dist in zip(self.rand_idx, self.rand_dist):
@@ -654,20 +789,24 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
             f"{self.spec.coef_names[self.rand_idx[col]]}"
             for row, col in self.chol_pairs
         ]
-        est = res.x.copy()
-        est[k:k + r] = np.exp(est[k:k + r])
-        est = _canonicalize_random_means(
-            est, self.rand_idx, self.rand_dist, self.chol_pairs, k, r,
+        theta = np.asarray(res.x, dtype=float).copy()
+        theta = _canonicalize_random_means(
+            theta, self.rand_idx, self.rand_dist, self.chol_pairs, k, r,
         )
+        est = theta.copy()
+        est[k:k + r] = np.exp(est[k:k + r])
+        self._theta_fit = theta
         self.result_ = {
             "model": self.spec.model_name, "coef": dict(zip(names, est)),
             "loglike": -res.fun, "success": bool(res.success),
             "n_params": len(names),
             "bic": 2 * res.fun + len(names) * np.log(n_cases),
-            "correlated": self.correlated, "panel": panels is not None,
+            "correlated": self.correlated, "panel": self.panel_index is not None,
             "n_panels": int(self.n_panels), "trace": trace,
         }
         self.result_["variance_boundaries"] = self.variance_diagnostics()
+        if compute_inference:
+            self._compute_inference()
         return self
 
     def random_covariance(self) -> np.ndarray:
@@ -693,7 +832,12 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
         zero_tolerance: float = 1e-3,
         large_tolerance: float = 10.0,
     ) -> dict:
-        """Report random-coefficient SDs near zero or at large variance."""
+        """Report random-coefficient SDs near zero or at large variance.
+
+        Tolerances apply in utility units to the attribute-scaled SD:
+        ``coefficient_sd * attribute_within_sd``, where the attribute SD is
+        computed across alternatives within each choice set.
+        """
         if self.result_ is None:
             raise RuntimeError("model has not been fitted")
         if (
@@ -713,6 +857,7 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
         with np.errstate(over="ignore", invalid="ignore"):
             latent_variance = np.diag(self.random_covariance())
             latent_sd = np.sqrt(latent_variance)
+            attribute_sd = _within_choice_sd(self.X, self.av)
         coefficients = {}
         for position, (index, dist) in enumerate(
             zip(self.rand_idx, self.rand_dist)
@@ -721,11 +866,13 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
             mean = float(self.result_["coef"].get(name, 0.0))
             latent_value = float(latent_sd[position])
             latent_var = float(latent_variance[position])
+            attribute_value = float(attribute_sd[index])
             with np.errstate(over="ignore", invalid="ignore"):
                 coefficient_value = _coefficient_sd(
                     dist, mean, latent_value,
                 )
                 coefficient_var = coefficient_value * coefficient_value
+                utility_value = coefficient_value * attribute_value
             latent_finite = bool(
                 np.isfinite(latent_value) and np.isfinite(latent_var)
             )
@@ -733,12 +880,22 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
                 np.isfinite(coefficient_value)
                 and np.isfinite(coefficient_var)
             )
-            finite = latent_finite and coefficient_finite
+            attribute_finite = bool(
+                np.isfinite(attribute_value) and attribute_value > 0
+            )
+            utility_finite = bool(
+                coefficient_finite
+                and attribute_finite
+                and np.isfinite(utility_value)
+            )
+            finite = (
+                latent_finite and coefficient_finite and attribute_finite
+            )
             at_zero = bool(
-                coefficient_finite and coefficient_value <= zero_tolerance
+                utility_finite and utility_value <= zero_tolerance
             )
             at_large = bool(
-                coefficient_finite and coefficient_value >= large_tolerance
+                utility_finite and utility_value >= large_tolerance
             )
             coefficients[name] = {
                 "distribution": dist,
@@ -750,6 +907,12 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
                 "coefficient_variance": (
                     coefficient_var if coefficient_finite else None
                 ),
+                "attribute_within_sd": (
+                    attribute_value if attribute_finite else None
+                ),
+                "utility_sd": (
+                    utility_value if utility_finite else None
+                ),
                 "finite": finite,
                 "at_zero": at_zero,
                 "at_large": at_large,
@@ -758,10 +921,86 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
         return {
             "zero_tolerance": float(zero_tolerance),
             "large_tolerance": float(large_tolerance),
+            "tolerance_basis": "coefficient_sd * attribute_within_sd",
             "at_boundary": any(
                 entry["at_boundary"] for entry in coefficients.values()
             ),
             "coefficients": coefficients,
+        }
+
+    def boundary_lr_tests(self, *, method=None, options=None) -> dict:
+        """Likelihood-ratio tests of each random SD at its zero boundary.
+
+        For each random coefficient, fit the nested model with only that
+        coefficient's random term removed. With one random coefficient this
+        is the equivalent BI-ACDC-CL model. The statistic is
+        ``2 * (loglike_full - loglike_restricted)``. Under the null the SD
+        lies on the boundary, so the p-value comes from the
+        ``0.5 * chi2(0) + 0.5 * chi2(1)`` mixture.
+        """
+        if self.result_ is None:
+            raise RuntimeError("model has not been fitted")
+        if method is None:
+            method = getattr(self, "fit_method_", "BFGS")
+            if options is None:
+                options = dict(getattr(self, "fit_options_", {}))
+        full_loglike = float(self.loglik)
+        tests = {}
+        for name, distribution in self.spec.random.items():
+            restricted_random = {
+                key: value
+                for key, value in self.spec.random.items()
+                if key != name
+            }
+            restricted_correlated = (
+                self.correlated and len(restricted_random) >= 2
+            )
+            restricted_spec = replace(self.spec, random=restricted_random)
+            if restricted_random:
+                restricted = BIACDCMixedLogit(
+                    restricted_spec,
+                    n_draws=self.n_draws,
+                    seed=self.seed,
+                    correlated=restricted_correlated,
+                )
+            else:
+                restricted = BIACDCConditionalLogit(restricted_spec)
+            restricted._setup_design(self.X, self.y, self.av)
+            if isinstance(restricted, BIACDCMixedLogit):
+                restricted.panel_index = self.panel_index
+                restricted.n_panels = self.n_panels
+                restricted.eps_index = self.eps_index
+                restricted.eps = restricted._draws(restricted.n_panels)
+            start = warm_start_vector(
+                self,
+                restricted_spec,
+                correlated=restricted_correlated,
+            )
+            restricted._fit_prepared(
+                start=start,
+                method=method,
+                options=options,
+                compute_inference=False,
+            )
+            restricted_loglike = float(restricted.loglik)
+            lr_statistic = max(
+                0.0, 2.0 * (full_loglike - restricted_loglike),
+            )
+            tests[name] = {
+                "distribution": distribution,
+                "full_loglike": full_loglike,
+                "restricted_loglike": restricted_loglike,
+                "restricted_model": restricted.result_["model"],
+                "restricted_converged": bool(restricted.converged),
+                "restricted_n_params": int(restricted.result_["n_params"]),
+                "lr_statistic": float(lr_statistic),
+                "p_value": float(0.5 * chi2.sf(lr_statistic, 1)),
+            }
+        return {
+            "test": "boundary_likelihood_ratio",
+            "mixture": "0.5*chi2_0 + 0.5*chi2_1",
+            "full_loglike": full_loglike,
+            "coefficients": tests,
         }
 
 
