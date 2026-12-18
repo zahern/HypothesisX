@@ -26,7 +26,7 @@ SELECTION_DIRECTIONS = {
     "validation_log_loss": "minimize",
     "bic": "minimize",
 }
-VALIDATION_METHODS = frozenset({"grouped_holdout", "grouped_cv", "temporal_holdout"})
+VALIDATION_METHODS = frozenset({"grouped_holdout", "grouped_cv", "temporal_holdout", "spatial_holdout"})
 OPTIMIZERS = frozenset({"slsqp", "bfgs", "l-bfgs-b"})
 OPTIMIZER_OPTIONS = frozenset({"maxiter", "ftol", "gtol"})
 CONFIG_SCHEMA_VERSION = 1
@@ -203,6 +203,7 @@ class ExperimentConfig:
     save_search_history: bool = True
     validation_folds: int = 5
     time_column: str | None = None
+    spatial_column: str | None = None
     schema_version: int = CONFIG_SCHEMA_VERSION
     distance_column: str = "distance"
     landuse_variables: tuple[str, ...] = ()
@@ -271,6 +272,10 @@ class ExperimentConfig:
             raise ValueError("time_column must be None or a nonempty string")
         if self.validation_method == "temporal_holdout" and self.time_column is None:
             raise ValueError("time_column is required for temporal_holdout")
+        if self.spatial_column is not None and (not isinstance(self.spatial_column, str) or not self.spatial_column.strip()):
+            raise ValueError("spatial_column must be None or a nonempty string")
+        if self.validation_method == "spatial_holdout" and self.spatial_column is None:
+            raise ValueError("spatial_column is required for spatial_holdout")
         if isinstance(self.random_seed, bool) or not isinstance(self.random_seed, int) or not 0 <= self.random_seed <= 2**32 - 1:
             raise ValueError("random_seed must be a 32-bit unsigned integer")
         if isinstance(self.max_iterations, bool) or not isinstance(self.max_iterations, int) or self.max_iterations <= 0:

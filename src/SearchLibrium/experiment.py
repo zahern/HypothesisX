@@ -49,6 +49,7 @@ _CANDIDATE_COMPARABLE_FIELDS = (
     "validation_folds",
     "random_seed",
     "time_column",
+    "spatial_column",
 )
 
 
@@ -383,6 +384,83 @@ def grouped_split(data: pd.DataFrame, config: ExperimentConfig) -> ExperimentSpl
         train_groups=tuple(train_groups),
         validation_groups=tuple(validation_groups),
         test_groups=tuple(test_groups),
+    )
+
+
+def spatial_holdout_split(
+    data: pd.DataFrame, config: ExperimentConfig,
+) -> ExperimentSplit:
+    """Split rows by whole ``config.spatial_column`` values.
+
+    Spatial units are sorted, shuffled with ``config.random_seed`` and cut
+    into test, validation and training units. Each group must belong to one
+    spatial unit, so no spatial unit, group or choice set is split.
+    """
+    if not isinstance(data, pd.DataFrame):
+        raise TypeError("data must be a pandas DataFrame")
+    if not isinstance(config, ExperimentConfig):
+        raise TypeError("config must be an ExperimentConfig")
+    if config.spatial_column is None:
+        raise ValueError("spatial_column is required for spatial_holdout")
+    spatial_column = config.spatial_column
+    if spatial_column not in data.columns:
+        raise ValueError(
+            f"spatial column {spatial_column!r} is not in the data"
+        )
+    spatial = data[spatial_column]
+    if spatial.isna().any():
+        raise ValueError(
+            f"spatial column {spatial_column!r} contains missing values"
+        )
+    group_values, _unique_groups = _validated_groups(data, config)
+    group_spatial = data[[config.group_column, spatial_column]].drop_duplicates()
+    spanning = group_spatial[config.group_column].duplicated()
+    if spanning.any():
+        bad = group_spatial.loc[spanning, config.group_column].iloc[0]
+        raise ValueError(
+            f"group {bad!r} belongs to more than one spatial unit"
+        )
+    spatial_values = spatial.to_numpy()
+    unique_spatial = list(pd.unique(spatial_values))
+    try:
+        unique_spatial = sorted(unique_spatial)
+    except TypeError as exc:
+        raise ValueError(
+            "spatial column values must be mutually comparable"
+        ) from exc
+    n_units = len(unique_spatial)
+    if n_units < 3:
+        raise ValueError("spatial holdout needs at least 3 spatial units")
+    n_test = max(1, int(round(config.test_fraction * n_units)))
+    n_validation = max(1, int(round(config.validation_fraction * n_units)))
+    while n_test + n_validation > n_units - 1:
+        if n_validation >= n_test and n_validation > 1:
+            n_validation -= 1
+        elif n_test > 1:
+            n_test -= 1
+        else:
+            raise ValueError(
+                "not enough spatial units for non-empty train, validation "
+                "and test splits"
+            )
+    order = np.random.default_rng(config.random_seed).permutation(n_units)
+    test_units = [unique_spatial[i] for i in order[:n_test]]
+    validation_units = [
+        unique_spatial[i] for i in order[n_test:n_test + n_validation]
+    ]
+    train_units = [
+        unique_spatial[i] for i in order[n_test + n_validation:]
+    ]
+    train_idx = _indices_for_groups(spatial_values, train_units)
+    validation_idx = _indices_for_groups(spatial_values, validation_units)
+    test_idx = _indices_for_groups(spatial_values, test_units)
+    return ExperimentSplit(
+        train_idx=train_idx,
+        validation_idx=validation_idx,
+        test_idx=test_idx,
+        train_groups=tuple(pd.unique(group_values[train_idx])),
+        validation_groups=tuple(pd.unique(group_values[validation_idx])),
+        test_groups=tuple(pd.unique(group_values[test_idx])),
     )
 
 
@@ -920,6 +998,8 @@ class Experiment:
             )
         if config.validation_method == "temporal_holdout":
             split = temporal_holdout_split(frame, config)
+        elif config.validation_method == "spatial_holdout":
+            split = spatial_holdout_split(frame, config)
         else:
             split = grouped_split(frame, config)
         model, validation_loglik, validation_log_loss = _fit_and_score(
@@ -1117,6 +1197,8 @@ class Experiment:
             )
         if config.validation_method == "temporal_holdout":
             split = temporal_holdout_split(frame, config)
+        elif config.validation_method == "spatial_holdout":
+            split = spatial_holdout_split(frame, config)
         else:
             split = grouped_split(frame, config)
         model, validation_loglik, validation_log_loss = _fit_and_score_bi_acdc(
@@ -1163,6 +1245,10 @@ class Experiment:
             if config.time_column is None:
                 raise ValueError("time_column is required for temporal_holdout")
             required.append(config.time_column)
+        if config.validation_method == "spatial_holdout":
+            if config.spatial_column is None:
+                raise ValueError("spatial_column is required for spatial_holdout")
+            required.append(config.spatial_column)
         missing = [name for name in dict.fromkeys(required) if name not in frame.columns]
         if missing:
             raise ValueError(f"data is missing required column(s): {missing}")
@@ -1177,6 +1263,8 @@ class Experiment:
         ]
         if config.validation_method == "temporal_holdout":
             checked_columns.append(config.time_column)
+        if config.validation_method == "spatial_holdout":
+            checked_columns.append(config.spatial_column)
         for name in checked_columns:
             if frame[name].isna().any():
                 raise ValueError(f"column {name!r} contains missing values")

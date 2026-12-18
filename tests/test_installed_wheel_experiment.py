@@ -189,6 +189,28 @@ save_model: true
 """
 
 
+BI_ACDC_SIGN_CONFIG_YAML = """\
+name: wheel_bi_acdc_sign
+model_family: bi_acdc_mxl
+group_column: respondent_id
+choice_id_column: choice_id
+landuse_variables:
+  - retail
+random_coefficients:
+  ln_dist: nln
+  retail: tn
+random_draws: 20
+validation_method: grouped_holdout
+validation_fraction: 0.2
+test_fraction: 0.2
+random_seed: 7
+max_iterations: 500
+optimizer: l-bfgs-b
+output_dir: results
+save_model: true
+"""
+
+
 _BI_ACDC_RUNNER = """\
 import importlib.metadata
 import json
@@ -249,15 +271,21 @@ def build_frame():
     return pd.DataFrame(rows), site_attributes, distances
 
 
-def build_mxl_frame():
-    rng = np.random.default_rng(29)
+def build_mxl_frame(sign=False):
+    rng = np.random.default_rng(23 if sign else 29)
     site_ids = np.array([10, 20, 30, 40])
     retail_values = np.array([0.0, 0.5, 1.0, 1.5])
     rows = []
-    for group in range(30):
+    for group in range(60 if sign else 30):
         z1, z2 = rng.standard_normal(2)
-        beta_dist = -1.0 + 0.6 * z1
-        beta_retail = 0.8 + 0.4 * (0.5 * z1 + np.sqrt(0.75) * z2)
+        if sign:
+            beta_dist = -np.exp(-1.0 + 0.5 * z1)
+            beta_retail = abs(0.8 + 0.4 * z2)
+        else:
+            beta_dist = -1.0 + 0.6 * z1
+            beta_retail = 0.8 + 0.4 * (
+                0.5 * z1 + np.sqrt(0.75) * z2
+            )
         for case in range(3):
             choice_id = group * 3 + case
             distance = rng.uniform(0.3, 5.0, len(site_ids))
@@ -412,6 +440,60 @@ def main():
         abs_tol=1e-12,
     )
     assert mxl_holdout["diagnostics"]["converged"] is True
+
+    sign_frame = build_mxl_frame(sign=True)
+    sign_config = ExperimentConfig.from_yaml("config_sign.yaml")
+    assert sign_config.name == "wheel_bi_acdc_sign"
+    assert sign_config.model_family == "bi_acdc_mxl"
+    assert sign_config.random_coefficients == {
+        "ln_dist": "nln", "retail": "tn",
+    }
+    sign_manifest_path = Path("manifest_sign.json")
+    sign_result = Experiment(sign_config, sign_frame).run(
+        manifest_path=sign_manifest_path,
+    )
+    assert sign_result.status == "success"
+    assert sign_result.model is not None
+    sign_model = sign_result.model
+    assert set(sign_model.coeff_names) == {
+        "ln_dist", "retail", "sd_ln_dist", "sd_retail",
+    }
+    assert sign_model.result_["coef"]["sd_ln_dist"] > 0.0
+    assert sign_model.result_["coef"]["sd_retail"] > 0.0
+    assert math.isfinite(sign_result.validation_loglik)
+    assert sign_manifest_path.is_file()
+    sign_manifest = json.loads(
+        sign_manifest_path.read_text(encoding="utf-8")
+    )
+    assert sign_manifest == sign_result.manifest
+    assert sign_manifest["config"]["random_coefficients"] == {
+        "ln_dist": "nln", "retail": "tn",
+    }
+    sign_link = sign_manifest["artifacts"]["run"]
+    assert sign_link == "results/wheel_bi_acdc_sign_run_artifact.json"
+    sign_artifact_path = sign_manifest_path.parent / sign_link
+    assert sign_artifact_path.is_file()
+    sign_artifact = json.loads(
+        sign_artifact_path.read_text(encoding="utf-8")
+    )
+    assert sign_artifact["status"] == "success"
+    assert sign_artifact["validation_method"] == "grouped_holdout"
+    sign_holdout = sign_artifact["holdout"]
+    sign_coefficients = sign_holdout["coefficients"]
+    assert set(sign_coefficients) == set(sign_model.coeff_names)
+    np.testing.assert_allclose(
+        [sign_coefficients[name] for name in sign_model.coeff_names],
+        sign_model.coeff_est,
+        rtol=0,
+        atol=1e-15,
+    )
+    assert math.isclose(
+        sign_holdout["validation_loglik"],
+        sign_result.validation_loglik,
+        rel_tol=0,
+        abs_tol=1e-12,
+    )
+    assert sign_holdout["diagnostics"]["converged"] is True
 
 
 if __name__ == "__main__":
@@ -599,6 +681,9 @@ def test_installed_wheel_runs_bi_acdc_and_writes_manifest(
     (run_dir / "config_mxl.yaml").write_text(
         BI_ACDC_MXL_CONFIG_YAML, encoding="utf-8",
     )
+    (run_dir / "config_sign.yaml").write_text(
+        BI_ACDC_SIGN_CONFIG_YAML, encoding="utf-8",
+    )
     runner_path = run_dir / "run_installed.py"
     runner_path.write_text(textwrap.dedent(_BI_ACDC_RUNNER), encoding="utf-8")
     _run_command(
@@ -643,3 +728,27 @@ def test_installed_wheel_runs_bi_acdc_and_writes_manifest(
     mxl_coefficients = mxl_artifact["holdout"]["coefficients"]
     assert "chol_retail_ln_dist" in mxl_coefficients
     assert {"sd_ln_dist", "sd_retail"} <= set(mxl_coefficients)
+
+    sign_manifest_path = run_dir / "manifest_sign.json"
+    assert sign_manifest_path.is_file()
+    sign_manifest = json.loads(
+        sign_manifest_path.read_text(encoding="utf-8")
+    )
+    assert sign_manifest["config"]["name"] == "wheel_bi_acdc_sign"
+    assert sign_manifest["config"]["model_family"] == "bi_acdc_mxl"
+    assert sign_manifest["config"]["random_coefficients"] == {
+        "ln_dist": "nln", "retail": "tn",
+    }
+    sign_link = sign_manifest["artifacts"]["run"]
+    assert sign_link == "results/wheel_bi_acdc_sign_run_artifact.json"
+    sign_artifact_path = (run_dir / sign_link).resolve()
+    assert sign_artifact_path.is_file()
+    assert sign_artifact_path.parent == (run_dir / "results").resolve()
+    sign_artifact = json.loads(
+        sign_artifact_path.read_text(encoding="utf-8")
+    )
+    assert sign_artifact["status"] == "success"
+    sign_coefficients = sign_artifact["holdout"]["coefficients"]
+    assert set(sign_coefficients) == {
+        "ln_dist", "retail", "sd_ln_dist", "sd_retail",
+    }

@@ -389,6 +389,49 @@ def test_bi_acdc_cl_grouped_cv_builds_fold_local_columns(
         assert np.isfinite(fold.validation_loglik)
 
 
+def test_bi_acdc_spatial_holdout_builds_fold_local_columns(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.chdir(tmp_path)
+    frame, site_attributes, distances = _bi_acdc_frame(n_groups=60)
+    frame["zone"] = frame["respondent_id"] % 4
+    config = ExperimentConfig(
+        name="bi_spatial", model_family="bi_acdc_cl",
+        choice_id_column="choice_id",
+        landuse_variables=("retail",), acdc_variables=("retail",),
+        validation_method="spatial_holdout", spatial_column="zone",
+        validation_fraction=0.25, test_fraction=0.25,
+        random_seed=7, output_dir="results", save_model=True,
+    )
+    result = Experiment(
+        config, frame, site_attributes=site_attributes,
+        site_distances=distances,
+    ).run(manifest_path="manifest.json")
+    assert result.status == "success"
+    assert result.model is not None and result.model.converged
+    assert np.isfinite(result.validation_loglik)
+    assert result.split is not None
+    partitions = (
+        result.split.train_idx, result.split.validation_idx,
+        result.split.test_idx,
+    )
+    zone_sets = [set(frame.iloc[idx]["zone"]) for idx in partitions]
+    assert zone_sets[0].isdisjoint(zone_sets[1])
+    assert zone_sets[0].isdisjoint(zone_sets[2])
+    assert zone_sets[1].isdisjoint(zone_sets[2])
+    assert "AC_retail" not in frame.columns
+    manifest = json.loads(
+        (tmp_path / "manifest.json").read_text(encoding="utf-8")
+    )
+    artifact_path = tmp_path / manifest["artifacts"]["run"]
+    artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert artifact["status"] == "success"
+    assert artifact["validation_method"] == "spatial_holdout"
+    assert set(artifact["holdout"]["coefficients"]) == set(
+        result.model.coeff_names
+    )
+
+
 def test_bi_acdc_mxl_runs_through_experiment_path(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     frame, site_attributes, distances = _bi_acdc_frame(n_groups=36)
