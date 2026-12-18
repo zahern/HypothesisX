@@ -36,6 +36,32 @@ from .spatial.acdc import expanded_acdc2, map_acdc2_to_alternatives
 
 DIST = "ln_dist"
 RANDOM_DISTRIBUTIONS = frozenset({"n", "ln"})
+_FIT_METHODS = {
+    "bfgs": "BFGS",
+    "l-bfgs-b": "L-BFGS-B",
+    "slsqp": "SLSQP",
+}
+_METHOD_OPTION_KEYS = {
+    "BFGS": frozenset({"maxiter", "gtol"}),
+    "L-BFGS-B": frozenset({"maxiter", "ftol", "gtol"}),
+    "SLSQP": frozenset({"maxiter", "ftol"}),
+}
+
+
+def _resolve_fit_method(method, options):
+    """Map a method name to SciPy and reject options that method ignores."""
+    key = str(method).strip().lower()
+    if key not in _FIT_METHODS:
+        raise ValueError(f"unsupported optimizer: {method}")
+    resolved = _FIT_METHODS[key]
+    fitted_options = {} if options is None else dict(options)
+    unsupported = set(fitted_options) - _METHOD_OPTION_KEYS[resolved]
+    if unsupported:
+        raise ValueError(
+            f"optimizer {resolved} does not support option(s): "
+            f"{sorted(unsupported)}"
+        )
+    return resolved, fitted_options
 
 
 # ---------------------------------------------------------------------------
@@ -269,11 +295,14 @@ class BIACDCConditionalLogit:
         chosen = self.X[np.arange(len(self.y)), self.y]
         return (chosen - np.einsum("nj,njk->nk", p, self.X)).sum(axis=0)
 
-    def fit(self, data, choice, availability=None, distance="distance", start=None):
+    def fit(self, data, choice, availability=None, distance="distance", start=None,
+            method="BFGS", options=None):
         self._setup(data, choice, availability, distance)
+        method_name, fit_options = _resolve_fit_method(method, options)
         k = self.X.shape[2]
         res = minimize(lambda b: -self.loglike(b), np.zeros(k) if start is None else start,
-                       jac=lambda b: -self.gradient(b), method="BFGS")
+                       jac=lambda b: -self.gradient(b), method=method_name,
+                       options=fit_options)
         self.result_ = {
             "model": self.spec.model_name, "coef": dict(zip(self.spec.coef_names, res.x)),
             "loglike": -res.fun, "success": bool(res.success), "n_params": k,
@@ -282,57 +311,300 @@ class BIACDCConditionalLogit:
         return self
 
 
-class BIACDCMixedLogit(BIACDCConditionalLogit):
-    """BI-ACDC-MXL: independent normal / lognormal random coefficients.
+def _chol_pairs(n_random: int) -> tuple[tuple[int, int], ...]:
+    """Return row-major lower-triangle pairs below the diagonal."""
+    return tuple(
+        (row, col)
+        for row in range(1, n_random)
+        for col in range(row)
+    )
 
-    Parameters are ordered [means of all coefficients | log-sd of random ones].
-    Lognormal coefficients use mean/sd of the underlying normal. Cross-sectional
-    draws; panel integration and correlated coefficients are follow-up work.
+
+def _random_factor(
+    diagonal: np.ndarray,
+    off_diagonal: np.ndarray,
+    pairs: Sequence[tuple[int, int]],
+) -> np.ndarray:
+    """Assemble the lower-triangular random-coefficient factor."""
+    factor = np.zeros((len(diagonal), len(diagonal)))
+    np.fill_diagonal(factor, diagonal)
+    for offset, (row, col) in enumerate(pairs):
+        factor[row, col] = off_diagonal[offset]
+    return factor
+
+
+def _panel_index(panels, n_cases: int) -> tuple[np.ndarray, int]:
+    """Map panel ids to a dense index and return the number of panels."""
+    values = np.asarray(panels)
+    if values.shape != (n_cases,):
+        raise ValueError("panels must hold one id per case")
+    missing = any(
+        value is None or (isinstance(value, float) and np.isnan(value))
+        for value in values.tolist()
+    )
+    if missing:
+        raise ValueError("panels must not contain missing values")
+    unique, inverse = np.unique(values, return_inverse=True)
+    return inverse.reshape(-1), int(len(unique))
+
+
+def _mix_chosen(
+    chosen: np.ndarray,
+    n_draws: int,
+    panel_index: np.ndarray | None = None,
+    n_panels: int | None = None,
+) -> tuple[float, np.ndarray]:
+    """Integrate chosen-alternative log probabilities over draws.
+
+    Returns the total log likelihood and the posterior weight of each draw
+    for each case.
+    """
+    if panel_index is None:
+        log_norm = logsumexp(chosen, axis=1)
+        loglike = float((log_norm - np.log(n_draws)).sum())
+        return loglike, np.exp(chosen - log_norm[:, None])
+    panel_logp = np.zeros((n_panels, n_draws))
+    np.add.at(panel_logp, panel_index, chosen)
+    panel_log_norm = logsumexp(panel_logp, axis=1)
+    loglike = float((panel_log_norm - np.log(n_draws)).sum())
+    panel_weights = np.exp(panel_logp - panel_log_norm[:, None])
+    return loglike, panel_weights[panel_index]
+
+
+def _mix_betas(mu, factor, eps, rand_idx, rand_dist):
+    """Expand random coefficients for each case and draw."""
+    n, n_draws = eps.shape[:2]
+    latent = eps @ factor.T
+    betas = np.broadcast_to(mu, (n, n_draws, len(mu))).copy()
+    for position, (coef_index, dist) in enumerate(zip(rand_idx, rand_dist)):
+        value = mu[coef_index] + latent[:, :, position]
+        betas[:, :, coef_index] = np.exp(value) if dist == "ln" else value
+    return betas
+
+
+class BIACDCMixedLogit(BIACDCConditionalLogit):
+    """BI-ACDC-MXL: normal / lognormal random coefficients.
+
+    Parameters are ordered [means | log-sd of random ones | below-diagonal
+    Cholesky loadings when ``correlated`` is true]. Lognormal coefficients use
+    mean/sd of the underlying normal on the log scale. With ``correlated=True``
+    the random coefficients share a full covariance matrix, reported as the
+    Cholesky factor L with covariance L L'. Panel integration shares one draw
+    across all cases of a panel when ``fit`` or :func:`fitted_loglik` gets
+    panel ids.
     """
 
-    def __init__(self, spec: BIACDCSpec, n_draws: int = 200, seed: int = 12345):
+    def __init__(self, spec: BIACDCSpec, n_draws: int = 200,
+                 seed: int = 12345, correlated: bool = False):
         if not spec.random:
             raise ValueError("BIACDCMixedLogit requires random coefficients")
-        self.spec, self.n_draws, self.seed, self.result_ = spec, n_draws, seed, None
+        if not isinstance(correlated, bool):
+            raise ValueError("correlated must be boolean")
+        if correlated and len(spec.random) < 2:
+            raise ValueError(
+                "correlated coefficients require at least two random "
+                "coefficients"
+            )
+        if (
+            isinstance(n_draws, bool)
+            or not isinstance(n_draws, int)
+            or n_draws < 1
+        ):
+            raise ValueError("n_draws must be a positive integer")
+        self.spec, self.n_draws, self.seed, self.result_ = (
+            spec, n_draws, seed, None
+        )
+        self.correlated = correlated
         self.rand_idx = [spec.coef_names.index(c) for c in spec.random]
         self.rand_dist = list(spec.random.values())
+        self.chol_pairs = (
+            _chol_pairs(len(self.rand_idx)) if correlated else ()
+        )
+        self.n_params = (
+            len(spec.coef_names) + len(self.rand_idx) + len(self.chol_pairs)
+        )
+        self.panel_index = None
+        self.n_panels = None
+        self.eps_index = None
+        self.eps = None
 
     def _draws(self, n):
         rng = np.random.default_rng(self.seed)
         return rng.standard_normal((n, self.n_draws, len(self.rand_idx)))
 
-    def _betas(self, theta):
+    def _factor(self, theta):
         k = self.X.shape[2]
-        mu, log_sd = theta[:k], theta[k:]
-        b = np.broadcast_to(mu, (self.X.shape[0], self.n_draws, k)).copy()
-        for r, (c, dist) in enumerate(zip(self.rand_idx, self.rand_dist)):
-            val = mu[c] + np.exp(log_sd[r]) * self.eps[:, :, r]
-            b[:, :, c] = np.exp(val) if dist == "ln" else val
-        return b
-
-    def loglike(self, theta) -> float:
+        r = len(self.rand_idx)
         theta = np.asarray(theta, float)
-        v = np.einsum("njk,nrk->nrj", self.X, self._betas(theta))
+        mu = theta[:k]
+        diagonal = np.exp(theta[k:k + r])
+        factor = _random_factor(
+            diagonal, theta[k + r:], self.chol_pairs,
+        )
+        return mu, factor
+
+    def _case_eps(self):
+        index = self.eps_index
+        if index is None:
+            index = np.arange(len(self.y))
+        return self.eps[index]
+
+    def _betas(self, theta):
+        mu, factor = self._factor(theta)
+        return _mix_betas(
+            mu, factor, self._case_eps(), self.rand_idx, self.rand_dist,
+        )
+
+    def _evaluate(self, theta):
+        """Return the log likelihood and its gradient at raw parameters."""
+        theta = np.asarray(theta, float)
+        mu, factor = self._factor(theta)
+        eps = self._case_eps()
+        betas = _mix_betas(
+            mu, factor, eps, self.rand_idx, self.rand_dist,
+        )
+        k = self.X.shape[2]
+        n = self.X.shape[0]
+        v = np.einsum("njk,nrk->nrj", self.X, betas)
         v = np.where(self.av[:, None, :], v, -np.inf)
         logp = v - logsumexp(v, axis=2, keepdims=True)
-        chosen = logp[np.arange(len(self.y)), :, self.y]
-        return float((logsumexp(chosen, axis=1) - np.log(self.n_draws)).sum())
+        chosen = logp[np.arange(n), :, self.y]
+        loglike, weights = _mix_chosen(
+            chosen, self.n_draws, self.panel_index, self.n_panels,
+        )
+        probabilities = np.exp(logp)
+        expected = np.einsum("nrj,njk->nrk", probabilities, self.X)
+        chosen_x = self.X[np.arange(n), self.y, :]
+        score = chosen_x[:, None, :] - expected
+        gradient = np.zeros(self.n_params)
+        gradient[:k] = np.einsum("nr,nrk->k", weights, score)
+        offset = k + len(self.rand_idx)
+        terms = []
+        for position, (coef_index, dist) in enumerate(
+            zip(self.rand_idx, self.rand_dist)
+        ):
+            term = weights * score[:, :, coef_index]
+            if dist == "ln":
+                term = term * betas[:, :, coef_index]
+                gradient[coef_index] = term.sum()
+            gradient[k + position] = (
+                term * factor[position, position] * eps[:, :, position]
+            ).sum()
+            terms.append(term)
+        for index, (row, col) in enumerate(self.chol_pairs):
+            gradient[offset + index] = (terms[row] * eps[:, :, col]).sum()
+        return loglike, gradient
 
-    def fit(self, data, choice, availability=None, distance="distance", start=None):
+    def loglike(self, theta) -> float:
+        return self._evaluate(theta)[0]
+
+    def gradient(self, theta) -> np.ndarray:
+        return self._evaluate(theta)[1]
+
+    def fit(self, data, choice, availability=None, distance="distance",
+            start=None, method="BFGS", options=None, panels=None):
         self._setup(data, choice, availability, distance)
-        self.eps = self._draws(self.X.shape[0])
+        method_name, fit_options = _resolve_fit_method(method, options)
+        n_cases = len(self.y)
+        if panels is None:
+            self.panel_index = None
+            self.n_panels = n_cases
+            self.eps_index = np.arange(n_cases)
+        else:
+            self.panel_index, self.n_panels = _panel_index(panels, n_cases)
+            self.eps_index = self.panel_index
+        self.eps = self._draws(self.n_panels)
         k, r = self.X.shape[2], len(self.rand_idx)
-        x0 = np.r_[np.zeros(k), np.full(r, np.log(0.1))] if start is None else start
-        res = minimize(lambda t: -self.loglike(t), x0, method="BFGS")
-        names = list(self.spec.coef_names) + [f"sd_{self.spec.coef_names[c]}" for c in self.rand_idx]
+        x0 = np.zeros(self.n_params)
+        x0[k:k + r] = np.log(0.5)
+        if start is not None:
+            start_array = np.asarray(start, float)
+            if start_array.shape != x0.shape:
+                raise ValueError(
+                    f"start must have shape ({self.n_params},)"
+                )
+            x0 = start_array
+        def objective(theta):
+            value, grad = self._evaluate(theta)
+            return -value, -grad
+
+        res = minimize(objective, x0, jac=True, method=method_name,
+                       options=fit_options)
+        names = list(self.spec.coef_names) + [
+            f"sd_{self.spec.coef_names[c]}" for c in self.rand_idx
+        ] + [
+            f"chol_{self.spec.coef_names[self.rand_idx[row]]}_"
+            f"{self.spec.coef_names[self.rand_idx[col]]}"
+            for row, col in self.chol_pairs
+        ]
         est = res.x.copy()
-        est[k:] = np.exp(est[k:])
+        est[k:k + r] = np.exp(est[k:k + r])
         self.result_ = {
             "model": self.spec.model_name, "coef": dict(zip(names, est)),
-            "loglike": -res.fun, "success": bool(res.success), "n_params": k + r,
-            "bic": 2 * res.fun + (k + r) * np.log(len(self.y)),
+            "loglike": -res.fun, "success": bool(res.success),
+            "n_params": len(names),
+            "bic": 2 * res.fun + len(names) * np.log(n_cases),
+            "correlated": self.correlated, "panel": panels is not None,
+            "n_panels": int(self.n_panels),
         }
         return self
+
+    def random_covariance(self) -> np.ndarray:
+        """Return the fitted covariance matrix of the random coefficients."""
+        if self.result_ is None:
+            raise RuntimeError("model has not been fitted")
+        est = self.coeff_est
+        k, r = len(self.spec.coef_names), len(self.rand_idx)
+        factor = _random_factor(
+            est[k:k + r], est[k + r:], self.chol_pairs,
+        )
+        return factor @ factor.T
+
+    def random_correlation(self) -> np.ndarray:
+        """Return the fitted correlation matrix of the random coefficients."""
+        covariance = self.random_covariance()
+        sd = np.sqrt(np.diag(covariance))
+        return covariance / np.outer(sd, sd)
+
+
+def _scoring_design(model, data, choice, availability, distance):
+    if model.result_ is None:
+        raise RuntimeError("model has not been fitted")
+    X = build_design(data, model.spec, distance)
+    n, j, _ = X.shape
+    y = np.asarray(choice, dtype=int)
+    if y.shape != (n,) or np.any(y < 0) or np.any(y >= j):
+        raise ValueError("choice must hold one alternative index per case")
+    av = (
+        np.ones((n, j), bool) if availability is None
+        else np.asarray(availability, bool)
+    )
+    if av.shape != (n, j):
+        raise ValueError("availability must have shape (N, J)")
+    if not av.any(axis=1).all():
+        raise ValueError("each choice set needs an available alternative")
+    if not av[np.arange(n), y].all():
+        raise ValueError("chosen alternative is unavailable")
+    return X, y, av
+
+
+def _fitted_chosen_logp(model, X, y, av, eps, case_index):
+    """Return the chosen log probability of each case and draw."""
+    est = model.coeff_est
+    k = X.shape[2]
+    r = len(model.rand_idx)
+    if est.shape != (model.n_params,):
+        raise ValueError(
+            "fitted parameter count does not match the specification"
+        )
+    factor = _random_factor(est[k:k + r], est[k + r:], model.chol_pairs)
+    betas = _mix_betas(
+        est[:k], factor, eps[case_index], model.rand_idx, model.rand_dist,
+    )
+    v = np.einsum("njk,nrk->nrj", X, betas)
+    v = np.where(av[:, None, :], v, -np.inf)
+    logp = v - logsumexp(v, axis=2, keepdims=True)
+    return logp[np.arange(len(y)), :, y]
 
 
 def fitted_case_loglik(
@@ -342,42 +614,47 @@ def fitted_case_loglik(
     availability: np.ndarray | None = None,
     distance: str = "distance",
 ) -> np.ndarray:
-    """Return the per-case log likelihood of a fitted model on new data."""
-    if model.result_ is None:
-        raise RuntimeError("model has not been fitted")
-    spec = model.spec
-    X = build_design(data, spec, distance)
-    n, j, k = X.shape
-    y = np.asarray(choice, dtype=int)
-    if y.shape != (n,) or np.any(y < 0) or np.any(y >= j):
-        raise ValueError("choice must hold one alternative index per case")
-    av = np.ones((n, j), bool) if availability is None else np.asarray(availability, bool)
-    if av.shape != (n, j):
-        raise ValueError("availability must have shape (N, J)")
-    if not av.any(axis=1).all():
-        raise ValueError("each choice set needs an available alternative")
-    if not av[np.arange(n), y].all():
-        raise ValueError("chosen alternative is unavailable")
-    est = model.coeff_est
+    """Return the per-case log likelihood of a fitted model on new data.
+
+    Mixed-logit draws are independent across cases. Use :func:`fitted_loglik`
+    with ``panels`` to integrate draws shared within each panel.
+    """
+    X, y, av = _scoring_design(model, data, choice, availability, distance)
+    n = len(y)
     if isinstance(model, BIACDCMixedLogit):
-        if est.shape[0] != k + len(model.rand_idx):
-            raise ValueError("fitted parameter count does not match the specification")
-        mu, sd = est[:k], est[k:]
-        rng = np.random.default_rng(model.seed)
-        eps = rng.standard_normal((n, model.n_draws, len(model.rand_idx)))
-        betas = np.broadcast_to(mu, (n, model.n_draws, k)).copy()
-        for index, (coef_index, dist) in enumerate(zip(model.rand_idx, model.rand_dist)):
-            val = mu[coef_index] + sd[index] * eps[:, :, index]
-            betas[:, :, coef_index] = np.exp(val) if dist == "ln" else val
-        v = np.einsum("njk,nrk->nrj", X, betas)
-        v = np.where(av[:, None, :], v, -np.inf)
-        logp = v - logsumexp(v, axis=2, keepdims=True)
-        chosen = logp[np.arange(n), :, y]
+        chosen = _fitted_chosen_logp(
+            model, X, y, av, model._draws(n), np.arange(n),
+        )
         return logsumexp(chosen, axis=1) - np.log(model.n_draws)
-    betas = est[:k]
+    betas = model.coeff_est[:X.shape[2]]
     v = np.where(av, X @ betas, -np.inf)
     logp = v - logsumexp(v, axis=1, keepdims=True)
     return logp[np.arange(n), y]
+
+
+def fitted_loglik(
+    model: BIACDCConditionalLogit,
+    data: Mapping[str, np.ndarray],
+    choice: np.ndarray,
+    availability: np.ndarray | None = None,
+    distance: str = "distance",
+    panels=None,
+) -> float:
+    """Return the total log likelihood of a fitted model on new data.
+
+    With ``panels`` and a fitted :class:`BIACDCMixedLogit`, each draw is
+    shared across all cases of one panel before integration.
+    """
+    if panels is None or not isinstance(model, BIACDCMixedLogit):
+        return float(np.sum(fitted_case_loglik(
+            model, data, choice, availability, distance,
+        )))
+    X, y, av = _scoring_design(model, data, choice, availability, distance)
+    panel_index, n_panels = _panel_index(panels, len(y))
+    chosen = _fitted_chosen_logp(
+        model, X, y, av, model._draws(n_panels), panel_index,
+    )
+    return _mix_chosen(chosen, model.n_draws, panel_index, n_panels)[0]
 
 
 def prepare_acdc2_frame(

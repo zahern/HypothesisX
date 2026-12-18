@@ -189,6 +189,7 @@ _IMPORT_GROUPS = [
     ('bi_acdc', ['BIACDCSpec', 'build_design', 'identification_report',
                  'BIACDCConditionalLogit', 'BIACDCMixedLogit',
                  'BIACDCSearchSpace', 'fitted_case_loglik',
+                 'fitted_loglik',
                  'prepare_acdc2_frame', 'prepare_acdc2_fold']),
     ('experiment_config', ['ExperimentConfig', 'CONFIG_SCHEMA_VERSION',
                            'EXECUTION_CAPABILITIES',

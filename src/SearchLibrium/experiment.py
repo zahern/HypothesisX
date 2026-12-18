@@ -26,7 +26,7 @@ from scipy.special import logsumexp
 from .bi_acdc import (
     BIACDCConditionalLogit,
     BIACDCMixedLogit,
-    fitted_case_loglik,
+    fitted_loglik,
     prepare_acdc2_fold,
     prepare_acdc2_frame,
 )
@@ -557,6 +557,13 @@ def _new_mnl(
     return model
 
 
+def _bi_acdc_fit_kwargs(config: ExperimentConfig) -> dict:
+    """Return the SciPy method and options for one BI-ACDC fit."""
+    options = dict(config.optimizer_options)
+    options.setdefault("maxiter", int(config.max_iterations))
+    return {"method": config.optimizer, "options": options}
+
+
 def _bi_acdc_required_columns(
     config: ExperimentConfig, spec,
 ) -> list[str]:
@@ -697,7 +704,12 @@ def _bi_acdc_arrays(
         }
     except (TypeError, ValueError) as exc:
         raise ValueError("BI-ACDC columns must be numeric") from exc
-    return data, y, avail_wide
+    panels = None
+    if config.panel_integration:
+        panels = prepared[config.group_column].to_numpy().reshape(
+            n_cases, n_alternatives,
+        )[:, 0]
+    return data, y, avail_wide, panels
 
 
 def _fit_and_score_bi_acdc(
@@ -712,27 +724,33 @@ def _fit_and_score_bi_acdc(
     train_frame, validation_frame, spec = _prepare_bi_acdc_fold(
         frame, config, split, site_attributes, site_distances,
     )
-    train_data, y_train, avail_train = _bi_acdc_arrays(
+    train_data, y_train, avail_train, train_panels = _bi_acdc_arrays(
         experiment, train_frame, config, case_column, spec,
     )
     if config.model_family == "bi_acdc_mxl":
         model = BIACDCMixedLogit(
             spec, n_draws=config.random_draws, seed=config.random_seed,
+            correlated=config.correlated_random_coefficients,
         )
     else:
         model = BIACDCConditionalLogit(spec)
+    fit_kwargs = _bi_acdc_fit_kwargs(config)
+    if config.panel_integration:
+        fit_kwargs["panels"] = train_panels
     model.fit(
         train_data, y_train, availability=avail_train,
         distance=config.distance_column,
+        **fit_kwargs,
     )
-    validation_data, y_val, avail_val = _bi_acdc_arrays(
+    validation_data, y_val, avail_val, validation_panels = _bi_acdc_arrays(
         experiment, validation_frame, config, case_column, spec,
     )
-    logp = fitted_case_loglik(
+    validation_loglik = fitted_loglik(
         model, validation_data, y_val, avail_val,
         distance=config.distance_column,
+        panels=validation_panels,
     )
-    return model, float(np.sum(logp)), -float(np.mean(logp))
+    return model, validation_loglik, -validation_loglik / len(y_val)
 
 
 def _fit_and_score(

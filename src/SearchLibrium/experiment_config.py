@@ -211,6 +211,8 @@ class ExperimentConfig:
     random_coefficients: dict[str, str] = field(default_factory=dict)
     include_distance: bool = True
     random_draws: int = 200
+    correlated_random_coefficients: bool = False
+    panel_integration: bool = False
     site_id_column: str | None = None
     substitute_threshold: float = 0.0
     distance_power: float = 1.0
@@ -316,6 +318,31 @@ class ExperimentConfig:
         ):
             raise ValueError("distance_power must be a positive finite number")
         _normalize_bi_acdc_fields(self)
+        if not isinstance(self.correlated_random_coefficients, bool):
+            raise ValueError(
+                "correlated_random_coefficients must be boolean"
+            )
+        if not isinstance(self.panel_integration, bool):
+            raise ValueError("panel_integration must be boolean")
+        if (
+            self.correlated_random_coefficients
+            and self.model_family != "bi_acdc_mxl"
+        ):
+            raise ValueError(
+                "correlated_random_coefficients requires model_family "
+                "bi_acdc_mxl"
+            )
+        if self.correlated_random_coefficients and len(
+            self.random_coefficients
+        ) < 2:
+            raise ValueError(
+                "correlated_random_coefficients requires at least two "
+                "random coefficients"
+            )
+        if self.panel_integration and self.model_family != "bi_acdc_mxl":
+            raise ValueError(
+                "panel_integration requires model_family bi_acdc_mxl"
+            )
         if self.model_family in BI_ACDC_FAMILIES:
             spec = self.bi_acdc_spec()
             if self.model_family == "bi_acdc_cl" and spec.random:

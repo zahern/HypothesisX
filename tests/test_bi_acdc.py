@@ -6,7 +6,8 @@ import pytest
 
 from SearchLibrium.bi_acdc import (
     BIACDCConditionalLogit, BIACDCMixedLogit, BIACDCSearchSpace, BIACDCSpec,
-    build_design, fitted_case_loglik, identification_report,
+    build_design, fitted_case_loglik, fitted_loglik,
+    identification_report,
     prepare_acdc2_frame, prepare_acdc2_fold,
 )
 from SearchLibrium.experiment import Experiment, grouped_split
@@ -417,6 +418,129 @@ def test_bi_acdc_mxl_runs_through_experiment_path(tmp_path, monkeypatch):
     }
 
 
+def test_bi_acdc_fit_rejects_unsupported_optimizer_options(synthetic):
+    data, spec, _beta, y = synthetic
+    model = BIACDCConditionalLogit(spec)
+    with pytest.raises(ValueError, match="does not support"):
+        model.fit(data, y, method="bfgs", options={"ftol": 1e-6})
+    with pytest.raises(ValueError, match="unsupported optimizer"):
+        model.fit(data, y, method="newton")
+
+
+def test_bi_acdc_run_passes_optimizer_settings_to_fit(
+    tmp_path, monkeypatch,
+):
+    import SearchLibrium.bi_acdc as bi_acdc_module
+
+    monkeypatch.chdir(tmp_path)
+    frame, site_attributes, distances = _bi_acdc_frame(n_groups=36)
+    calls = []
+    real_minimize = bi_acdc_module.minimize
+
+    def recording_minimize(fun, x0, *args, **kwargs):
+        calls.append((kwargs.get("method"), dict(kwargs.get("options") or {})))
+        return real_minimize(fun, x0, *args, **kwargs)
+
+    monkeypatch.setattr(bi_acdc_module, "minimize", recording_minimize)
+    config = ExperimentConfig(
+        name="bi_opts", model_family="bi_acdc_cl",
+        choice_id_column="choice_id",
+        landuse_variables=("retail",), acdc_variables=("retail",),
+        optimizer="slsqp", optimizer_options={"maxiter": 7, "ftol": 1e-4},
+        max_iterations=99,
+        validation_method="grouped_holdout",
+        validation_fraction=0.2, test_fraction=0.2,
+        random_seed=7, output_dir="results",
+    )
+    result = Experiment(
+        config, frame, site_attributes=site_attributes,
+        site_distances=distances,
+    ).run()
+    assert result.status == "success"
+    assert calls == [("SLSQP", {"maxiter": 7, "ftol": 1e-4})]
+
+    calls.clear()
+    limited = ExperimentConfig(
+        name="bi_limited", model_family="bi_acdc_cl",
+        choice_id_column="choice_id",
+        landuse_variables=("retail",), acdc_variables=("retail",),
+        optimizer="bfgs", optimizer_options={"gtol": 1e-3},
+        max_iterations=1,
+        validation_method="grouped_holdout",
+        validation_fraction=0.2, test_fraction=0.2,
+        random_seed=7, output_dir="results",
+    )
+    limited_result = Experiment(
+        limited, frame, site_attributes=site_attributes,
+        site_distances=distances,
+    ).run()
+    assert calls == [("BFGS", {"gtol": 1e-3, "maxiter": 1})]
+    assert limited_result.model.converged is False
+
+
+def test_search_candidates_runs_bi_acdc_with_site_data_and_ranks(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.chdir(tmp_path)
+    frame, site_attributes, distances = _bi_acdc_frame(n_groups=60)
+    shared = dict(
+        model_family="bi_acdc_cl",
+        choice_id_column="choice_id",
+        optimizer="bfgs",
+        validation_method="grouped_holdout",
+        validation_fraction=0.2, test_fraction=0.2,
+        random_seed=7, output_dir="results",
+        selection_objective="validation_loglikelihood",
+    )
+    missing = ExperimentConfig(
+        name="bad_column", landuse_variables=("retail",),
+        interactions=(("missing_income", "retail"),), **shared,
+    )
+    full = ExperimentConfig(
+        name="full", landuse_variables=("retail", "recreation"),
+        acdc_variables=("retail",), interactions=(("income", "retail"),),
+        **shared,
+    )
+    reduced = ExperimentConfig(
+        name="reduced", landuse_variables=("recreation",),
+        include_distance=False, **shared,
+    )
+    assert "AC_retail" not in frame.columns
+    search = Experiment(
+        full, frame, site_attributes=site_attributes,
+        site_distances=distances,
+    ).search_candidates([missing, reduced, full])
+    assert search.status == "success"
+    assert search.selection_direction == "maximize"
+    by_name = {candidate.name: candidate for candidate in search.candidates}
+    assert by_name["bad_column"].status == "failed"
+    assert by_name["bad_column"].selection_score is None
+    assert "missing_income" in by_name["bad_column"].error
+    assert by_name["bad_column"].result is None
+    for name in ("reduced", "full"):
+        outcome = by_name[name]
+        assert outcome.status == "success"
+        result = outcome.result
+        assert result is not None and result.status == "success"
+        assert outcome.selection_score == pytest.approx(
+            result.validation_loglik
+        )
+        assert outcome.selection_direction == "maximize"
+    assert set(by_name["full"].result.model.coeff_names) == {
+        "ln_dist", "retail", "recreation", "AC_retail", "AS_retail",
+        "incomexretail",
+    }
+    assert by_name["full"].selection_score > by_name["reduced"].selection_score
+    scores = [
+        candidate.selection_score
+        for candidate in search.candidates
+        if candidate.status == "success"
+    ]
+    assert search.best is not None
+    assert search.best.name == "full"
+    assert search.best.selection_score == pytest.approx(max(scores))
+
+
 def test_bi_acdc_run_requires_site_data_for_acdc_columns(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     frame, _sites, _distances = _bi_acdc_frame(n_groups=9)
@@ -428,3 +552,224 @@ def test_bi_acdc_run_requires_site_data_for_acdc_columns(tmp_path, monkeypatch):
     )
     with pytest.raises(ValueError, match="site_attributes and site_distances"):
         Experiment(config, frame).run()
+
+
+def test_mxl_correlated_requires_two_random_coefficients(synthetic):
+    data, spec, _beta, _y = synthetic
+    one_random = BIACDCSpec(
+        landuse=spec.landuse, acdc=spec.acdc,
+        interactions=spec.interactions, random={"ln_dist": "n"},
+    )
+    with pytest.raises(ValueError, match="at least two random"):
+        BIACDCMixedLogit(one_random, correlated=True)
+
+
+def test_mxl_correlated_zero_offdiagonal_matches_independent(synthetic):
+    data, spec, beta, y = synthetic
+    mspec = BIACDCSpec(
+        landuse=spec.landuse, acdc=spec.acdc,
+        interactions=spec.interactions,
+        random={"ln_dist": "n", "retail": "n"},
+    )
+    independent = BIACDCMixedLogit(mspec, n_draws=15)
+    correlated = BIACDCMixedLogit(mspec, n_draws=15, correlated=True)
+    independent._setup(data, y, None, "distance")
+    correlated._setup(data, y, None, "distance")
+    independent.eps = independent._draws(len(y))
+    correlated.eps = correlated._draws(len(y))
+    theta_independent = np.r_[beta, np.log(0.1), np.log(0.2)]
+    theta_correlated = np.r_[beta, np.log(0.1), np.log(0.2), 0.0]
+    assert correlated.n_params == independent.n_params + 1
+    assert correlated.loglike(theta_correlated) == pytest.approx(
+        independent.loglike(theta_independent), rel=1e-12, abs=1e-12,
+    )
+
+
+def test_mxl_panel_loglike_shares_draws_within_panel(synthetic):
+    from scipy.special import logsumexp
+
+    data, spec, beta, y = synthetic
+    mspec = BIACDCSpec(
+        landuse=spec.landuse, acdc=spec.acdc,
+        interactions=spec.interactions,
+        random={"ln_dist": "n", "retail": "n"},
+    )
+    model = BIACDCMixedLogit(mspec, n_draws=12, correlated=True)
+    n = len(y)
+    panels = np.repeat(np.arange(n // 3), 3)
+    model._setup(data, y, None, "distance")
+    _unique, inverse = np.unique(panels, return_inverse=True)
+    model.panel_index = inverse
+    model.n_panels = int(inverse.max()) + 1
+    model.eps_index = inverse
+    model.eps = model._draws(model.n_panels)
+    theta = np.r_[beta, np.log(0.3), np.log(0.2), 0.15]
+    panel_loglik = model.loglike(theta)
+    betas = model._betas(theta)
+    utility = np.einsum("njk,nrk->nrj", model.X, betas)
+    utility = np.where(model.av[:, None, :], utility, -np.inf)
+    logp = utility - logsumexp(utility, axis=2, keepdims=True)
+    chosen = logp[np.arange(n), :, y]
+    expected = 0.0
+    for panel in range(model.n_panels):
+        rows = np.flatnonzero(inverse == panel)
+        expected += (
+            logsumexp(chosen[rows].sum(axis=0))
+            - np.log(model.n_draws)
+        )
+    assert panel_loglik == pytest.approx(expected, rel=1e-12, abs=1e-12)
+    model.panel_index = None
+    model.eps_index = None
+    model.eps = model._draws(n)
+    cross_sectional = model.loglike(theta)
+    assert panel_loglik != pytest.approx(cross_sectional)
+
+
+def test_mxl_correlated_panel_recovers_covariance():
+    rng = np.random.default_rng(7)
+    n_panels, cases_per_panel, alternatives = 300, 3, 4
+    n_cases = n_panels * cases_per_panel
+    data = {
+        "distance": rng.uniform(0.3, 5.0, (n_cases, alternatives)),
+        "retail": rng.uniform(-2.0, 2.0, (n_cases, alternatives)),
+    }
+    spec = BIACDCSpec(
+        landuse=("retail",), random={"ln_dist": "n", "retail": "n"},
+    )
+    design = build_design(data, spec)
+    mu = np.array([-1.0, 0.8])
+    sd = np.array([0.6, 0.5])
+    correlation = 0.5
+    factor = np.array([
+        [sd[0], 0.0],
+        [correlation * sd[1], np.sqrt(1 - correlation**2) * sd[1]],
+    ])
+    panel_betas = mu + rng.standard_normal((n_panels, 2)) @ factor.T
+    betas = np.repeat(panel_betas, cases_per_panel, axis=0)
+    utility = (
+        np.einsum("njk,nk->nj", design, betas)
+        + rng.gumbel(size=(n_cases, alternatives))
+    )
+    y = utility.argmax(axis=1)
+    panels = np.repeat(np.arange(n_panels), cases_per_panel)
+    model = BIACDCMixedLogit(
+        spec, n_draws=80, seed=11, correlated=True,
+    )
+    model.fit(
+        data, y, panels=panels, method="bfgs",
+        options={"maxiter": 300, "gtol": 1e-4},
+    )
+    assert model.result_["panel"] is True
+    assert model.result_["correlated"] is True
+    assert model.result_["n_panels"] == n_panels
+    assert "chol_retail_ln_dist" in model.coeff_names
+    covariance = model.random_covariance()
+    recovered_sd = np.sqrt(np.diag(covariance))
+    recovered_correlation = model.random_correlation()[1, 0]
+    np.testing.assert_allclose(recovered_sd, sd, atol=0.2)
+    assert recovered_correlation == pytest.approx(correlation, abs=0.2)
+
+
+def test_mxl_correlated_panel_gradient_matches_finite_difference(synthetic):
+    data, spec, beta, y = synthetic
+    mspec = BIACDCSpec(
+        landuse=spec.landuse, acdc=spec.acdc,
+        interactions=spec.interactions,
+        random={"ln_dist": "n", "retail": "ln"},
+    )
+    model = BIACDCMixedLogit(mspec, n_draws=6, correlated=True)
+    model._setup(data, y, None, "distance")
+    panels = np.repeat(np.arange(len(y) // 3), 3)
+    model.panel_index = panels
+    model.n_panels = int(panels.max()) + 1
+    model.eps_index = panels
+    model.eps = model._draws(model.n_panels)
+    theta = np.r_[beta, np.log(0.3), np.log(0.2), 0.1]
+    step = 1e-6
+    analytic = model.gradient(theta)
+    finite = np.array([
+        (model.loglike(theta + step * e) - model.loglike(theta - step * e))
+        / (2 * step)
+        for e in np.eye(len(theta))
+    ])
+    np.testing.assert_allclose(analytic, finite, rtol=1e-5, atol=1e-4)
+
+
+def test_bi_acdc_mxl_extension_config_validation():
+    with pytest.raises(ValueError, match="requires model_family bi_acdc_mxl"):
+        ExperimentConfig(
+            name="bad", model_family="bi_acdc_cl",
+            landuse_variables=("retail",), panel_integration=True,
+        )
+    with pytest.raises(ValueError, match="requires model_family bi_acdc_mxl"):
+        ExperimentConfig(
+            name="bad", model_family="mnl", utility_variables=("x",),
+            correlated_random_coefficients=True,
+        )
+    with pytest.raises(ValueError, match="at least two random coefficients"):
+        ExperimentConfig(
+            name="bad", model_family="bi_acdc_mxl",
+            landuse_variables=("retail",),
+            random_coefficients={"ln_dist": "n"},
+            correlated_random_coefficients=True,
+        )
+    with pytest.raises(ValueError, match="must be boolean"):
+        ExperimentConfig(
+            name="bad", model_family="bi_acdc_mxl",
+            landuse_variables=("retail",),
+            random_coefficients={"ln_dist": "n"},
+            panel_integration="yes",
+        )
+    with pytest.raises(ValueError, match="must be boolean"):
+        ExperimentConfig(
+            name="bad", model_family="bi_acdc_mxl",
+            landuse_variables=("retail",),
+            random_coefficients={"ln_dist": "n"},
+            correlated_random_coefficients=1,
+        )
+
+
+def test_bi_acdc_mxl_panel_correlated_runs_through_experiment(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.chdir(tmp_path)
+    frame, _sites, _distances = _bi_acdc_frame(n_groups=36)
+    config = ExperimentConfig(
+        name="bi_mxl_panel", model_family="bi_acdc_mxl",
+        choice_id_column="choice_id",
+        landuse_variables=("retail",),
+        random_coefficients={"ln_dist": "n", "retail": "n"},
+        correlated_random_coefficients=True,
+        panel_integration=True,
+        random_draws=20,
+        optimizer="bfgs", optimizer_options={"maxiter": 200},
+        validation_method="grouped_holdout",
+        validation_fraction=0.2, test_fraction=0.2,
+        random_seed=7, output_dir="results", save_model=True,
+    )
+    payload = config.to_dict()
+    assert payload["correlated_random_coefficients"] is True
+    assert payload["panel_integration"] is True
+    path = tmp_path / "config.json"
+    config.to_json(path)
+    assert ExperimentConfig.from_json(path) == config
+    result = Experiment(config, frame).run(manifest_path="manifest.json")
+    assert result.status == "success"
+    assert result.model is not None
+    assert result.model.result_["panel"] is True
+    assert result.model.result_["correlated"] is True
+    assert "chol_retail_ln_dist" in result.model.coeff_names
+    assert np.isfinite(result.validation_loglik)
+    assert np.isfinite(result.validation_log_loss)
+    manifest = json.loads(
+        (tmp_path / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["config"]["correlated_random_coefficients"] is True
+    assert manifest["config"]["panel_integration"] is True
+    artifact_path = tmp_path / manifest["artifacts"]["run"]
+    artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert artifact["status"] == "success"
+    assert set(artifact["holdout"]["coefficients"]) == set(
+        result.model.coeff_names
+    )
+    assert "chol_retail_ln_dist" in artifact["holdout"]["coefficients"]
