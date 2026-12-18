@@ -3,6 +3,7 @@ import json
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.special import ndtr
 
 from SearchLibrium.bi_acdc import (
     BIACDCConditionalLogit, BIACDCMixedLogit, BIACDCSearchSpace, BIACDCSpec,
@@ -993,25 +994,106 @@ def test_mxl_synthetic_sd_recovery_for_random_distributions(
     y = utility.argmax(axis=1)
     panels = np.repeat(np.arange(n_panels), cases_per_panel)
     model = BIACDCMixedLogit(spec, n_draws=120, seed=11)
-    start = (
-        np.array([-1.0, 1.0, np.log(0.8)])
-        if distribution == "tn" else None
-    )
     model.fit(
-        data, y, panels=panels, method="l-bfgs-b", start=start,
+        data, y, panels=panels, method="l-bfgs-b",
         options={"maxiter": 500, "ftol": 1e-12, "gtol": 1e-3},
     )
     assert model.result_["success"] is True
-    recovered_sd = model.result_["coef"]["sd_retail"]
-    assert recovered_sd == pytest.approx(sigma, abs=0.12)
+    latent_sd = model.result_["coef"]["sd_retail"]
+    assert latent_sd == pytest.approx(sigma, abs=0.12)
     diagnostics = model.variance_diagnostics()
     assert diagnostics["at_boundary"] is False
     entry = diagnostics["coefficients"]["retail"]
     assert entry["distribution"] == distribution
-    assert entry["sd"] == pytest.approx(recovered_sd)
-    assert entry["variance"] == pytest.approx(recovered_sd**2)
+    assert entry["latent_sd"] == pytest.approx(latent_sd)
+    assert entry["latent_variance"] == pytest.approx(latent_sd**2)
+    fitted_mean = model.result_["coef"]["retail"]
+    if distribution == "n":
+        expected_coefficient_sd = latent_sd
+    elif distribution in ("ln", "nln"):
+        expected_coefficient_sd = (
+            np.sqrt(np.expm1(latent_sd**2))
+            * np.exp(fitted_mean + latent_sd**2 / 2.0)
+        )
+    else:
+        ratio = fitted_mean / latent_sd
+        folded_mean = (
+            latent_sd * np.sqrt(2.0 / np.pi) * np.exp(-0.5 * ratio**2)
+            + fitted_mean * (2.0 * ndtr(ratio) - 1.0)
+        )
+        expected_coefficient_sd = np.sqrt(
+            max(
+                fitted_mean**2 + latent_sd**2 - folded_mean**2,
+                0.0,
+            )
+        )
+    assert entry["coefficient_sd"] == pytest.approx(
+        expected_coefficient_sd,
+    )
+    assert entry["coefficient_variance"] == pytest.approx(
+        expected_coefficient_sd**2,
+    )
+    if distribution in ("ln", "nln"):
+        assert entry["coefficient_sd"] > entry["latent_sd"]
     assert entry["at_zero"] is False
     assert entry["at_large"] is False
+
+
+def test_mxl_folded_normal_negative_start_recovers_positive_mean():
+    rng = np.random.default_rng(7)
+    n_panels, cases_per_panel, alternatives = 600, 3, 4
+    n_cases = n_panels * cases_per_panel
+    data = {
+        "distance": rng.uniform(0.3, 5.0, (n_cases, alternatives)),
+        "retail": rng.uniform(-2.0, 2.0, (n_cases, alternatives)),
+    }
+    spec = BIACDCSpec(
+        landuse=("retail",), random={"retail": "tn"},
+    )
+    design = build_design(data, spec)
+    latent = 1.5 + 0.6 * rng.standard_normal(n_panels)
+    retail = spec.coef_names.index("retail")
+    distance = spec.coef_names.index("ln_dist")
+    utility = (
+        design[:, :, retail] * np.repeat(
+            np.abs(latent), cases_per_panel,
+        )[:, None]
+        + design[:, :, distance] * -1.0
+        + rng.gumbel(size=(n_cases, alternatives))
+    )
+    y = utility.argmax(axis=1)
+    panels = np.repeat(np.arange(n_panels), cases_per_panel)
+    model = BIACDCMixedLogit(spec, n_draws=120, seed=11)
+    model.fit(
+        data, y, panels=panels, method="l-bfgs-b",
+        start=np.array([-1.0, -1.5, np.log(0.8)]),
+        options={"maxiter": 500, "ftol": 1e-12, "gtol": 1e-3},
+    )
+    assert model.result_["success"] is True
+    recovered_mean = model.result_["coef"]["retail"]
+    assert recovered_mean == pytest.approx(1.5, abs=0.2)
+    assert recovered_mean > 0
+    assert model.result_["coef"]["sd_retail"] == pytest.approx(
+        0.6, abs=0.12,
+    )
+
+
+def test_mxl_canonicalizes_folded_normal_sign_in_correlated_cholesky():
+    from SearchLibrium.bi_acdc import _canonicalize_random_means
+
+    for rand_dist, rand_idx in (
+        (("tn", "n"), (1, 0)),
+        (("n", "tn"), (0, 1)),
+    ):
+        est = np.array([0.25, -1.5, 0.4, 0.3, 0.2])
+        canonical = _canonicalize_random_means(
+            est, rand_idx, rand_dist, ((1, 0),), 2, 2,
+        )
+        assert canonical[1] == pytest.approx(1.5)
+        assert canonical[0] == pytest.approx(0.25)
+        assert canonical[4] == pytest.approx(-0.2)
+        assert canonical[2] == pytest.approx(0.4)
+        assert canonical[3] == pytest.approx(0.3)
 
 
 def test_mxl_variance_diagnostics_flags_boundaries(synthetic):
@@ -1029,17 +1111,24 @@ def test_mxl_variance_diagnostics_flags_boundaries(synthetic):
     diagnostics = model.variance_diagnostics()
     assert diagnostics["at_boundary"] is True
     zero = diagnostics["coefficients"]["ln_dist"]
-    assert zero["distribution"] == "n"
+    assert     zero["distribution"] == "n"
     assert zero["at_zero"] is True
     assert zero["at_large"] is False
     assert zero["at_boundary"] is True
-    assert zero["variance"] == pytest.approx(1e-10)
+    assert zero["latent_sd"] == pytest.approx(1e-5)
+    assert zero["latent_variance"] == pytest.approx(1e-10)
+    assert zero["coefficient_sd"] == pytest.approx(1e-5)
+    assert zero["coefficient_variance"] == pytest.approx(1e-10)
     large = diagnostics["coefficients"]["retail"]
     assert large["distribution"] == "tn"
     assert large["at_zero"] is False
     assert large["at_large"] is True
     assert large["at_boundary"] is True
-    assert large["variance"] == pytest.approx(625.0)
+    assert large["latent_sd"] == pytest.approx(25.0)
+    assert large["latent_variance"] == pytest.approx(625.0)
+    folded_sd = 25.0 * np.sqrt(1.0 - 2.0 / np.pi)
+    assert large["coefficient_sd"] == pytest.approx(folded_sd)
+    assert large["coefficient_variance"] == pytest.approx(folded_sd**2)
     custom = model.variance_diagnostics(
         zero_tolerance=1e-6, large_tolerance=30.0,
     )
@@ -1050,6 +1139,43 @@ def test_mxl_variance_diagnostics_flags_boundaries(synthetic):
         model.variance_diagnostics(zero_tolerance=1.0, large_tolerance=1.0)
     with pytest.raises(RuntimeError, match="not been fitted"):
         BIACDCMixedLogit(mspec).variance_diagnostics()
+
+
+def test_mxl_variance_diagnostics_are_json_safe_for_nonfinite_sd(synthetic):
+    from SearchLibrium.experiment import _model_diagnostics
+
+    data, _spec, _beta, y = synthetic
+    mspec = BIACDCSpec(
+        landuse=("retail",), random={"ln_dist": "n", "retail": "tn"},
+    )
+    model = BIACDCMixedLogit(mspec)
+    model._setup(data, y, None, "distance")
+    model.result_ = {
+        "coef": {
+            **{name: 0.0 for name in mspec.coef_names},
+            "sd_ln_dist": np.inf,
+            "sd_retail": np.nan,
+        },
+        "success": True, "loglike": -1.0,
+        "n_params": len(mspec.coef_names) + 2, "bic": 10.0,
+    }
+    diagnostics = model.variance_diagnostics()
+    assert diagnostics["at_boundary"] is False
+    for name in ("ln_dist", "retail"):
+        entry = diagnostics["coefficients"][name]
+        assert entry["latent_sd"] is None
+        assert entry["latent_variance"] is None
+        assert entry["coefficient_sd"] is None
+        assert entry["coefficient_variance"] is None
+        assert entry["finite"] is False
+        assert entry["at_zero"] is False
+        assert entry["at_large"] is False
+        assert entry["at_boundary"] is False
+    artifact_diagnostics = _model_diagnostics(model)
+    json.dumps(artifact_diagnostics, allow_nan=False)
+    assert artifact_diagnostics["variance_boundaries"][
+        "coefficients"
+    ]["ln_dist"]["latent_sd"] is None
 
 
 def test_mxl_sign_constrained_spec_validation():

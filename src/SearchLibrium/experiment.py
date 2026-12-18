@@ -253,11 +253,26 @@ def _model_trace(model) -> list[dict[str, Any]]:
     return trace
 
 
+def _json_safe_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            str(key): _json_safe_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_value(item) for item in value]
+    if isinstance(value, (bool, str)) or value is None:
+        return value
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    return _finite_number(value)
+
+
 def _model_variance_boundaries(model) -> dict[str, Any] | None:
     method = getattr(model, "variance_diagnostics", None)
     if not callable(method):
         return None
-    return method()
+    return _json_safe_value(method())
 
 
 def _model_diagnostics(model: MultinomialLogit) -> dict[str, Any]:

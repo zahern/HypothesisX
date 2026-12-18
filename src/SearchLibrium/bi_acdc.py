@@ -30,7 +30,7 @@ from typing import Iterable, Mapping, Sequence
 
 import numpy as np
 from scipy.optimize import minimize
-from scipy.special import logsumexp
+from scipy.special import logsumexp, ndtr
 
 from .spatial.acdc import expanded_acdc2, map_acdc2_to_alternatives
 
@@ -433,6 +433,55 @@ def _mix_betas(mu, factor, eps, rand_idx, rand_dist):
     return _mix_betas_from_latent(mu, eps @ factor.T, rand_idx, rand_dist)
 
 
+def _coefficient_sd(dist, mean, latent_sd):
+    """Return the SD of the random coefficient on its coefficient scale."""
+    if (
+        not np.isfinite(mean)
+        or not np.isfinite(latent_sd)
+        or latent_sd < 0
+    ):
+        return np.nan
+    if dist == "n":
+        return float(latent_sd)
+    if dist in ("ln", "nln"):
+        variance = latent_sd * latent_sd
+        return float(
+            np.sqrt(np.expm1(variance))
+            * np.exp(mean + 0.5 * variance)
+        )
+    if dist == "tn":
+        if latent_sd == 0:
+            return 0.0
+        ratio = mean / latent_sd
+        folded_mean = (
+            latent_sd * np.sqrt(2.0 / np.pi) * np.exp(-0.5 * ratio**2)
+            + mean * (2.0 * ndtr(ratio) - 1.0)
+        )
+        variance = (
+            mean * mean + latent_sd * latent_sd
+            - folded_mean * folded_mean
+        )
+        return float(np.sqrt(max(variance, 0.0)))
+    raise ValueError(f"unsupported distribution: {dist}")
+
+
+def _canonicalize_random_means(
+    est, rand_idx, rand_dist, chol_pairs, k, r,
+):
+    """Report folded-normal latent means as absolute values."""
+    for position, dist in enumerate(rand_dist):
+        if dist != "tn":
+            continue
+        coef_index = rand_idx[position]
+        if not np.isfinite(est[coef_index]) or est[coef_index] >= 0:
+            continue
+        est[coef_index] = -est[coef_index]
+        for offset, (row, col) in enumerate(chol_pairs):
+            if row == position or col == position:
+                est[k + r + offset] = -est[k + r + offset]
+    return est
+
+
 class BIACDCMixedLogit(BIACDCConditionalLogit):
     """BI-ACDC-MXL: normal, lognormal and sign-constrained coefficients.
 
@@ -572,6 +621,9 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
         self.eps = self._draws(self.n_panels)
         k, r = self.X.shape[2], len(self.rand_idx)
         x0 = np.zeros(self.n_params)
+        for index, dist in zip(self.rand_idx, self.rand_dist):
+            if dist == "tn":
+                x0[index] = 1.0
         x0[k:k + r] = np.log(0.5)
         if start is not None:
             start_array = np.asarray(start, float)
@@ -604,6 +656,9 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
         ]
         est = res.x.copy()
         est[k:k + r] = np.exp(est[k:k + r])
+        est = _canonicalize_random_means(
+            est, self.rand_idx, self.rand_dist, self.chol_pairs, k, r,
+        )
         self.result_ = {
             "model": self.spec.model_name, "coef": dict(zip(names, est)),
             "loglike": -res.fun, "success": bool(res.success),
@@ -655,21 +710,47 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
             raise ValueError(
                 "large_tolerance must be greater than zero_tolerance"
             )
-        sd = np.sqrt(np.diag(self.random_covariance()))
+        with np.errstate(over="ignore", invalid="ignore"):
+            latent_variance = np.diag(self.random_covariance())
+            latent_sd = np.sqrt(latent_variance)
         coefficients = {}
         for position, (index, dist) in enumerate(
             zip(self.rand_idx, self.rand_dist)
         ):
             name = self.spec.coef_names[index]
-            value = float(sd[position])
-            at_zero = bool(np.isfinite(value) and value <= zero_tolerance)
+            mean = float(self.result_["coef"].get(name, 0.0))
+            latent_value = float(latent_sd[position])
+            latent_var = float(latent_variance[position])
+            with np.errstate(over="ignore", invalid="ignore"):
+                coefficient_value = _coefficient_sd(
+                    dist, mean, latent_value,
+                )
+                coefficient_var = coefficient_value * coefficient_value
+            latent_finite = bool(
+                np.isfinite(latent_value) and np.isfinite(latent_var)
+            )
+            coefficient_finite = bool(
+                np.isfinite(coefficient_value)
+                and np.isfinite(coefficient_var)
+            )
+            finite = latent_finite and coefficient_finite
+            at_zero = bool(
+                coefficient_finite and coefficient_value <= zero_tolerance
+            )
             at_large = bool(
-                not np.isfinite(value) or value >= large_tolerance
+                coefficient_finite and coefficient_value >= large_tolerance
             )
             coefficients[name] = {
                 "distribution": dist,
-                "sd": value,
-                "variance": value * value,
+                "latent_sd": latent_value if latent_finite else None,
+                "latent_variance": latent_var if latent_finite else None,
+                "coefficient_sd": (
+                    coefficient_value if coefficient_finite else None
+                ),
+                "coefficient_variance": (
+                    coefficient_var if coefficient_finite else None
+                ),
+                "finite": finite,
                 "at_zero": at_zero,
                 "at_large": at_large,
                 "at_boundary": bool(at_zero or at_large),
