@@ -1,4 +1,4 @@
-"""Behaviourally Interacted ACDC destination-choice models (template).
+"""Behaviourally Interacted ACDC destination-choice models.
 
 BI-ACDC-CL  : Behaviourally Interacted Agglomeration and Competing Destinations
               Conditional Logit.
@@ -19,8 +19,8 @@ only through interactions with destination-varying terms. This module enforces
 that rule, the interaction hierarchy and within-choice-set identification.
 
 Status: reference implementation. Both model forms fit wide ``(N, J)``
-designs and are used to validate the production estimators. Wiring into the
-experiment capability table and production estimators is tracked in #57.
+designs, run through the experiment configuration and run path, and are used
+to validate the production estimators.
 """
 from __future__ import annotations
 
