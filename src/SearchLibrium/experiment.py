@@ -23,7 +23,14 @@ import numpy as np
 import pandas as pd
 from scipy.special import logsumexp
 
-from .experiment_config import ExperimentConfig
+from .bi_acdc import (
+    BIACDCConditionalLogit,
+    BIACDCMixedLogit,
+    fitted_case_loglik,
+    prepare_acdc2_fold,
+    prepare_acdc2_frame,
+)
+from .experiment_config import BI_ACDC_FAMILIES, ExperimentConfig
 from .multinomial_logit import MultinomialLogit
 
 
@@ -63,7 +70,7 @@ class ExperimentFoldResult:
 
     fold: int
     split: ExperimentSplit
-    model: MultinomialLogit
+    model: MultinomialLogit | BIACDCConditionalLogit
     validation_loglik: float
     validation_log_loss: float | None = None
 
@@ -78,7 +85,7 @@ class ExperimentResult:
     """
 
     config: ExperimentConfig
-    model: MultinomialLogit | None
+    model: MultinomialLogit | BIACDCConditionalLogit | None
     split: ExperimentSplit | None
     manifest: dict[str, Any]
     validation_loglik: float | None = None
@@ -550,6 +557,184 @@ def _new_mnl(
     return model
 
 
+def _bi_acdc_required_columns(
+    config: ExperimentConfig, spec,
+) -> list[str]:
+    columns = []
+    if spec.include_distance:
+        columns.append(config.distance_column)
+    columns.extend(spec.landuse)
+    for g in config.acdc_variables:
+        columns.extend([f"AC_{g}", f"AS_{g}"])
+    for individual, _target in spec.interactions:
+        columns.append(individual)
+    return list(dict.fromkeys(columns))
+
+
+def _validate_prepared_bi_acdc_frame(
+    prepared: pd.DataFrame,
+    config: ExperimentConfig,
+    spec,
+):
+    required = _bi_acdc_required_columns(config, spec)
+    missing = [name for name in required if name not in prepared.columns]
+    if missing:
+        raise ValueError(f"data is missing required column(s): {missing}")
+    return prepared
+
+
+def _prepare_bi_acdc_frame(
+    frame: pd.DataFrame,
+    config: ExperimentConfig,
+    site_attributes: pd.DataFrame | None,
+    site_distances,
+):
+    """Build fold-local AC/AS columns for the rows of one split."""
+    prepared = frame
+    spec = config.bi_acdc_spec()
+    if config.acdc_variables:
+        acdc_columns = [
+            name
+            for g in config.acdc_variables
+            for name in (f"AC_{g}", f"AS_{g}")
+        ]
+        if site_attributes is not None and site_distances is not None:
+            prepared = prepare_acdc2_frame(
+                frame,
+                alternative_column=config.alternative_column,
+                attribute_names=config.acdc_variables,
+                site_attributes=site_attributes,
+                distances=site_distances,
+                site_id_column=config.site_id_column,
+                substitute_threshold=config.substitute_threshold,
+                distance_power=config.distance_power,
+            )
+        else:
+            missing = [
+                name for name in acdc_columns if name not in frame.columns
+            ]
+            if missing:
+                raise ValueError(
+                    "site_attributes and site_distances are required to "
+                    f"build BI-ACDC AC/AS columns; missing: {missing}"
+                )
+    return (
+        _validate_prepared_bi_acdc_frame(prepared, config, spec),
+        spec,
+    )
+
+
+def _prepare_bi_acdc_fold(
+    frame: pd.DataFrame,
+    config: ExperimentConfig,
+    split: ExperimentSplit,
+    site_attributes: pd.DataFrame | None,
+    site_distances,
+):
+    """Prepare the train and validation frames of one fold."""
+    spec = config.bi_acdc_spec()
+    if (
+        config.acdc_variables
+        and site_attributes is not None
+        and site_distances is not None
+    ):
+        train_frame, validation_frame = prepare_acdc2_fold(
+            frame,
+            train_idx=split.train_idx,
+            validation_idx=split.validation_idx,
+            alternative_column=config.alternative_column,
+            attribute_names=config.acdc_variables,
+            site_attributes=site_attributes,
+            distances=site_distances,
+            site_id_column=config.site_id_column,
+            substitute_threshold=config.substitute_threshold,
+            distance_power=config.distance_power,
+        )
+        train_frame = _validate_prepared_bi_acdc_frame(
+            train_frame, config, spec,
+        )
+        validation_frame = _validate_prepared_bi_acdc_frame(
+            validation_frame, config, spec,
+        )
+        return train_frame, validation_frame, spec
+    train_frame, _ = _prepare_bi_acdc_frame(
+        frame.iloc[split.train_idx], config, site_attributes, site_distances,
+    )
+    validation_frame, _ = _prepare_bi_acdc_frame(
+        frame.iloc[split.validation_idx], config,
+        site_attributes, site_distances,
+    )
+    return train_frame, validation_frame, spec
+
+
+def _bi_acdc_arrays(
+    experiment,
+    prepared: pd.DataFrame,
+    config: ExperimentConfig,
+    case_column: str,
+    spec,
+):
+    _unused, chosen, alt_long, ids_long, avail = (
+        experiment._mnl_frame_arrays(prepared, case_column)
+    )
+    ids_array = np.asarray(ids_long)
+    n_cases = int(np.sum(np.r_[True, ids_array[1:] != ids_array[:-1]]))
+    if n_cases < 1 or len(chosen) % n_cases != 0:
+        raise ValueError("choice situations must form equal-length blocks")
+    n_alternatives = len(chosen) // n_cases
+    y = chosen.reshape(n_cases, n_alternatives).argmax(axis=1)
+    avail_wide = (
+        None if avail is None
+        else avail.reshape(n_cases, n_alternatives) > 0
+    )
+    required = _bi_acdc_required_columns(config, spec)
+    try:
+        data = {
+            name: prepared[name].to_numpy(dtype=float).reshape(
+                n_cases, n_alternatives,
+            )
+            for name in required
+        }
+    except (TypeError, ValueError) as exc:
+        raise ValueError("BI-ACDC columns must be numeric") from exc
+    return data, y, avail_wide
+
+
+def _fit_and_score_bi_acdc(
+    experiment,
+    config: ExperimentConfig,
+    split: ExperimentSplit,
+    frame: pd.DataFrame,
+    case_column: str,
+    site_attributes: pd.DataFrame | None,
+    site_distances,
+):
+    train_frame, validation_frame, spec = _prepare_bi_acdc_fold(
+        frame, config, split, site_attributes, site_distances,
+    )
+    train_data, y_train, avail_train = _bi_acdc_arrays(
+        experiment, train_frame, config, case_column, spec,
+    )
+    if config.model_family == "bi_acdc_mxl":
+        model = BIACDCMixedLogit(
+            spec, n_draws=config.random_draws, seed=config.random_seed,
+        )
+    else:
+        model = BIACDCConditionalLogit(spec)
+    model.fit(
+        train_data, y_train, availability=avail_train,
+        distance=config.distance_column,
+    )
+    validation_data, y_val, avail_val = _bi_acdc_arrays(
+        experiment, validation_frame, config, case_column, spec,
+    )
+    logp = fitted_case_loglik(
+        model, validation_data, y_val, avail_val,
+        distance=config.distance_column,
+    )
+    return model, float(np.sum(logp)), -float(np.mean(logp))
+
+
 def _fit_and_score(
     config: ExperimentConfig,
     split: ExperimentSplit,
@@ -622,18 +807,30 @@ def _selection_score(
 class Experiment:
     """Run one validated experiment configuration against long-format data."""
 
-    def __init__(self, config: ExperimentConfig, data: pd.DataFrame | None = None):
+    def __init__(
+        self,
+        config: ExperimentConfig,
+        data: pd.DataFrame | None = None,
+        *,
+        site_attributes: pd.DataFrame | None = None,
+        site_distances=None,
+    ):
         if not isinstance(config, ExperimentConfig):
             raise TypeError("config must be an ExperimentConfig")
         if data is not None and not isinstance(data, pd.DataFrame):
             raise TypeError("data must be a pandas DataFrame")
         self.config = config
         self.data = data
+        self.site_attributes = site_attributes
+        self.site_distances = site_distances
 
     def run(
         self,
         data: pd.DataFrame | None = None,
         manifest_path: str | Path | None = None,
+        *,
+        site_attributes: pd.DataFrame | None = None,
+        site_distances=None,
     ) -> ExperimentResult:
         config = self.config
         config.validate_preflight(manifest_path)
@@ -643,7 +840,18 @@ class Experiment:
         frame = self.data if data is None else data
         if not isinstance(frame, pd.DataFrame):
             raise TypeError("data must be a pandas DataFrame")
+        site_attributes = (
+            self.site_attributes if site_attributes is None else site_attributes
+        )
+        site_distances = (
+            self.site_distances if site_distances is None else site_distances
+        )
         case_column = self._validate_data(frame)
+        if config.model_family in BI_ACDC_FAMILIES:
+            return self._run_bi_acdc(
+                frame, case_column, artifact_path, manifest_path,
+                site_attributes, site_distances,
+            )
         X_all, y_all, alts_all, ids_all, avail_all = self._mnl_frame_arrays(
             frame, case_column,
         )
@@ -722,6 +930,9 @@ class Experiment:
         self,
         candidate_configs: Sequence[ExperimentConfig],
         data: pd.DataFrame | None = None,
+        *,
+        site_attributes: pd.DataFrame | None = None,
+        site_distances=None,
     ) -> CandidateSearchResult:
         """Run comparable candidate configs and choose the best selection score."""
         if (
@@ -753,11 +964,21 @@ class Experiment:
         frame = self.data if data is None else data
         if not isinstance(frame, pd.DataFrame):
             raise TypeError("data must be a pandas DataFrame")
+        site_attributes = (
+            self.site_attributes if site_attributes is None else site_attributes
+        )
+        site_distances = (
+            self.site_distances if site_distances is None else site_distances
+        )
         direction = reference.selection_direction
         outcomes = []
         for index, candidate in enumerate(candidates):
             try:
-                run_result = Experiment(candidate, frame).run()
+                run_result = Experiment(
+                    candidate, frame,
+                    site_attributes=site_attributes,
+                    site_distances=site_distances,
+                ).run()
             except Exception as exc:
                 outcomes.append(CandidateResult(
                     index=index,
@@ -819,9 +1040,96 @@ class Experiment:
             best=best,
         )
 
+    def _run_bi_acdc(
+        self,
+        frame: pd.DataFrame,
+        case_column: str,
+        artifact_path: Path | None,
+        manifest_path: str | Path | None,
+        site_attributes: pd.DataFrame | None,
+        site_distances,
+    ) -> ExperimentResult:
+        config = self.config
+        if config.validation_method == "grouped_cv":
+            folds = []
+            for fold_index, fold_split in enumerate(
+                grouped_cv_splits(frame, config)
+            ):
+                model, validation_loglik, validation_log_loss = (
+                    _fit_and_score_bi_acdc(
+                        self, config, fold_split, frame, case_column,
+                        site_attributes, site_distances,
+                    )
+                )
+                folds.append(ExperimentFoldResult(
+                    fold=fold_index,
+                    split=fold_split,
+                    model=model,
+                    validation_loglik=validation_loglik,
+                    validation_log_loss=validation_log_loss,
+                ))
+            fold_tuple = tuple(folds)
+            mean_validation_loglik = float(np.mean(
+                [fold.validation_loglik for fold in fold_tuple]
+            ))
+            mean_validation_log_loss = float(np.mean([
+                fold.validation_log_loss for fold in fold_tuple
+            ]))
+            selection_score, status = _selection_score(
+                config,
+                mean_validation_loglik,
+                mean_validation_log_loss,
+                [fold.model for fold in fold_tuple],
+            )
+            return _finalize_run(
+                ExperimentResult(
+                    config=config,
+                    model=None,
+                    split=None,
+                    manifest={},
+                    folds=fold_tuple,
+                    mean_validation_loglik=mean_validation_loglik,
+                    validation_log_loss=mean_validation_log_loss,
+                    selection_score=selection_score,
+                    selection_direction=config.selection_direction,
+                    status=status,
+                ),
+                artifact_path,
+                manifest_path,
+            )
+        if config.validation_method == "temporal_holdout":
+            split = temporal_holdout_split(frame, config)
+        else:
+            split = grouped_split(frame, config)
+        model, validation_loglik, validation_log_loss = _fit_and_score_bi_acdc(
+            self, config, split, frame, case_column,
+            site_attributes, site_distances,
+        )
+        selection_score, status = _selection_score(
+            config, validation_loglik, validation_log_loss, [model],
+        )
+        return _finalize_run(
+            ExperimentResult(
+                config=config,
+                model=model,
+                split=split,
+                manifest={},
+                validation_loglik=validation_loglik,
+                validation_log_loss=validation_log_loss,
+                selection_score=selection_score,
+                selection_direction=config.selection_direction,
+                status=status,
+            ),
+            artifact_path,
+            manifest_path,
+        )
+
     def _validate_data(self, frame: pd.DataFrame) -> str:
         config = self.config
-        if not config.utility_variables:
+        if (
+            not config.utility_variables
+            and config.model_family not in BI_ACDC_FAMILIES
+        ):
             raise ValueError("utility_variables must name at least one data column")
         required = [
             config.group_column,

@@ -1097,11 +1097,17 @@ def test_temporal_holdout_selection_score_uses_configured_objective():
 
 
 def test_capability_table_is_explicit():
-    assert set(EXECUTION_CAPABILITIES) == {("mnl", "numpy")}
-    assert supported_validation_methods("mnl", "numpy") == frozenset({
+    methods = frozenset({
         "grouped_holdout", "grouped_cv", "temporal_holdout",
     })
+    assert set(EXECUTION_CAPABILITIES) == {
+        ("mnl", "numpy"), ("bi_acdc_cl", "numpy"), ("bi_acdc_mxl", "numpy"),
+    }
+    assert supported_validation_methods("mnl", "numpy") == methods
+    assert supported_validation_methods("bi_acdc_cl", "numpy") == methods
+    assert supported_validation_methods("bi_acdc_mxl", "numpy") == methods
     assert supported_validation_methods("mnl", "jax") == frozenset()
+    assert supported_validation_methods("bi_acdc_cl", "jax") == frozenset()
     assert supported_validation_methods("nested_logit", "numpy") == frozenset()
 
 

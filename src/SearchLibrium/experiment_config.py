@@ -14,7 +14,11 @@ import json
 import math
 
 
-MODEL_FAMILIES = frozenset({"mnl", "nested_logit", "mixed_logit", "rrm", "hybrid_choice", "sd_hybrid"})
+BI_ACDC_FAMILIES = frozenset({"bi_acdc_cl", "bi_acdc_mxl"})
+MODEL_FAMILIES = frozenset({
+    "mnl", "nested_logit", "mixed_logit", "rrm", "hybrid_choice",
+    "sd_hybrid", "bi_acdc_cl", "bi_acdc_mxl",
+})
 BACKENDS = frozenset({"numpy", "jax", "numba", "larch"})
 SELECTION_OBJECTIVES = frozenset({"validation_loglikelihood", "validation_log_loss", "bic"})
 SELECTION_DIRECTIONS = {
@@ -31,6 +35,8 @@ CONFIG_SCHEMA_VERSION = 1
 # family or backend being present in the schema does not make it runnable.
 EXECUTION_CAPABILITIES: dict[tuple[str, str], frozenset[str]] = {
     ("mnl", "numpy"): VALIDATION_METHODS,
+    ("bi_acdc_cl", "numpy"): VALIDATION_METHODS,
+    ("bi_acdc_mxl", "numpy"): VALIDATION_METHODS,
 }
 
 
@@ -104,6 +110,67 @@ def _validate_safe_output_path(
     return resolved
 
 
+def _normalize_column_tuple(config: "ExperimentConfig", field_name: str) -> None:
+    values = getattr(config, field_name)
+    if isinstance(values, str) or not isinstance(values, (list, tuple)):
+        raise ValueError(
+            f"{field_name} must be a list or tuple of column names"
+        )
+    if any(not isinstance(v, str) or not v.strip() for v in values):
+        raise ValueError(f"{field_name} must contain nonempty column names")
+    if len(set(values)) != len(values):
+        raise ValueError(f"{field_name} must not repeat a column")
+    object.__setattr__(config, field_name, tuple(values))
+
+
+def _normalize_bi_acdc_fields(config: "ExperimentConfig") -> None:
+    _normalize_column_tuple(config, "landuse_variables")
+    _normalize_column_tuple(config, "acdc_variables")
+    interactions = config.interactions
+    if isinstance(interactions, (str, bytes)) or not isinstance(
+        interactions, (list, tuple)
+    ):
+        raise ValueError(
+            "interactions must be a list or tuple of (individual, target) pairs"
+        )
+    normalized = []
+    for item in interactions:
+        if (
+            isinstance(item, (str, bytes))
+            or not isinstance(item, (list, tuple))
+            or len(item) != 2
+        ):
+            raise ValueError(
+                "each interaction must be an (individual, target) pair"
+            )
+        individual, target = item
+        if any(
+            not isinstance(part, str) or not part.strip()
+            for part in (individual, target)
+        ):
+            raise ValueError("interaction names must be nonempty strings")
+        normalized.append((individual, target))
+    if len(set(normalized)) != len(normalized):
+        raise ValueError("interactions must not repeat a term")
+    object.__setattr__(config, "interactions", tuple(normalized))
+    random = config.random_coefficients
+    if not isinstance(random, Mapping):
+        raise ValueError(
+            "random_coefficients must be a mapping of coefficient name "
+            "to distribution"
+        )
+    if any(
+        not isinstance(key, str) or not key.strip()
+        or not isinstance(value, str) or not value.strip()
+        for key, value in random.items()
+    ):
+        raise ValueError(
+            "random_coefficients must map nonempty names to nonempty "
+            "distributions"
+        )
+    object.__setattr__(config, "random_coefficients", dict(random))
+
+
 @dataclass(frozen=True)
 class ExperimentConfig:
     """A reproducible experiment specification, independent of model fitting."""
@@ -137,6 +204,16 @@ class ExperimentConfig:
     validation_folds: int = 5
     time_column: str | None = None
     schema_version: int = CONFIG_SCHEMA_VERSION
+    distance_column: str = "distance"
+    landuse_variables: tuple[str, ...] = ()
+    acdc_variables: tuple[str, ...] = ()
+    interactions: tuple[tuple[str, str], ...] = ()
+    random_coefficients: dict[str, str] = field(default_factory=dict)
+    include_distance: bool = True
+    random_draws: int = 200
+    site_id_column: str | None = None
+    substitute_threshold: float = 0.0
+    distance_power: float = 1.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -207,6 +284,64 @@ class ExperimentConfig:
         for key in ("print_summary", "print_search_progress", "print_iterations", "save_model", "save_predictions", "save_search_history"):
             if not isinstance(getattr(self, key), bool):
                 raise ValueError(f"{key} must be boolean")
+        if not isinstance(self.distance_column, str) or not self.distance_column.strip():
+            raise ValueError("distance_column must be nonempty")
+        if not isinstance(self.include_distance, bool):
+            raise ValueError("include_distance must be boolean")
+        if (
+            isinstance(self.random_draws, bool)
+            or not isinstance(self.random_draws, int)
+            or self.random_draws < 1
+        ):
+            raise ValueError("random_draws must be a positive integer")
+        if self.site_id_column is not None and (
+            not isinstance(self.site_id_column, str)
+            or not self.site_id_column.strip()
+        ):
+            raise ValueError("site_id_column must be None or a nonempty string")
+        if (
+            isinstance(self.substitute_threshold, bool)
+            or not isinstance(self.substitute_threshold, (int, float))
+            or not math.isfinite(self.substitute_threshold)
+            or self.substitute_threshold < 0
+        ):
+            raise ValueError(
+                "substitute_threshold must be a non-negative finite number"
+            )
+        if (
+            isinstance(self.distance_power, bool)
+            or not isinstance(self.distance_power, (int, float))
+            or not math.isfinite(self.distance_power)
+            or self.distance_power <= 0
+        ):
+            raise ValueError("distance_power must be a positive finite number")
+        _normalize_bi_acdc_fields(self)
+        if self.model_family in BI_ACDC_FAMILIES:
+            spec = self.bi_acdc_spec()
+            if self.model_family == "bi_acdc_cl" and spec.random:
+                raise ValueError("bi_acdc_cl does not accept random_coefficients")
+            if self.model_family == "bi_acdc_mxl" and not spec.random:
+                raise ValueError(
+                    "bi_acdc_mxl requires at least one random coefficient"
+                )
+        elif (
+            self.landuse_variables or self.acdc_variables
+            or self.interactions or self.random_coefficients
+        ):
+            raise ValueError(
+                "BI-ACDC fields require model_family bi_acdc_cl or bi_acdc_mxl"
+            )
+
+    def bi_acdc_spec(self):
+        """Return the validated BI-ACDC specification for this configuration."""
+        from .bi_acdc import BIACDCSpec
+        return BIACDCSpec(
+            landuse=self.landuse_variables,
+            acdc=self.acdc_variables,
+            interactions=self.interactions,
+            random=self.random_coefficients,
+            include_distance=self.include_distance,
+        )
 
     @classmethod
     def from_dict(cls, values: dict[str, Any]) -> "ExperimentConfig":
@@ -253,6 +388,13 @@ class ExperimentConfig:
         """Return a canonical, JSON-safe mapping for this configuration."""
         payload = asdict(self)
         payload["utility_variables"] = list(self.utility_variables)
+        payload["landuse_variables"] = list(self.landuse_variables)
+        payload["acdc_variables"] = list(self.acdc_variables)
+        payload["interactions"] = [list(item) for item in self.interactions]
+        payload["random_coefficients"] = {
+            key: payload["random_coefficients"][key]
+            for key in sorted(payload["random_coefficients"])
+        }
         payload["optimizer_options"] = {
             key: payload["optimizer_options"][key]
             for key in sorted(payload["optimizer_options"])
