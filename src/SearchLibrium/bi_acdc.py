@@ -612,6 +612,7 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
             "correlated": self.correlated, "panel": panels is not None,
             "n_panels": int(self.n_panels), "trace": trace,
         }
+        self.result_["variance_boundaries"] = self.variance_diagnostics()
         return self
 
     def random_covariance(self) -> np.ndarray:
@@ -630,6 +631,57 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
         covariance = self.random_covariance()
         sd = np.sqrt(np.diag(covariance))
         return covariance / np.outer(sd, sd)
+
+    def variance_diagnostics(
+        self,
+        *,
+        zero_tolerance: float = 1e-3,
+        large_tolerance: float = 10.0,
+    ) -> dict:
+        """Report random-coefficient SDs near zero or at large variance."""
+        if self.result_ is None:
+            raise RuntimeError("model has not been fitted")
+        if (
+            isinstance(zero_tolerance, bool)
+            or not np.isfinite(zero_tolerance)
+            or zero_tolerance <= 0
+        ):
+            raise ValueError("zero_tolerance must be a positive number")
+        if (
+            isinstance(large_tolerance, bool)
+            or not np.isfinite(large_tolerance)
+            or large_tolerance <= zero_tolerance
+        ):
+            raise ValueError(
+                "large_tolerance must be greater than zero_tolerance"
+            )
+        sd = np.sqrt(np.diag(self.random_covariance()))
+        coefficients = {}
+        for position, (index, dist) in enumerate(
+            zip(self.rand_idx, self.rand_dist)
+        ):
+            name = self.spec.coef_names[index]
+            value = float(sd[position])
+            at_zero = bool(np.isfinite(value) and value <= zero_tolerance)
+            at_large = bool(
+                not np.isfinite(value) or value >= large_tolerance
+            )
+            coefficients[name] = {
+                "distribution": dist,
+                "sd": value,
+                "variance": value * value,
+                "at_zero": at_zero,
+                "at_large": at_large,
+                "at_boundary": bool(at_zero or at_large),
+            }
+        return {
+            "zero_tolerance": float(zero_tolerance),
+            "large_tolerance": float(large_tolerance),
+            "at_boundary": any(
+                entry["at_boundary"] for entry in coefficients.values()
+            ),
+            "coefficients": coefficients,
+        }
 
 
 def warm_start_vector(

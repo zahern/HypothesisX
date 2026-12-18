@@ -469,6 +469,9 @@ def test_bi_acdc_mxl_runs_through_experiment_path(tmp_path, monkeypatch):
     assert all(
         np.isfinite(entry["loglike"]) for entry in diagnostics["trace"]
     )
+    boundaries = diagnostics["variance_boundaries"]
+    assert boundaries["coefficients"]["ln_dist"]["distribution"] == "n"
+    assert boundaries["coefficients"]["ln_dist"]["at_boundary"] is False
 
 
 def test_bi_acdc_fit_rejects_unsupported_optimizer_options(synthetic):
@@ -944,6 +947,109 @@ def test_mxl_correlated_panel_recovers_covariance():
     recovered_correlation = model.random_correlation()[1, 0]
     np.testing.assert_allclose(recovered_sd, sd, atol=0.2)
     assert recovered_correlation == pytest.approx(correlation, abs=0.2)
+
+
+@pytest.mark.parametrize(
+    ("distribution", "mu", "sigma"),
+    [
+        ("n", 1.0, 0.6),
+        ("ln", 0.0, 0.45),
+        ("nln", 0.0, 0.45),
+        ("tn", 1.5, 0.6),
+    ],
+)
+def test_mxl_synthetic_sd_recovery_for_random_distributions(
+    distribution, mu, sigma,
+):
+    rng = np.random.default_rng(7)
+    n_panels, cases_per_panel, alternatives = 600, 3, 4
+    n_cases = n_panels * cases_per_panel
+    data = {
+        "distance": rng.uniform(0.3, 5.0, (n_cases, alternatives)),
+        "retail": rng.uniform(-2.0, 2.0, (n_cases, alternatives)),
+    }
+    spec = BIACDCSpec(
+        landuse=("retail",), random={"retail": distribution},
+    )
+    design = build_design(data, spec)
+    latent = mu + sigma * rng.standard_normal(n_panels)
+    if distribution == "ln":
+        coefficient = np.exp(latent)
+    elif distribution == "nln":
+        coefficient = -np.exp(latent)
+    elif distribution == "tn":
+        coefficient = np.abs(latent)
+    else:
+        coefficient = latent
+    retail = spec.coef_names.index("retail")
+    distance = spec.coef_names.index("ln_dist")
+    utility = (
+        design[:, :, retail] * np.repeat(
+            coefficient, cases_per_panel,
+        )[:, None]
+        + design[:, :, distance] * -1.0
+        + rng.gumbel(size=(n_cases, alternatives))
+    )
+    y = utility.argmax(axis=1)
+    panels = np.repeat(np.arange(n_panels), cases_per_panel)
+    model = BIACDCMixedLogit(spec, n_draws=120, seed=11)
+    start = (
+        np.array([-1.0, 1.0, np.log(0.8)])
+        if distribution == "tn" else None
+    )
+    model.fit(
+        data, y, panels=panels, method="l-bfgs-b", start=start,
+        options={"maxiter": 500, "ftol": 1e-12, "gtol": 1e-3},
+    )
+    assert model.result_["success"] is True
+    recovered_sd = model.result_["coef"]["sd_retail"]
+    assert recovered_sd == pytest.approx(sigma, abs=0.12)
+    diagnostics = model.variance_diagnostics()
+    assert diagnostics["at_boundary"] is False
+    entry = diagnostics["coefficients"]["retail"]
+    assert entry["distribution"] == distribution
+    assert entry["sd"] == pytest.approx(recovered_sd)
+    assert entry["variance"] == pytest.approx(recovered_sd**2)
+    assert entry["at_zero"] is False
+    assert entry["at_large"] is False
+
+
+def test_mxl_variance_diagnostics_flags_boundaries(synthetic):
+    data, spec, _beta, y = synthetic
+    mspec = BIACDCSpec(
+        landuse=("retail",), random={"ln_dist": "n", "retail": "tn"},
+    )
+    model = BIACDCMixedLogit(mspec)
+    model._setup(data, y, None, "distance")
+    model.result_ = {"coef": {
+        **{name: 0.0 for name in mspec.coef_names},
+        "sd_ln_dist": 1e-5,
+        "sd_retail": 25.0,
+    }}
+    diagnostics = model.variance_diagnostics()
+    assert diagnostics["at_boundary"] is True
+    zero = diagnostics["coefficients"]["ln_dist"]
+    assert zero["distribution"] == "n"
+    assert zero["at_zero"] is True
+    assert zero["at_large"] is False
+    assert zero["at_boundary"] is True
+    assert zero["variance"] == pytest.approx(1e-10)
+    large = diagnostics["coefficients"]["retail"]
+    assert large["distribution"] == "tn"
+    assert large["at_zero"] is False
+    assert large["at_large"] is True
+    assert large["at_boundary"] is True
+    assert large["variance"] == pytest.approx(625.0)
+    custom = model.variance_diagnostics(
+        zero_tolerance=1e-6, large_tolerance=30.0,
+    )
+    assert custom["at_boundary"] is False
+    with pytest.raises(ValueError, match="zero_tolerance"):
+        model.variance_diagnostics(zero_tolerance=0)
+    with pytest.raises(ValueError, match="large_tolerance"):
+        model.variance_diagnostics(zero_tolerance=1.0, large_tolerance=1.0)
+    with pytest.raises(RuntimeError, match="not been fitted"):
+        BIACDCMixedLogit(mspec).variance_diagnostics()
 
 
 def test_mxl_sign_constrained_spec_validation():

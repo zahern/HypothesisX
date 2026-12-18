@@ -253,6 +253,13 @@ def _model_trace(model) -> list[dict[str, Any]]:
     return trace
 
 
+def _model_variance_boundaries(model) -> dict[str, Any] | None:
+    method = getattr(model, "variance_diagnostics", None)
+    if not callable(method):
+        return None
+    return method()
+
+
 def _model_diagnostics(model: MultinomialLogit) -> dict[str, Any]:
     return {
         "converged": bool(getattr(model, "converged", False)),
@@ -260,6 +267,7 @@ def _model_diagnostics(model: MultinomialLogit) -> dict[str, Any]:
         "aic": _finite_number(getattr(model, "aic", None)),
         "bic": _finite_number(getattr(model, "bic", None)),
         "trace": _model_trace(model),
+        "variance_boundaries": _model_variance_boundaries(model),
     }
 
 
