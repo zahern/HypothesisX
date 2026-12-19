@@ -259,6 +259,8 @@ class BIACDCConditionalLogit:
         self.stderr = None
         self.robust_varcov = None
         self.robust_se = None
+        self.cluster_index = None
+        self.n_clusters = None
 
     @property
     def coeff_names(self) -> list[str]:
@@ -323,6 +325,15 @@ class BIACDCConditionalLogit:
         if not self.ident_["identified"]:
             raise ValueError(f"specification not identified: {self.ident_}")
 
+    def _set_cluster_panels(self, cluster_panels) -> None:
+        if cluster_panels is None:
+            self.cluster_index = None
+            self.n_clusters = None
+            return
+        self.cluster_index, self.n_clusters = _panel_index(
+            cluster_panels, len(self.y),
+        )
+
     def _logp(self, beta):
         v = np.where(self.av, self.X @ beta, -np.inf)
         return v - logsumexp(v, axis=1, keepdims=True)
@@ -339,7 +350,12 @@ class BIACDCConditionalLogit:
         return self._case_scores(beta).sum(axis=0)
 
     def _cluster_scores(self, theta):
-        return self._case_scores(theta)
+        scores = self._case_scores(theta)
+        if self.cluster_index is None:
+            return scores
+        clustered = np.zeros((self.n_clusters, scores.shape[1]))
+        np.add.at(clustered, self.cluster_index, scores)
+        return clustered
 
     def _observed_information(self, theta):
         theta = np.asarray(theta, float)
@@ -435,8 +451,9 @@ class BIACDCConditionalLogit:
         return self
 
     def fit(self, data, choice, availability=None, distance="distance", start=None,
-            method="BFGS", options=None):
+            method="BFGS", options=None, cluster_panels=None):
         self._setup(data, choice, availability, distance)
+        self._set_cluster_panels(cluster_panels)
         return self._fit_prepared(
             start=start, method=method, options=options,
         )
@@ -605,7 +622,8 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
     the random coefficients share a full covariance matrix, reported as the
     Cholesky factor L with covariance L L'. Panel integration shares one draw
     across all cases of a panel when ``fit`` or :func:`fitted_loglik` gets
-    panel ids.
+    panel ids. Robust standard errors cluster by panel for panel-integrated
+    fits and for cross-sectional fits that receive ``cluster_panels``.
     """
 
     def __init__(self, spec: BIACDCSpec, n_draws: int = 200,
@@ -639,6 +657,8 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
         )
         self.panel_index = None
         self.n_panels = None
+        self.cluster_index = None
+        self.n_clusters = None
         self.eps_index = None
         self.eps = None
 
@@ -720,10 +740,10 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
 
     def _cluster_scores(self, theta):
         _, case_scores = self._evaluate_case_scores(theta)
-        if self.panel_index is None:
+        if self.cluster_index is None:
             return case_scores
-        scores = np.zeros((self.n_panels, self.n_params))
-        np.add.at(scores, self.panel_index, case_scores)
+        scores = np.zeros((self.n_clusters, self.n_params))
+        np.add.at(scores, self.cluster_index, case_scores)
         return scores
 
     def loglike(self, theta) -> float:
@@ -733,7 +753,10 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
         return self._evaluate(theta)[1]
 
     def fit(self, data, choice, availability=None, distance="distance",
-            start=None, method="BFGS", options=None, panels=None):
+            start=None, method="BFGS", options=None, panels=None,
+            cluster_panels=None):
+        if panels is not None and cluster_panels is not None:
+            raise ValueError("give either panels or cluster_panels, not both")
         self._setup(data, choice, availability, distance)
         n_cases = len(self.y)
         if panels is None:
@@ -743,6 +766,14 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
         else:
             self.panel_index, self.n_panels = _panel_index(panels, n_cases)
             self.eps_index = self.panel_index
+        if cluster_panels is not None:
+            self._set_cluster_panels(cluster_panels)
+        elif panels is not None:
+            self.cluster_index = self.panel_index
+            self.n_clusters = self.n_panels
+        else:
+            self.cluster_index = None
+            self.n_clusters = None
         self.eps = self._draws(self.n_panels)
         return self._fit_prepared(
             start=start, method=method, options=options,

@@ -1595,6 +1595,149 @@ def test_mxl_panel_clustered_sandwich_matches_manual_panel_scores():
     assert not np.allclose(model.robust_varcov, case_varcov)
 
 
+def test_cl_panel_clustered_sandwich_matches_manual_panel_scores():
+    n_panels = 80
+    data, spec, y, panels = _mxl_panel_dataset(
+        19, n_panels, 3, 4, heterogeneous=True,
+    )
+    model = BIACDCConditionalLogit(spec).fit(
+        data, y, cluster_panels=panels + 100, method="bfgs",
+        options={"maxiter": 200},
+    )
+    assert model.converged
+    assert model.cluster_index is not None
+    assert model.n_clusters == n_panels
+    theta = model._theta_fit
+    p = theta.size
+    assert model.Hinv.shape == (p, p)
+    assert model.stderr.shape == (p,)
+    assert model.robust_se.shape == (p,)
+    assert np.all(np.isfinite(model.stderr)) and np.all(model.stderr > 0)
+    assert np.all(np.isfinite(model.robust_se)) and np.all(model.robust_se > 0)
+
+    def panel_logliks(params):
+        logp = model._logp(np.asarray(params, float))
+        chosen = logp[np.arange(len(y)), y]
+        out = np.zeros(n_panels)
+        np.add.at(out, panels, chosen)
+        return out
+
+    step = 1e-5 * np.maximum(1.0, np.abs(theta))
+    scores = np.empty((n_panels, p))
+    for column in range(p):
+        delta = np.zeros(p)
+        delta[column] = step[column]
+        scores[:, column] = (
+            panel_logliks(theta + delta) - panel_logliks(theta - delta)
+        ) / (2 * step[column])
+    np.testing.assert_allclose(
+        model._cluster_scores(theta), scores, rtol=1e-6, atol=1e-7,
+    )
+    expected = model.Hinv @ (scores.T @ scores) @ model.Hinv
+    expected = 0.5 * (expected + expected.T)
+    np.testing.assert_allclose(
+        model.robust_varcov, expected, rtol=1e-8, atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        model.robust_se, np.sqrt(np.abs(np.diag(expected))), rtol=1e-8,
+    )
+    case_scores = model._case_scores(theta)
+    case_varcov = model.Hinv @ (case_scores.T @ case_scores) @ model.Hinv
+    assert not np.allclose(model.robust_varcov, case_varcov)
+
+
+def test_mxl_non_panel_clustered_sandwich_matches_manual_panel_scores():
+    n_panels = 80
+    data, spec, y, panels = _mxl_panel_dataset(
+        19, n_panels, 3, 4, heterogeneous=True,
+    )
+    mspec = BIACDCSpec(landuse=spec.landuse, random={"retail": "n"})
+    model = BIACDCMixedLogit(mspec, n_draws=20, seed=11)
+    model.fit(
+        data, y, cluster_panels=panels + 100, method="bfgs",
+        options={"maxiter": 200, "gtol": 1e-4},
+    )
+    assert model.converged
+    assert model.result_["panel"] is False
+    assert model.panel_index is None
+    assert model.cluster_index is not None
+    assert model.n_clusters == n_panels
+    theta = model._theta_fit
+    p = theta.size
+    assert model.robust_se.shape == (p,)
+    assert np.all(np.isfinite(model.stderr)) and np.all(model.stderr > 0)
+    assert np.all(np.isfinite(model.robust_se)) and np.all(model.robust_se > 0)
+    _, case_scores = model._evaluate_case_scores(theta)
+    scores = np.zeros((n_panels, p))
+    np.add.at(scores, panels, case_scores)
+    np.testing.assert_allclose(
+        model._cluster_scores(theta), scores, rtol=1e-12, atol=1e-12,
+    )
+    expected = model.Hinv @ (scores.T @ scores) @ model.Hinv
+    expected = 0.5 * (expected + expected.T)
+    np.testing.assert_allclose(
+        model.robust_varcov, expected, rtol=1e-8, atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        model.robust_se, np.sqrt(np.abs(np.diag(expected))), rtol=1e-8,
+    )
+    case_varcov = model.Hinv @ (case_scores.T @ case_scores) @ model.Hinv
+    assert not np.allclose(model.robust_varcov, case_varcov)
+    with pytest.raises(ValueError, match="not both"):
+        BIACDCMixedLogit(mspec, n_draws=20, seed=11).fit(
+            data, y, panels=panels, cluster_panels=panels,
+        )
+
+
+@pytest.mark.parametrize("model_family", ["bi_acdc_cl", "bi_acdc_mxl"])
+def test_bi_acdc_experiment_clusters_robust_se_by_panel(
+    tmp_path, monkeypatch, model_family,
+):
+    monkeypatch.chdir(tmp_path)
+    frame, site_attributes, distances = _bi_acdc_frame(n_groups=36)
+    extra = {}
+    if model_family == "bi_acdc_mxl":
+        extra = {
+            "random_coefficients": {"ln_dist": "n"},
+            "random_draws": 15,
+        }
+    config = ExperimentConfig(
+        name=f"cluster_{model_family}", model_family=model_family,
+        choice_id_column="choice_id",
+        landuse_variables=("retail",), acdc_variables=("retail",),
+        validation_method="grouped_holdout",
+        validation_fraction=0.2, test_fraction=0.2,
+        random_seed=7, output_dir="results",
+        **extra,
+    )
+    result = Experiment(
+        config, frame, site_attributes=site_attributes,
+        site_distances=distances,
+    ).run()
+    assert result.status == "success"
+    model = result.model
+    assert model is not None and model.converged
+    assert result.split is not None
+    assert model.cluster_index is not None
+    assert model.n_clusters == len(result.split.train_groups)
+    if model_family == "bi_acdc_mxl":
+        assert model.result_["panel"] is False
+    theta = model._theta_fit
+    if isinstance(model, BIACDCMixedLogit):
+        _, case_scores = model._evaluate_case_scores(theta)
+    else:
+        case_scores = model._case_scores(theta)
+    clustered = np.zeros((model.n_clusters, case_scores.shape[1]))
+    np.add.at(clustered, model.cluster_index, case_scores)
+    expected = model.Hinv @ (clustered.T @ clustered) @ model.Hinv
+    expected = 0.5 * (expected + expected.T)
+    np.testing.assert_allclose(
+        model.robust_varcov, expected, rtol=1e-8, atol=1e-12,
+    )
+    case_varcov = model.Hinv @ (case_scores.T @ case_scores) @ model.Hinv
+    assert not np.allclose(model.robust_varcov, case_varcov)
+
+
 def test_mxl_boundary_lr_does_not_reject_true_zero_sd():
     data, spec, y, panels = _mxl_panel_dataset(
         23, 100, 3, 4, heterogeneous=False,

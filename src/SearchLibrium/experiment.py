@@ -945,11 +945,9 @@ def _bi_acdc_arrays(
         }
     except (TypeError, ValueError) as exc:
         raise ValueError("BI-ACDC columns must be numeric") from exc
-    panels = None
-    if config.panel_integration:
-        panels = prepared[config.group_column].to_numpy().reshape(
-            n_cases, n_alternatives,
-        )[:, 0]
+    panels = prepared[config.group_column].to_numpy().reshape(
+        n_cases, n_alternatives,
+    )[:, 0]
     return data, y, avail_wide, panels
 
 
@@ -979,6 +977,8 @@ def _fit_and_score_bi_acdc(
     fit_kwargs = _bi_acdc_fit_kwargs(config)
     if config.panel_integration:
         fit_kwargs["panels"] = train_panels
+    else:
+        fit_kwargs["cluster_panels"] = train_panels
     if warm_start is not None:
         fit_kwargs["start"] = warm_start
     model.fit(
@@ -992,7 +992,7 @@ def _fit_and_score_bi_acdc(
     validation_loglik = fitted_loglik(
         model, validation_data, y_val, avail_val,
         distance=config.distance_column,
-        panels=validation_panels,
+        panels=validation_panels if config.panel_integration else None,
     )
     return model, validation_loglik, -validation_loglik / len(y_val)
 
