@@ -959,6 +959,66 @@ def test_mxl_correlated_panel_recovers_covariance():
     assert covariance_diag["pairs"][0]["coefficient_b"] == "retail"
 
 
+def test_mxl_panel_bic_uses_n_panels_and_can_change_ranking():
+    rng = np.random.default_rng(7)
+    n_panels, cases_per_panel, alternatives = 120, 10, 4
+    n_cases = n_panels * cases_per_panel
+    data = {
+        "distance": rng.uniform(0.3, 5.0, (n_cases, alternatives)),
+        "retail": rng.uniform(-2.0, 2.0, (n_cases, alternatives)),
+    }
+    spec_one = BIACDCSpec(
+        landuse=("retail",), random={"ln_dist": "n"},
+    )
+    spec_two = BIACDCSpec(
+        landuse=("retail",), random={"ln_dist": "n", "retail": "n"},
+    )
+    design = build_design(data, spec_one)
+    panel_betas = np.column_stack([
+        -1.0 + 0.5 * rng.standard_normal(n_panels),
+        0.8 + 0.22 * rng.standard_normal(n_panels),
+    ])
+    betas = np.repeat(panel_betas, cases_per_panel, axis=0)
+    utility = (
+        np.einsum("njk,nk->nj", design, betas)
+        + rng.gumbel(size=(n_cases, alternatives))
+    )
+    y = utility.argmax(axis=1)
+    panels = np.repeat(np.arange(n_panels), cases_per_panel)
+    models = {}
+    for label, spec in (("one", spec_one), ("two", spec_two)):
+        model = BIACDCMixedLogit(spec, n_draws=40, seed=11)
+        model.fit(
+            data, y, panels=panels, method="bfgs",
+            options={"maxiter": 250, "gtol": 1e-4},
+        )
+        assert model.result_["panel"] is True
+        assert model.result_["n_panels"] == n_panels
+        assert model.converged
+        assert model.bic == pytest.approx(
+            -2.0 * model.loglik + model.n_params * np.log(n_panels)
+        )
+        models[label] = model
+    old_bic = {
+        label: -2.0 * model.loglik
+        + model.n_params * np.log(n_cases)
+        for label, model in models.items()
+    }
+    assert old_bic["one"] < old_bic["two"]
+    assert models["two"].bic < models["one"].bic
+    cross_sectional = BIACDCMixedLogit(spec_one, n_draws=40, seed=11)
+    cross_sectional.fit(
+        data, y, method="bfgs",
+        options={"maxiter": 250, "gtol": 1e-4},
+    )
+    assert cross_sectional.result_["panel"] is False
+    assert cross_sectional.result_["n_panels"] == n_cases
+    assert cross_sectional.bic == pytest.approx(
+        -2.0 * cross_sectional.loglik
+        + cross_sectional.n_params * np.log(n_cases)
+    )
+
+
 @pytest.mark.parametrize(
     ("distribution", "mu", "sigma"),
     [

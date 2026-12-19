@@ -796,11 +796,16 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
         est = theta.copy()
         est[k:k + r] = np.exp(est[k:k + r])
         self._theta_fit = theta
+        sample_size = (
+            int(self.n_panels)
+            if self.panel_index is not None and self.n_panels is not None
+            else n_cases
+        )
         self.result_ = {
             "model": self.spec.model_name, "coef": dict(zip(names, est)),
             "loglike": -res.fun, "success": bool(res.success),
             "n_params": len(names),
-            "bic": 2 * res.fun + len(names) * np.log(n_cases),
+            "bic": 2 * res.fun + len(names) * np.log(sample_size),
             "correlated": self.correlated, "panel": self.panel_index is not None,
             "n_panels": int(self.n_panels), "trace": trace,
         }
