@@ -949,6 +949,14 @@ def test_mxl_correlated_panel_recovers_covariance():
     recovered_correlation = model.random_correlation()[1, 0]
     np.testing.assert_allclose(recovered_sd, sd, atol=0.2)
     assert recovered_correlation == pytest.approx(correlation, abs=0.2)
+    covariance_diag = model.variance_diagnostics()["covariance"]
+    assert covariance_diag["singular"] is False
+    assert covariance_diag["high_correlation"] is False
+    assert covariance_diag["max_abs_correlation"] == pytest.approx(
+        abs(recovered_correlation),
+    )
+    assert covariance_diag["pairs"][0]["coefficient_a"] == "ln_dist"
+    assert covariance_diag["pairs"][0]["coefficient_b"] == "retail"
 
 
 @pytest.mark.parametrize(
@@ -1246,6 +1254,157 @@ def test_mxl_variance_utility_sd_for_transformed_distributions(
     assert entry["at_boundary"] == entry["at_large"]
 
 
+def _correlated_diagnostics(
+    synthetic, random, values, *, landuse=("retail",), **kwargs,
+):
+    data, _spec, _beta, y = synthetic
+    spec = BIACDCSpec(landuse=landuse, random=random)
+    model = BIACDCMixedLogit(spec, correlated=True)
+    model._setup(data, y, None, "distance")
+    model.result_ = {"coef": {
+        **{name: 0.0 for name in spec.coef_names},
+        **values,
+    }}
+    return model.variance_diagnostics(**kwargs)
+
+
+def _two_random_values(rho):
+    return {
+        "sd_ln_dist": 0.8,
+        "sd_retail": np.sqrt(1.0 - rho**2),
+        "chol_retail_ln_dist": rho,
+    }
+
+
+def test_mxl_variance_diagnostics_flags_high_correlation(synthetic):
+    random = {"ln_dist": "n", "retail": "n"}
+    flagged = _correlated_diagnostics(
+        synthetic, random, _two_random_values(0.995),
+    )
+    covariance = flagged["covariance"]
+    assert covariance["max_abs_correlation"] == pytest.approx(0.995)
+    assert covariance["high_correlation"] is True
+    assert covariance["singular"] is False
+    assert covariance["at_boundary"] is True
+    assert flagged["at_boundary"] is True
+    pair = covariance["pairs"][0]
+    assert pair["coefficient_a"] == "ln_dist"
+    assert pair["coefficient_b"] == "retail"
+    assert pair["correlation"] == pytest.approx(0.995)
+    assert pair["at_boundary"] is True
+    assert all(
+        entry["at_boundary"] is False
+        for entry in flagged["coefficients"].values()
+    )
+
+    healthy = _correlated_diagnostics(
+        synthetic, random, _two_random_values(0.5),
+    )
+    assert healthy["at_boundary"] is False
+    assert healthy["covariance"]["singular"] is False
+    assert healthy["covariance"]["high_correlation"] is False
+    assert healthy["covariance"]["max_abs_correlation"] == pytest.approx(0.5)
+    assert healthy["covariance"]["pairs"][0]["at_boundary"] is False
+
+    negative = _correlated_diagnostics(
+        synthetic, random, _two_random_values(-0.995),
+    )
+    assert negative["covariance"]["high_correlation"] is True
+    assert negative["covariance"]["max_abs_correlation"] == pytest.approx(
+        0.995,
+    )
+    assert negative["covariance"]["pairs"][0]["correlation"] == pytest.approx(
+        -0.995,
+    )
+    assert negative["at_boundary"] is True
+
+    relaxed = _correlated_diagnostics(
+        synthetic, random, _two_random_values(0.5),
+        correlation_tolerance=0.4,
+    )
+    assert relaxed["covariance"]["high_correlation"] is True
+    assert relaxed["at_boundary"] is True
+
+    near = _correlated_diagnostics(
+        synthetic, random, _two_random_values(0.98),
+        singular_tolerance=0.02,
+    )
+    assert near["covariance"]["high_correlation"] is False
+    assert near["covariance"]["singular"] is True
+    assert near["at_boundary"] is True
+    strict = _correlated_diagnostics(
+        synthetic, random, _two_random_values(0.98),
+        singular_tolerance=0.001,
+    )
+    assert strict["covariance"]["singular"] is False
+    assert strict["at_boundary"] is False
+
+    with pytest.raises(ValueError, match="correlation_tolerance"):
+        _correlated_diagnostics(
+            synthetic, random, _two_random_values(0.5),
+            correlation_tolerance=0,
+        )
+    with pytest.raises(ValueError, match="correlation_tolerance"):
+        _correlated_diagnostics(
+            synthetic, random, _two_random_values(0.5),
+            correlation_tolerance=1.5,
+        )
+    with pytest.raises(ValueError, match="singular_tolerance"):
+        _correlated_diagnostics(
+            synthetic, random, _two_random_values(0.5),
+            singular_tolerance=0,
+        )
+
+
+def test_mxl_variance_diagnostics_flags_singular_covariance(synthetic):
+    pair = _correlated_diagnostics(
+        synthetic,
+        {"ln_dist": "n", "retail": "n"},
+        {
+            "sd_ln_dist": 0.8,
+            "sd_retail": 0.0,
+            "chol_retail_ln_dist": 1.0,
+        },
+    )
+    covariance = pair["covariance"]
+    assert covariance["singular"] is True
+    assert covariance["high_correlation"] is True
+    assert covariance["min_eigenvalue"] == pytest.approx(0.0, abs=1e-12)
+    assert covariance["max_eigenvalue"] == pytest.approx(1.64)
+    assert pair["at_boundary"] is True
+    assert all(
+        entry["at_boundary"] is False
+        for entry in pair["coefficients"].values()
+    )
+
+    triple = _correlated_diagnostics(
+        synthetic,
+        {"ln_dist": "n", "retail": "n", "recreation": "n"},
+        {
+            "sd_ln_dist": 1.0,
+            "sd_retail": 1.0,
+            "sd_recreation": 0.0,
+            "chol_retail_ln_dist": 0.0,
+            "chol_recreation_ln_dist": 1.0,
+            "chol_recreation_retail": 1.0,
+        },
+        landuse=("retail", "recreation"),
+    )
+    covariance = triple["covariance"]
+    assert covariance["min_eigenvalue"] == pytest.approx(0.0, abs=1e-12)
+    assert covariance["max_eigenvalue"] == pytest.approx(3.0)
+    assert covariance["high_correlation"] is False
+    assert covariance["max_abs_correlation"] == pytest.approx(
+        1.0 / np.sqrt(2.0),
+    )
+    assert covariance["singular"] is True
+    assert triple["at_boundary"] is True
+    assert all(
+        entry["at_boundary"] is False
+        for entry in triple["coefficients"].values()
+    )
+
+
 def test_mxl_variance_diagnostics_are_json_safe_for_nonfinite_sd(synthetic):
     from SearchLibrium.experiment import _model_diagnostics
 
@@ -1266,6 +1425,13 @@ def test_mxl_variance_diagnostics_are_json_safe_for_nonfinite_sd(synthetic):
     }
     diagnostics = model.variance_diagnostics()
     assert diagnostics["at_boundary"] is False
+    covariance = diagnostics["covariance"]
+    assert covariance["min_eigenvalue"] is None
+    assert covariance["max_eigenvalue"] is None
+    assert covariance["singular"] is False
+    assert covariance["high_correlation"] is False
+    assert covariance["at_boundary"] is False
+    assert covariance["pairs"][0]["correlation"] is None
     for name in ("ln_dist", "retail"):
         entry = diagnostics["coefficients"][name]
         assert entry["latent_sd"] is None
@@ -1281,6 +1447,9 @@ def test_mxl_variance_diagnostics_are_json_safe_for_nonfinite_sd(synthetic):
     assert artifact_diagnostics["variance_boundaries"][
         "coefficients"
     ]["ln_dist"]["latent_sd"] is None
+    assert artifact_diagnostics["variance_boundaries"][
+        "covariance"
+    ]["max_eigenvalue"] is None
 
 
 def _mxl_panel_dataset(

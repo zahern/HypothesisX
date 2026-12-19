@@ -826,17 +826,100 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
         sd = np.sqrt(np.diag(covariance))
         return covariance / np.outer(sd, sd)
 
+    def _covariance_diagnostics(
+        self,
+        covariance: np.ndarray,
+        correlation_tolerance: float,
+        singular_tolerance: float,
+    ) -> dict:
+        """Report singularity and high correlations of the covariance."""
+        r = len(self.rand_idx)
+        names = [self.spec.coef_names[index] for index in self.rand_idx]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            sd = np.sqrt(np.diag(covariance))
+            pairs = []
+            for first in range(r):
+                for second in range(first + 1, r):
+                    denominator = sd[first] * sd[second]
+                    valid = bool(
+                        np.isfinite(denominator) and denominator > 0
+                    )
+                    correlation = (
+                        float(covariance[first, second] / denominator)
+                        if valid
+                        else float("nan")
+                    )
+                    finite = bool(np.isfinite(correlation))
+                    pairs.append({
+                        "coefficient_a": names[first],
+                        "coefficient_b": names[second],
+                        "correlation": correlation if finite else None,
+                        "at_boundary": bool(
+                            finite
+                            and abs(correlation) > correlation_tolerance
+                        ),
+                    })
+        eigenvalues = None
+        if np.all(np.isfinite(covariance)):
+            try:
+                eigenvalues = np.linalg.eigvalsh(covariance)
+            except np.linalg.LinAlgError:
+                eigenvalues = None
+        finite_eigenvalues = bool(
+            eigenvalues is not None and np.all(np.isfinite(eigenvalues))
+        )
+        min_eigenvalue = (
+            float(eigenvalues[0]) if finite_eigenvalues else None
+        )
+        max_eigenvalue = (
+            float(eigenvalues[-1]) if finite_eigenvalues else None
+        )
+        singular = bool(
+            self.correlated
+            and finite_eigenvalues
+            and (
+                max_eigenvalue <= 0.0
+                or min_eigenvalue <= singular_tolerance * max_eigenvalue
+            )
+        )
+        correlations = [
+            abs(pair["correlation"])
+            for pair in pairs
+            if pair["correlation"] is not None
+        ]
+        high_correlation = any(pair["at_boundary"] for pair in pairs)
+        return {
+            "n_random": r,
+            "min_eigenvalue": min_eigenvalue,
+            "max_eigenvalue": max_eigenvalue,
+            "singular": singular,
+            "singular_tolerance": float(singular_tolerance),
+            "correlation_tolerance": float(correlation_tolerance),
+            "max_abs_correlation": (
+                float(max(correlations)) if correlations else None
+            ),
+            "high_correlation": high_correlation,
+            "pairs": pairs,
+            "at_boundary": bool(singular or high_correlation),
+        }
+
     def variance_diagnostics(
         self,
         *,
         zero_tolerance: float = 1e-3,
         large_tolerance: float = 10.0,
+        correlation_tolerance: float = 0.99,
+        singular_tolerance: float = 1e-8,
     ) -> dict:
         """Report random-coefficient SDs near zero or at large variance.
 
         Tolerances apply in utility units to the attribute-scaled SD:
         ``coefficient_sd * attribute_within_sd``, where the attribute SD is
-        computed across alternatives within each choice set.
+        computed across alternatives within each choice set. The full
+        covariance matrix is also checked: a correlated fit is at the boundary
+        when its smallest eigenvalue is near zero relative to the largest, and
+        any fit is at the boundary when some
+        ``|rho| > correlation_tolerance``.
         """
         if self.result_ is None:
             raise RuntimeError("model has not been fitted")
@@ -854,10 +937,30 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
             raise ValueError(
                 "large_tolerance must be greater than zero_tolerance"
             )
+        if (
+            isinstance(correlation_tolerance, bool)
+            or not np.isfinite(correlation_tolerance)
+            or not 0 < correlation_tolerance <= 1
+        ):
+            raise ValueError(
+                "correlation_tolerance must be between 0 and 1"
+            )
+        if (
+            isinstance(singular_tolerance, bool)
+            or not np.isfinite(singular_tolerance)
+            or singular_tolerance <= 0
+        ):
+            raise ValueError(
+                "singular_tolerance must be a positive number"
+            )
         with np.errstate(over="ignore", invalid="ignore"):
-            latent_variance = np.diag(self.random_covariance())
+            covariance_matrix = self.random_covariance()
+            latent_variance = np.diag(covariance_matrix)
             latent_sd = np.sqrt(latent_variance)
             attribute_sd = _within_choice_sd(self.X, self.av)
+        covariance = self._covariance_diagnostics(
+            covariance_matrix, correlation_tolerance, singular_tolerance,
+        )
         coefficients = {}
         for position, (index, dist) in enumerate(
             zip(self.rand_idx, self.rand_dist)
@@ -922,8 +1025,13 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
             "zero_tolerance": float(zero_tolerance),
             "large_tolerance": float(large_tolerance),
             "tolerance_basis": "coefficient_sd * attribute_within_sd",
-            "at_boundary": any(
-                entry["at_boundary"] for entry in coefficients.values()
+            "covariance": covariance,
+            "at_boundary": bool(
+                covariance["at_boundary"]
+                or any(
+                    entry["at_boundary"]
+                    for entry in coefficients.values()
+                )
             ),
             "coefficients": coefficients,
         }
