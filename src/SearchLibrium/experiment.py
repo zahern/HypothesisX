@@ -23,7 +23,16 @@ import numpy as np
 import pandas as pd
 from scipy.special import logsumexp
 
-from .experiment_config import ExperimentConfig
+from .bi_acdc import (
+    BIACDCConditionalLogit,
+    BIACDCMixedLogit,
+    BIACDCSpec,
+    fitted_loglik,
+    prepare_acdc2_fold,
+    prepare_acdc2_frame,
+    warm_start_vector,
+)
+from .experiment_config import BI_ACDC_FAMILIES, ExperimentConfig
 from .multinomial_logit import MultinomialLogit
 
 
@@ -42,6 +51,7 @@ _CANDIDATE_COMPARABLE_FIELDS = (
     "validation_folds",
     "random_seed",
     "time_column",
+    "spatial_column",
 )
 
 
@@ -63,7 +73,7 @@ class ExperimentFoldResult:
 
     fold: int
     split: ExperimentSplit
-    model: MultinomialLogit
+    model: MultinomialLogit | BIACDCConditionalLogit
     validation_loglik: float
     validation_log_loss: float | None = None
 
@@ -78,7 +88,7 @@ class ExperimentResult:
     """
 
     config: ExperimentConfig
-    model: MultinomialLogit | None
+    model: MultinomialLogit | BIACDCConditionalLogit | None
     split: ExperimentSplit | None
     manifest: dict[str, Any]
     validation_loglik: float | None = None
@@ -112,6 +122,7 @@ class CandidateSearchResult:
     selection_direction: str
     candidates: tuple[CandidateResult, ...]
     best: CandidateResult | None
+    history_path: str | None = None
 
     @property
     def status(self) -> str:
@@ -226,12 +237,52 @@ def _model_coefficients(model: MultinomialLogit) -> dict[str, float | None]:
     return coefficients
 
 
+def _model_trace(model) -> list[dict[str, Any]]:
+    result = getattr(model, "result_", None)
+    raw_trace = result.get("trace") if isinstance(result, Mapping) else None
+    if not raw_trace:
+        return []
+    trace = []
+    for entry in raw_trace:
+        if not isinstance(entry, Mapping):
+            continue
+        trace.append({
+            "iteration": entry.get("iteration"),
+            "loglike": _finite_number(entry.get("loglike")),
+        })
+    return trace
+
+
+def _json_safe_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            str(key): _json_safe_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_value(item) for item in value]
+    if isinstance(value, (bool, str)) or value is None:
+        return value
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    return _finite_number(value)
+
+
+def _model_variance_boundaries(model) -> dict[str, Any] | None:
+    method = getattr(model, "variance_diagnostics", None)
+    if not callable(method):
+        return None
+    return _json_safe_value(method())
+
+
 def _model_diagnostics(model: MultinomialLogit) -> dict[str, Any]:
     return {
         "converged": bool(getattr(model, "converged", False)),
         "loglik": _finite_number(getattr(model, "loglik", None)),
         "aic": _finite_number(getattr(model, "aic", None)),
         "bic": _finite_number(getattr(model, "bic", None)),
+        "trace": _model_trace(model),
+        "variance_boundaries": _model_variance_boundaries(model),
     }
 
 
@@ -272,6 +323,81 @@ def _build_run_artifact(result: "ExperimentResult") -> dict[str, Any]:
         "folds": folds,
         "mean_validation_loglik": _finite_number(result.mean_validation_loglik),
         "mean_validation_log_loss": mean_validation_log_loss,
+    }
+
+
+def _candidate_trace(candidate: CandidateResult) -> list[dict[str, Any]]:
+    result = candidate.result
+    if result is None:
+        return []
+    if result.model is not None:
+        return _model_trace(result.model)
+    return [
+        {"fold": fold.fold, "trace": _model_trace(fold.model)}
+        for fold in result.folds
+    ]
+
+
+def _candidate_comparison_entry(candidate: CandidateResult) -> dict[str, Any]:
+    result = candidate.result
+    entry = {
+        "index": candidate.index,
+        "name": candidate.name,
+        "status": candidate.status,
+        "selection_score": _finite_number(candidate.selection_score),
+        "selection_direction": candidate.selection_direction,
+        "error": candidate.error,
+        "validation_loglik": None,
+        "validation_log_loss": None,
+        "converged": False,
+        "bic": None,
+        "trace": _candidate_trace(candidate),
+    }
+    if result is None:
+        return entry
+    entry["validation_loglik"] = _finite_number(result.validation_loglik)
+    entry["validation_log_loss"] = _finite_number(result.validation_log_loss)
+    model = result.model
+    if model is not None:
+        entry["converged"] = bool(getattr(model, "converged", False))
+        entry["bic"] = _finite_number(getattr(model, "bic", None))
+    elif result.folds:
+        entry["converged"] = all(
+            bool(getattr(fold.model, "converged", False))
+            for fold in result.folds
+        )
+        bics = [getattr(fold.model, "bic", None) for fold in result.folds]
+        if bics and all(bic is not None for bic in bics):
+            entry["bic"] = _finite_number(
+                np.mean([float(bic) for bic in bics])
+            )
+    return entry
+
+
+def _search_artifact_path(config: ExperimentConfig) -> Path:
+    filename = f"{_safe_artifact_stem(config.name)}_search_history.json"
+    return (Path(config.output_dir) / filename).resolve(strict=False)
+
+
+def _build_search_artifact(
+    search: CandidateSearchResult,
+) -> dict[str, Any]:
+    best = search.best
+    return {
+        "schema_version": 1,
+        "kind": "candidate_search",
+        "status": search.status,
+        "selection_objective": search.selection_objective,
+        "selection_direction": search.selection_direction,
+        "best": None if best is None else {
+            "index": best.index,
+            "name": best.name,
+            "selection_score": _finite_number(best.selection_score),
+        },
+        "candidates": [
+            _candidate_comparison_entry(candidate)
+            for candidate in search.candidates
+        ],
     }
 
 
@@ -376,6 +502,83 @@ def grouped_split(data: pd.DataFrame, config: ExperimentConfig) -> ExperimentSpl
         train_groups=tuple(train_groups),
         validation_groups=tuple(validation_groups),
         test_groups=tuple(test_groups),
+    )
+
+
+def spatial_holdout_split(
+    data: pd.DataFrame, config: ExperimentConfig,
+) -> ExperimentSplit:
+    """Split rows by whole ``config.spatial_column`` values.
+
+    Spatial units are sorted, shuffled with ``config.random_seed`` and cut
+    into test, validation and training units. Each group must belong to one
+    spatial unit, so no spatial unit, group or choice set is split.
+    """
+    if not isinstance(data, pd.DataFrame):
+        raise TypeError("data must be a pandas DataFrame")
+    if not isinstance(config, ExperimentConfig):
+        raise TypeError("config must be an ExperimentConfig")
+    if config.spatial_column is None:
+        raise ValueError("spatial_column is required for spatial_holdout")
+    spatial_column = config.spatial_column
+    if spatial_column not in data.columns:
+        raise ValueError(
+            f"spatial column {spatial_column!r} is not in the data"
+        )
+    spatial = data[spatial_column]
+    if spatial.isna().any():
+        raise ValueError(
+            f"spatial column {spatial_column!r} contains missing values"
+        )
+    group_values, _unique_groups = _validated_groups(data, config)
+    group_spatial = data[[config.group_column, spatial_column]].drop_duplicates()
+    spanning = group_spatial[config.group_column].duplicated()
+    if spanning.any():
+        bad = group_spatial.loc[spanning, config.group_column].iloc[0]
+        raise ValueError(
+            f"group {bad!r} belongs to more than one spatial unit"
+        )
+    spatial_values = spatial.to_numpy()
+    unique_spatial = list(pd.unique(spatial_values))
+    try:
+        unique_spatial = sorted(unique_spatial)
+    except TypeError as exc:
+        raise ValueError(
+            "spatial column values must be mutually comparable"
+        ) from exc
+    n_units = len(unique_spatial)
+    if n_units < 3:
+        raise ValueError("spatial holdout needs at least 3 spatial units")
+    n_test = max(1, int(round(config.test_fraction * n_units)))
+    n_validation = max(1, int(round(config.validation_fraction * n_units)))
+    while n_test + n_validation > n_units - 1:
+        if n_validation >= n_test and n_validation > 1:
+            n_validation -= 1
+        elif n_test > 1:
+            n_test -= 1
+        else:
+            raise ValueError(
+                "not enough spatial units for non-empty train, validation "
+                "and test splits"
+            )
+    order = np.random.default_rng(config.random_seed).permutation(n_units)
+    test_units = [unique_spatial[i] for i in order[:n_test]]
+    validation_units = [
+        unique_spatial[i] for i in order[n_test:n_test + n_validation]
+    ]
+    train_units = [
+        unique_spatial[i] for i in order[n_test + n_validation:]
+    ]
+    train_idx = _indices_for_groups(spatial_values, train_units)
+    validation_idx = _indices_for_groups(spatial_values, validation_units)
+    test_idx = _indices_for_groups(spatial_values, test_units)
+    return ExperimentSplit(
+        train_idx=train_idx,
+        validation_idx=validation_idx,
+        test_idx=test_idx,
+        train_groups=tuple(pd.unique(group_values[train_idx])),
+        validation_groups=tuple(pd.unique(group_values[validation_idx])),
+        test_groups=tuple(pd.unique(group_values[test_idx])),
     )
 
 
@@ -550,6 +753,205 @@ def _new_mnl(
     return model
 
 
+def _bi_acdc_fit_kwargs(config: ExperimentConfig) -> dict:
+    """Return the SciPy method and options for one BI-ACDC fit."""
+    options = dict(config.optimizer_options)
+    options.setdefault("maxiter", int(config.max_iterations))
+    return {"method": config.optimizer, "options": options}
+
+
+def _bi_acdc_required_columns(
+    config: ExperimentConfig, spec,
+) -> list[str]:
+    columns = []
+    if spec.include_distance:
+        columns.append(config.distance_column)
+    columns.extend(spec.landuse)
+    for g in config.acdc_variables:
+        columns.extend([f"AC_{g}", f"AS_{g}"])
+    for individual, _target in spec.interactions:
+        columns.append(individual)
+    return list(dict.fromkeys(columns))
+
+
+def _validate_prepared_bi_acdc_frame(
+    prepared: pd.DataFrame,
+    config: ExperimentConfig,
+    spec,
+):
+    required = _bi_acdc_required_columns(config, spec)
+    missing = [name for name in required if name not in prepared.columns]
+    if missing:
+        raise ValueError(f"data is missing required column(s): {missing}")
+    return prepared
+
+
+def _prepare_bi_acdc_frame(
+    frame: pd.DataFrame,
+    config: ExperimentConfig,
+    site_attributes: pd.DataFrame | None,
+    site_distances,
+):
+    """Build fold-local AC/AS columns for the rows of one split."""
+    prepared = frame
+    spec = config.bi_acdc_spec()
+    if config.acdc_variables:
+        acdc_columns = [
+            name
+            for g in config.acdc_variables
+            for name in (f"AC_{g}", f"AS_{g}")
+        ]
+        if site_attributes is not None and site_distances is not None:
+            prepared = prepare_acdc2_frame(
+                frame,
+                alternative_column=config.alternative_column,
+                attribute_names=config.acdc_variables,
+                site_attributes=site_attributes,
+                distances=site_distances,
+                site_id_column=config.site_id_column,
+                substitute_threshold=config.substitute_threshold,
+                distance_power=config.distance_power,
+            )
+        else:
+            missing = [
+                name for name in acdc_columns if name not in frame.columns
+            ]
+            if missing:
+                raise ValueError(
+                    "site_attributes and site_distances are required to "
+                    f"build BI-ACDC AC/AS columns; missing: {missing}"
+                )
+    return (
+        _validate_prepared_bi_acdc_frame(prepared, config, spec),
+        spec,
+    )
+
+
+def _prepare_bi_acdc_fold(
+    frame: pd.DataFrame,
+    config: ExperimentConfig,
+    split: ExperimentSplit,
+    site_attributes: pd.DataFrame | None,
+    site_distances,
+):
+    """Prepare the train and validation frames of one fold."""
+    spec = config.bi_acdc_spec()
+    if (
+        config.acdc_variables
+        and site_attributes is not None
+        and site_distances is not None
+    ):
+        train_frame, validation_frame = prepare_acdc2_fold(
+            frame,
+            train_idx=split.train_idx,
+            validation_idx=split.validation_idx,
+            alternative_column=config.alternative_column,
+            attribute_names=config.acdc_variables,
+            site_attributes=site_attributes,
+            distances=site_distances,
+            site_id_column=config.site_id_column,
+            substitute_threshold=config.substitute_threshold,
+            distance_power=config.distance_power,
+        )
+        train_frame = _validate_prepared_bi_acdc_frame(
+            train_frame, config, spec,
+        )
+        validation_frame = _validate_prepared_bi_acdc_frame(
+            validation_frame, config, spec,
+        )
+        return train_frame, validation_frame, spec
+    train_frame, _ = _prepare_bi_acdc_frame(
+        frame.iloc[split.train_idx], config, site_attributes, site_distances,
+    )
+    validation_frame, _ = _prepare_bi_acdc_frame(
+        frame.iloc[split.validation_idx], config,
+        site_attributes, site_distances,
+    )
+    return train_frame, validation_frame, spec
+
+
+def _bi_acdc_arrays(
+    experiment,
+    prepared: pd.DataFrame,
+    config: ExperimentConfig,
+    case_column: str,
+    spec,
+):
+    _unused, chosen, alt_long, ids_long, avail = (
+        experiment._mnl_frame_arrays(prepared, case_column)
+    )
+    ids_array = np.asarray(ids_long)
+    n_cases = int(np.sum(np.r_[True, ids_array[1:] != ids_array[:-1]]))
+    if n_cases < 1 or len(chosen) % n_cases != 0:
+        raise ValueError("choice situations must form equal-length blocks")
+    n_alternatives = len(chosen) // n_cases
+    y = chosen.reshape(n_cases, n_alternatives).argmax(axis=1)
+    avail_wide = (
+        None if avail is None
+        else avail.reshape(n_cases, n_alternatives) > 0
+    )
+    required = _bi_acdc_required_columns(config, spec)
+    try:
+        data = {
+            name: prepared[name].to_numpy(dtype=float).reshape(
+                n_cases, n_alternatives,
+            )
+            for name in required
+        }
+    except (TypeError, ValueError) as exc:
+        raise ValueError("BI-ACDC columns must be numeric") from exc
+    panels = None
+    if config.panel_integration:
+        panels = prepared[config.group_column].to_numpy().reshape(
+            n_cases, n_alternatives,
+        )[:, 0]
+    return data, y, avail_wide, panels
+
+
+def _fit_and_score_bi_acdc(
+    experiment,
+    config: ExperimentConfig,
+    split: ExperimentSplit,
+    frame: pd.DataFrame,
+    case_column: str,
+    site_attributes: pd.DataFrame | None,
+    site_distances,
+    warm_start=None,
+):
+    train_frame, validation_frame, spec = _prepare_bi_acdc_fold(
+        frame, config, split, site_attributes, site_distances,
+    )
+    train_data, y_train, avail_train, train_panels = _bi_acdc_arrays(
+        experiment, train_frame, config, case_column, spec,
+    )
+    if config.model_family == "bi_acdc_mxl":
+        model = BIACDCMixedLogit(
+            spec, n_draws=config.random_draws, seed=config.random_seed,
+            correlated=config.correlated_random_coefficients,
+        )
+    else:
+        model = BIACDCConditionalLogit(spec)
+    fit_kwargs = _bi_acdc_fit_kwargs(config)
+    if config.panel_integration:
+        fit_kwargs["panels"] = train_panels
+    if warm_start is not None:
+        fit_kwargs["start"] = warm_start
+    model.fit(
+        train_data, y_train, availability=avail_train,
+        distance=config.distance_column,
+        **fit_kwargs,
+    )
+    validation_data, y_val, avail_val, validation_panels = _bi_acdc_arrays(
+        experiment, validation_frame, config, case_column, spec,
+    )
+    validation_loglik = fitted_loglik(
+        model, validation_data, y_val, avail_val,
+        distance=config.distance_column,
+        panels=validation_panels,
+    )
+    return model, validation_loglik, -validation_loglik / len(y_val)
+
+
 def _fit_and_score(
     config: ExperimentConfig,
     split: ExperimentSplit,
@@ -619,23 +1021,82 @@ def _selection_score(
     return float(score), "success"
 
 
+def _bi_acdc_spec_distance(left: BIACDCSpec, right: BIACDCSpec) -> int:
+    """Return how many coefficient and random terms differ between specs."""
+    terms = set(left.coef_names) ^ set(right.coef_names)
+    random_terms = set(left.random.items()) ^ set(right.random.items())
+    return len(terms) + len(random_terms)
+
+
+def _candidate_warm_start(outcomes, candidate, candidate_spec):
+    """Use the nearest earlier successful BI-ACDC fit as a warm start."""
+    best = None
+    for outcome in outcomes:
+        result = outcome.result
+        if outcome.status != "success" or result is None:
+            continue
+        if candidate.validation_method == "grouped_cv":
+            models = [fold.model for fold in result.folds]
+        elif result.model is not None:
+            models = [result.model]
+        else:
+            continue
+        if not models or any(
+            not isinstance(model, BIACDCConditionalLogit)
+            for model in models
+        ):
+            continue
+        distance = _bi_acdc_spec_distance(
+            outcome.config.bi_acdc_spec(), candidate_spec,
+        )
+        starts = tuple(
+            warm_start_vector(
+                model, candidate_spec,
+                correlated=candidate.correlated_random_coefficients,
+            )
+            for model in models
+        )
+        if all(start is None for start in starts):
+            continue
+        key = (distance, -outcome.index)
+        if best is None or key < best[0]:
+            value = starts[0] if len(starts) == 1 else starts
+            best = (key, value)
+    return None if best is None else best[1]
+
+
 class Experiment:
     """Run one validated experiment configuration against long-format data."""
 
-    def __init__(self, config: ExperimentConfig, data: pd.DataFrame | None = None):
+    def __init__(
+        self,
+        config: ExperimentConfig,
+        data: pd.DataFrame | None = None,
+        *,
+        site_attributes: pd.DataFrame | None = None,
+        site_distances=None,
+    ):
         if not isinstance(config, ExperimentConfig):
             raise TypeError("config must be an ExperimentConfig")
         if data is not None and not isinstance(data, pd.DataFrame):
             raise TypeError("data must be a pandas DataFrame")
         self.config = config
         self.data = data
+        self.site_attributes = site_attributes
+        self.site_distances = site_distances
 
     def run(
         self,
         data: pd.DataFrame | None = None,
         manifest_path: str | Path | None = None,
+        *,
+        site_attributes: pd.DataFrame | None = None,
+        site_distances=None,
+        warm_start=None,
     ) -> ExperimentResult:
         config = self.config
+        if warm_start is not None and config.model_family not in BI_ACDC_FAMILIES:
+            raise ValueError("warm_start is only supported for BI-ACDC models")
         config.validate_preflight(manifest_path)
         artifact_path = _run_artifact_path(config) if config.save_model else None
         if artifact_path is not None:
@@ -643,7 +1104,18 @@ class Experiment:
         frame = self.data if data is None else data
         if not isinstance(frame, pd.DataFrame):
             raise TypeError("data must be a pandas DataFrame")
+        site_attributes = (
+            self.site_attributes if site_attributes is None else site_attributes
+        )
+        site_distances = (
+            self.site_distances if site_distances is None else site_distances
+        )
         case_column = self._validate_data(frame)
+        if config.model_family in BI_ACDC_FAMILIES:
+            return self._run_bi_acdc(
+                frame, case_column, artifact_path, manifest_path,
+                site_attributes, site_distances, warm_start,
+            )
         X_all, y_all, alts_all, ids_all, avail_all = self._mnl_frame_arrays(
             frame, case_column,
         )
@@ -694,6 +1166,8 @@ class Experiment:
             )
         if config.validation_method == "temporal_holdout":
             split = temporal_holdout_split(frame, config)
+        elif config.validation_method == "spatial_holdout":
+            split = spatial_holdout_split(frame, config)
         else:
             split = grouped_split(frame, config)
         model, validation_loglik, validation_log_loss = _fit_and_score(
@@ -722,6 +1196,9 @@ class Experiment:
         self,
         candidate_configs: Sequence[ExperimentConfig],
         data: pd.DataFrame | None = None,
+        *,
+        site_attributes: pd.DataFrame | None = None,
+        site_distances=None,
     ) -> CandidateSearchResult:
         """Run comparable candidate configs and choose the best selection score."""
         if (
@@ -753,11 +1230,30 @@ class Experiment:
         frame = self.data if data is None else data
         if not isinstance(frame, pd.DataFrame):
             raise TypeError("data must be a pandas DataFrame")
+        site_attributes = (
+            self.site_attributes if site_attributes is None else site_attributes
+        )
+        site_distances = (
+            self.site_distances if site_distances is None else site_distances
+        )
         direction = reference.selection_direction
         outcomes = []
         for index, candidate in enumerate(candidates):
+            warm_start = None
+            if candidate.model_family in BI_ACDC_FAMILIES:
+                warm_start = _candidate_warm_start(
+                    outcomes, candidate, candidate.bi_acdc_spec(),
+                )
             try:
-                run_result = Experiment(candidate, frame).run()
+                experiment = Experiment(
+                    candidate, frame,
+                    site_attributes=site_attributes,
+                    site_distances=site_distances,
+                )
+                run_result = (
+                    experiment.run() if warm_start is None
+                    else experiment.run(warm_start=warm_start)
+                )
             except Exception as exc:
                 outcomes.append(CandidateResult(
                     index=index,
@@ -812,16 +1308,123 @@ class Experiment:
                 successful,
                 key=lambda outcome: (outcome.selection_score, outcome.index),
             )
-        return CandidateSearchResult(
+        search = CandidateSearchResult(
             selection_objective=reference.selection_objective,
             selection_direction=direction,
             candidates=tuple(outcomes),
             best=best,
         )
+        if self.config.save_search_history:
+            history_path = _search_artifact_path(self.config)
+            _validate_artifact_destination(history_path, None)
+            _write_artifact(_build_search_artifact(search), history_path)
+            search = replace(
+                search,
+                history_path=_manifest_artifact_link(history_path, None),
+            )
+        return search
+
+    def _run_bi_acdc(
+        self,
+        frame: pd.DataFrame,
+        case_column: str,
+        artifact_path: Path | None,
+        manifest_path: str | Path | None,
+        site_attributes: pd.DataFrame | None,
+        site_distances,
+        warm_start=None,
+    ) -> ExperimentResult:
+        config = self.config
+        if config.validation_method == "grouped_cv":
+            folds = []
+            for fold_index, fold_split in enumerate(
+                grouped_cv_splits(frame, config)
+            ):
+                if isinstance(warm_start, (list, tuple)):
+                    fold_start = (
+                        warm_start[fold_index]
+                        if fold_index < len(warm_start) else None
+                    )
+                else:
+                    fold_start = warm_start
+                model, validation_loglik, validation_log_loss = (
+                    _fit_and_score_bi_acdc(
+                        self, config, fold_split, frame, case_column,
+                        site_attributes, site_distances,
+                        warm_start=fold_start,
+                    )
+                )
+                folds.append(ExperimentFoldResult(
+                    fold=fold_index,
+                    split=fold_split,
+                    model=model,
+                    validation_loglik=validation_loglik,
+                    validation_log_loss=validation_log_loss,
+                ))
+            fold_tuple = tuple(folds)
+            mean_validation_loglik = float(np.mean(
+                [fold.validation_loglik for fold in fold_tuple]
+            ))
+            mean_validation_log_loss = float(np.mean([
+                fold.validation_log_loss for fold in fold_tuple
+            ]))
+            selection_score, status = _selection_score(
+                config,
+                mean_validation_loglik,
+                mean_validation_log_loss,
+                [fold.model for fold in fold_tuple],
+            )
+            return _finalize_run(
+                ExperimentResult(
+                    config=config,
+                    model=None,
+                    split=None,
+                    manifest={},
+                    folds=fold_tuple,
+                    mean_validation_loglik=mean_validation_loglik,
+                    validation_log_loss=mean_validation_log_loss,
+                    selection_score=selection_score,
+                    selection_direction=config.selection_direction,
+                    status=status,
+                ),
+                artifact_path,
+                manifest_path,
+            )
+        if config.validation_method == "temporal_holdout":
+            split = temporal_holdout_split(frame, config)
+        elif config.validation_method == "spatial_holdout":
+            split = spatial_holdout_split(frame, config)
+        else:
+            split = grouped_split(frame, config)
+        model, validation_loglik, validation_log_loss = _fit_and_score_bi_acdc(
+            self, config, split, frame, case_column,
+            site_attributes, site_distances, warm_start=warm_start,
+        )
+        selection_score, status = _selection_score(
+            config, validation_loglik, validation_log_loss, [model],
+        )
+        return _finalize_run(
+            ExperimentResult(
+                config=config,
+                model=model,
+                split=split,
+                manifest={},
+                validation_loglik=validation_loglik,
+                validation_log_loss=validation_log_loss,
+                selection_score=selection_score,
+                selection_direction=config.selection_direction,
+                status=status,
+            ),
+            artifact_path,
+            manifest_path,
+        )
 
     def _validate_data(self, frame: pd.DataFrame) -> str:
         config = self.config
-        if not config.utility_variables:
+        if (
+            not config.utility_variables
+            and config.model_family not in BI_ACDC_FAMILIES
+        ):
             raise ValueError("utility_variables must name at least one data column")
         required = [
             config.group_column,
@@ -837,6 +1440,10 @@ class Experiment:
             if config.time_column is None:
                 raise ValueError("time_column is required for temporal_holdout")
             required.append(config.time_column)
+        if config.validation_method == "spatial_holdout":
+            if config.spatial_column is None:
+                raise ValueError("spatial_column is required for spatial_holdout")
+            required.append(config.spatial_column)
         missing = [name for name in dict.fromkeys(required) if name not in frame.columns]
         if missing:
             raise ValueError(f"data is missing required column(s): {missing}")
@@ -851,6 +1458,8 @@ class Experiment:
         ]
         if config.validation_method == "temporal_holdout":
             checked_columns.append(config.time_column)
+        if config.validation_method == "spatial_holdout":
+            checked_columns.append(config.spatial_column)
         for name in checked_columns:
             if frame[name].isna().any():
                 raise ValueError(f"column {name!r} contains missing values")

@@ -14,6 +14,7 @@ from SearchLibrium.experiment import (
     ExperimentResult,
     grouped_cv_splits,
     grouped_split,
+    spatial_holdout_split,
     temporal_holdout_split,
 )
 from SearchLibrium.experiment_config import (
@@ -216,9 +217,11 @@ def test_unknown_field_rejected():
     {"selection_objective": "training_accuracy"},
     {"validation_method": "random_rows"},
     {"validation_method": "temporal_holdout"},
+    {"validation_method": "spatial_holdout"},
     {"validation_folds": 1}, {"validation_folds": True},
     {"validation_folds": 2.5}, {"time_column": ""},
-    {"time_column": 4}, {"estimation_objective": "bic"},
+    {"time_column": 4}, {"spatial_column": ""},
+    {"spatial_column": 4}, {"estimation_objective": "bic"},
     {"test_fraction": 0}, {"test_fraction": 1},
     {"test_fraction": float("nan")}, {"test_fraction": float("inf")},
     {"validation_fraction": 0}, {"validation_fraction": 1},
@@ -269,6 +272,7 @@ def test_supported_configuration_is_not_a_claim_of_fit():
         {},
         {"validation_method": "grouped_cv"},
         {"validation_method": "temporal_holdout", "time_column": "time"},
+        {"validation_method": "spatial_holdout", "spatial_column": "zone"},
     ):
         config = ExperimentConfig(
             name="test", model_family="mnl", backend="numpy", **overrides,
@@ -893,6 +897,95 @@ def test_temporal_holdout_adjusts_cutoffs_around_spanning_group():
     assert validation_times.max() < test_times.min()
 
 
+def test_spatial_holdout_split_keeps_spatial_units_and_groups_whole():
+    frame = _synthetic_choice_frame(n_groups=12, seed=48)
+    frame["zone"] = frame["respondent_id"] % 4
+    config = _run_config(
+        validation_method="spatial_holdout", spatial_column="zone",
+        validation_fraction=0.25, test_fraction=0.25, random_seed=13,
+    )
+    split = spatial_holdout_split(frame, config)
+    partitions = [split.train_idx, split.validation_idx, split.test_idx]
+    positions = [set(part) for part in partitions]
+    assert positions[0].isdisjoint(positions[1])
+    assert positions[0].isdisjoint(positions[2])
+    assert positions[1].isdisjoint(positions[2])
+    assert set().union(*positions) == set(range(len(frame)))
+    zone_sets = [set(frame.iloc[part]["zone"]) for part in partitions]
+    assert zone_sets[0].isdisjoint(zone_sets[1])
+    assert zone_sets[0].isdisjoint(zone_sets[2])
+    assert zone_sets[1].isdisjoint(zone_sets[2])
+    assert set().union(*zone_sets) == {0, 1, 2, 3}
+    group_sets = [
+        set(split.train_groups), set(split.validation_groups),
+        set(split.test_groups),
+    ]
+    for indices, expected in zip(partitions, group_sets):
+        assert len(indices) > 0
+        assert set(frame.iloc[indices]["respondent_id"]) == expected
+    assert group_sets[0].isdisjoint(group_sets[1])
+    assert group_sets[0].isdisjoint(group_sets[2])
+    assert group_sets[1].isdisjoint(group_sets[2])
+    same = spatial_holdout_split(frame, config)
+    for name in ("train_idx", "validation_idx", "test_idx"):
+        np.testing.assert_array_equal(
+            getattr(split, name), getattr(same, name),
+        )
+
+
+def test_spatial_holdout_validates_spatial_data():
+    frame = _synthetic_choice_frame(n_groups=12, seed=49)
+    frame["zone"] = frame["respondent_id"] % 3
+    config = _run_config(
+        validation_method="spatial_holdout", spatial_column="zone",
+    )
+    with pytest.raises(ValueError, match="missing required column"):
+        Experiment(config, frame.drop(columns=["zone"])).run()
+    missing = frame.copy()
+    missing.loc[missing.index[0], "zone"] = np.nan
+    with pytest.raises(ValueError, match="contains missing values"):
+        spatial_holdout_split(missing, config)
+    spanning = frame.copy()
+    spanning.loc[spanning.index[0], "zone"] = 99
+    with pytest.raises(ValueError, match="more than one spatial unit"):
+        spatial_holdout_split(spanning, config)
+    few = frame.copy()
+    few["zone"] = 0
+    with pytest.raises(ValueError, match="at least 3 spatial units"):
+        spatial_holdout_split(few, config)
+
+
+def test_spatial_holdout_run_matches_direct_estimator(tmp_path):
+    frame = _synthetic_choice_frame(n_groups=24, seed=49)
+    frame["zone"] = frame["respondent_id"] % 4
+    config = _run_config(
+        validation_method="spatial_holdout", spatial_column="zone",
+        output_dir=str(tmp_path / "out"),
+    )
+    manifest_path = tmp_path / "manifest.json"
+    result = Experiment(config, frame).run(manifest_path=manifest_path)
+    assert result.status == "success"
+    assert result.split is not None
+    assert result.model is not None and result.model.converged
+    assert np.isfinite(result.validation_loglik)
+    direct = _direct_train_fit(frame, result.split.train_idx, config)
+    np.testing.assert_allclose(
+        result.model.coeff_est, direct.coeff_est, rtol=0, atol=1e-10,
+    )
+    artifact_path = manifest_path.parent / result.manifest["artifacts"]["run"]
+    artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert artifact["status"] == "success"
+    assert artifact["validation_method"] == "spatial_holdout"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["config"]["spatial_column"] == "zone"
+    changed = frame.copy()
+    changed.loc[changed.index[result.split.test_idx], "x1"] *= 100.0
+    second = Experiment(config, changed).run()
+    np.testing.assert_allclose(
+        result.model.coeff_est, second.model.coeff_est, rtol=0, atol=1e-12,
+    )
+
+
 def test_temporal_holdout_rejects_split_when_group_crosses_every_cutoff():
     frame = _synthetic_choice_frame(n_groups=4, seed=45)
     frame["time"] = frame["respondent_id"].map({0: 1, 1: 2, 2: 3, 3: 4})
@@ -1097,11 +1190,18 @@ def test_temporal_holdout_selection_score_uses_configured_objective():
 
 
 def test_capability_table_is_explicit():
-    assert set(EXECUTION_CAPABILITIES) == {("mnl", "numpy")}
-    assert supported_validation_methods("mnl", "numpy") == frozenset({
+    methods = frozenset({
         "grouped_holdout", "grouped_cv", "temporal_holdout",
+        "spatial_holdout",
     })
+    assert set(EXECUTION_CAPABILITIES) == {
+        ("mnl", "numpy"), ("bi_acdc_cl", "numpy"), ("bi_acdc_mxl", "numpy"),
+    }
+    assert supported_validation_methods("mnl", "numpy") == methods
+    assert supported_validation_methods("bi_acdc_cl", "numpy") == methods
+    assert supported_validation_methods("bi_acdc_mxl", "numpy") == methods
     assert supported_validation_methods("mnl", "jax") == frozenset()
+    assert supported_validation_methods("bi_acdc_cl", "jax") == frozenset()
     assert supported_validation_methods("nested_logit", "numpy") == frozenset()
 
 
@@ -1111,7 +1211,7 @@ def test_new_public_helpers_are_exported():
     for name in (
         "CONFIG_SCHEMA_VERSION", "EXECUTION_CAPABILITIES",
         "supported_validation_methods", "CandidateResult",
-        "CandidateSearchResult",
+        "CandidateSearchResult", "spatial_holdout_split",
     ):
         assert name in SearchLibrium.__all__
         assert getattr(SearchLibrium, name) is not None
@@ -1296,6 +1396,42 @@ def test_candidate_search_records_failure_and_never_picks_it():
     assert all_failed.failed == all_failed.candidates
 
 
+def test_candidate_search_saves_comparison_history(tmp_path):
+    frame = _synthetic_choice_frame()
+    first = _run_config(name="first", output_dir=str(tmp_path / "out"))
+    second = _run_config(
+        name="x1_only", utility_variables=("x1",),
+        output_dir=str(tmp_path / "out"),
+    )
+    search = Experiment(first, frame).search_candidates([first, second])
+    assert search.status == "success"
+    assert search.history_path == "out/first_search_history.json"
+    history_path = tmp_path / "out" / "first_search_history.json"
+    assert history_path.is_file()
+    history = json.loads(history_path.read_text(encoding="utf-8"))
+    assert history["kind"] == "candidate_search"
+    assert history["status"] == "success"
+    assert history["selection_objective"] == "validation_loglikelihood"
+    assert history["selection_direction"] == "maximize"
+    assert history["best"]["name"] == search.best.name
+    by_name = {entry["name"]: entry for entry in history["candidates"]}
+    assert by_name["first"]["status"] == "success"
+    assert by_name["first"]["selection_score"] == pytest.approx(
+        search.candidates[0].selection_score
+    )
+    assert by_name["first"]["converged"] is True
+    assert by_name["first"]["trace"] == []
+    assert by_name["x1_only"]["status"] == "success"
+
+    disabled = _run_config(
+        name="disabled", output_dir=str(tmp_path / "disabled"),
+        save_search_history=False, save_model=False,
+    )
+    disabled_search = Experiment(disabled, frame).search_candidates([disabled])
+    assert disabled_search.history_path is None
+    assert not (tmp_path / "disabled").exists()
+
+
 def test_candidate_search_marks_run_without_score_as_failed(monkeypatch):
     frame = _synthetic_choice_frame()
     config = _run_config(name="failed")
@@ -1324,6 +1460,7 @@ def test_candidate_search_marks_run_without_score_as_failed(monkeypatch):
 @pytest.mark.parametrize("change", [
     {"selection_objective": "bic"},
     {"validation_method": "grouped_cv"},
+    {"spatial_column": "zone"},
     {"random_seed": 99},
 ])
 def test_candidate_search_rejects_incomparable_configs(change, monkeypatch):
