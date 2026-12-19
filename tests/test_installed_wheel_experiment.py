@@ -201,9 +201,7 @@ def _run_command(command, *, cwd=None, env=None):
     return completed
 
 
-@pytest.mark.slow
-def test_installed_wheel_runs_yaml_mnl_and_writes_manifest(tmp_path):
-    root = _project_root()
+def _build_and_install_wheel(tmp_path: Path, root: Path) -> Path:
     build_source = tmp_path / "build_source"
     source_package = build_source / "src" / "SearchLibrium"
     source_package.parent.mkdir(parents=True)
@@ -262,6 +260,13 @@ def test_installed_wheel_runs_yaml_mnl_and_writes_manifest(tmp_path):
         cwd=tmp_path,
         env=install_env,
     )
+    return site_dir
+
+
+@pytest.mark.slow
+def test_installed_wheel_runs_yaml_mnl_and_writes_manifest(tmp_path):
+    root = _project_root()
+    site_dir = _build_and_install_wheel(tmp_path, root)
 
     run_dir = tmp_path / "run"
     run_dir.mkdir()
@@ -289,6 +294,55 @@ def test_installed_wheel_runs_yaml_mnl_and_writes_manifest(tmp_path):
     artifact_link = manifest["artifacts"]["run"]
     assert artifact_link == "results/wheel_mnl_run_artifact.json"
     artifact_path = (manifest_path.parent / artifact_link).resolve()
+    assert artifact_path.is_file()
+    assert artifact_path.parent == (run_dir / "results").resolve()
+    artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert artifact["status"] == "success"
+    assert "x1" in artifact["holdout"]["coefficients"]
+@pytest.mark.slow
+def test_installed_wheel_cli_run_writes_manifest_and_artifact(tmp_path):
+    root = _project_root()
+    site_dir = _build_and_install_wheel(tmp_path, root)
+
+    run_dir = tmp_path / "cli_run"
+    run_dir.mkdir()
+    _write_synthetic_data(run_dir / "data.csv")
+    (run_dir / "config.yaml").write_text(CONFIG_YAML, encoding="utf-8")
+
+    scripts = [
+        path for path in site_dir.rglob("searchlibrium*") if path.is_file()
+    ]
+    assert len(scripts) == 1, scripts
+
+    expected_version = (
+        root / "src" / "SearchLibrium" / "version.txt"
+    ).read_text(encoding="utf-8").strip()
+    run_env = os.environ.copy()
+    run_env.pop("PYTHONPATH", None)
+    run_env["PYTHONPATH"] = str(site_dir)
+    run_env["PYTHONNOUSERSITE"] = "1"
+    _run_command(
+        [
+            str(scripts[0]),
+            "run",
+            "config.yaml",
+            "--data",
+            "data.csv",
+            "--manifest",
+            "manifest.json",
+        ],
+        cwd=run_dir,
+        env=run_env,
+    )
+
+    manifest_path = run_dir / "manifest.json"
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["config"]["name"] == "wheel_mnl"
+    assert manifest["package_versions"]["SearchLibrium"] == expected_version
+    artifact_link = manifest["artifacts"]["run"]
+    assert artifact_link == "results/wheel_mnl_run_artifact.json"
+    artifact_path = (run_dir / artifact_link).resolve()
     assert artifact_path.is_file()
     assert artifact_path.parent == (run_dir / "results").resolve()
     artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
