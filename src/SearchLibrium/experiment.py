@@ -269,10 +269,53 @@ def _json_safe_value(value: Any) -> Any:
 
 
 def _model_variance_boundaries(model) -> dict[str, Any] | None:
+    """Return variance diagnostics for a converged model, else None."""
+    if not bool(getattr(model, "converged", False)):
+        return None
+    result = getattr(model, "result_", None)
+    if isinstance(result, Mapping) and "variance_boundaries" in result:
+        cached = result.get("variance_boundaries")
+        if cached is not None:
+            return _json_safe_value(cached)
     method = getattr(model, "variance_diagnostics", None)
     if not callable(method):
         return None
     return _json_safe_value(method())
+
+
+def _model_boundary_flag(model) -> bool | None:
+    """Return True when a converged MXL fit is at a variance boundary.
+
+    Return None when the model has no variance diagnostics or did not
+    converge.
+    """
+    boundaries = _model_variance_boundaries(model)
+    if not isinstance(boundaries, Mapping):
+        return None
+    return bool(boundaries.get("at_boundary", False))
+
+
+def _models_boundary_flag(models: Sequence) -> bool | None:
+    """Aggregate boundary flags across fitted models."""
+    flags = [_model_boundary_flag(model) for model in models]
+    if any(flag is True for flag in flags):
+        return True
+    if flags and all(flag is False for flag in flags):
+        return False
+    return None
+
+
+def _result_boundary_flag(result) -> bool | None:
+    """Return the boundary flag for a holdout or grouped-CV result."""
+    if result is None:
+        return None
+    if result.model is not None:
+        return _model_boundary_flag(result.model)
+    if result.folds:
+        return _models_boundary_flag(
+            [fold.model for fold in result.folds]
+        )
+    return None
 
 
 def _model_diagnostics(model: MultinomialLogit) -> dict[str, Any]:
@@ -351,6 +394,7 @@ def _candidate_comparison_entry(candidate: CandidateResult) -> dict[str, Any]:
         "validation_log_loss": None,
         "converged": False,
         "bic": None,
+        "variance_boundary": None,
         "trace": _candidate_trace(candidate),
     }
     if result is None:
@@ -371,6 +415,7 @@ def _candidate_comparison_entry(candidate: CandidateResult) -> dict[str, Any]:
             entry["bic"] = _finite_number(
                 np.mean([float(bic) for bic in bics])
             )
+    entry["variance_boundary"] = _result_boundary_flag(result)
     return entry
 
 
@@ -1266,6 +1311,24 @@ class Experiment:
                 ))
                 continue
             score = run_result.selection_score
+            if (
+                run_result.status == "success"
+                and _result_boundary_flag(run_result) is True
+            ):
+                outcomes.append(CandidateResult(
+                    index=index,
+                    name=candidate.name,
+                    config=candidate,
+                    status="boundary",
+                    selection_score=None,
+                    selection_direction=run_result.selection_direction or direction,
+                    error=(
+                        "BI-ACDC mixed logit fit is at a variance boundary; "
+                        "not eligible for selection"
+                    ),
+                    result=run_result,
+                ))
+                continue
             if (
                 run_result.status != "success"
                 or score is None

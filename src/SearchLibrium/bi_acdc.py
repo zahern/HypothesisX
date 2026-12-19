@@ -330,16 +330,16 @@ class BIACDCConditionalLogit:
     def loglike(self, beta) -> float:
         return float(self._logp(np.asarray(beta, float))[np.arange(len(self.y)), self.y].sum())
 
-    def gradient(self, beta) -> np.ndarray:
-        p = np.exp(self._logp(np.asarray(beta, float)))
-        chosen = self.X[np.arange(len(self.y)), self.y]
-        return (chosen - np.einsum("nj,njk->nk", p, self.X)).sum(axis=0)
-
-    def _cluster_scores(self, theta):
-        beta = np.asarray(theta, float)
-        p = np.exp(self._logp(beta))
+    def _case_scores(self, theta) -> np.ndarray:
+        p = np.exp(self._logp(np.asarray(theta, float)))
         chosen = self.X[np.arange(len(self.y)), self.y]
         return chosen - np.einsum("nj,njk->nk", p, self.X)
+
+    def gradient(self, beta) -> np.ndarray:
+        return self._case_scores(beta).sum(axis=0)
+
+    def _cluster_scores(self, theta):
+        return self._case_scores(theta)
 
     def _observed_information(self, theta):
         theta = np.asarray(theta, float)
@@ -798,7 +798,7 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
         self._theta_fit = theta
         sample_size = (
             int(self.n_panels)
-            if self.panel_index is not None and self.n_panels is not None
+            if self.panel_index is not None
             else n_cases
         )
         self.result_ = {
@@ -809,7 +809,10 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
             "correlated": self.correlated, "panel": self.panel_index is not None,
             "n_panels": int(self.n_panels), "trace": trace,
         }
-        self.result_["variance_boundaries"] = self.variance_diagnostics()
+        if self.converged:
+            self.result_["variance_boundaries"] = self.variance_diagnostics()
+        else:
+            self.result_["variance_boundaries"] = None
         if compute_inference:
             self._compute_inference()
         return self

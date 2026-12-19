@@ -1873,3 +1873,133 @@ def test_bi_acdc_mxl_panel_correlated_runs_through_experiment(
         result.model.coeff_names
     )
     assert "chol_retail_ln_dist" in artifact["holdout"]["coefficients"]
+
+
+def test_mxl_non_converged_fit_skips_variance_diagnostics(monkeypatch, synthetic):
+    import SearchLibrium.bi_acdc as bi_acdc_module
+    from SearchLibrium.experiment import _model_diagnostics
+
+    data, _spec, _beta, y = synthetic
+    subset = {name: values[:300] for name, values in data.items()}
+    spec = BIACDCSpec(landuse=("retail",), random={"ln_dist": "n"})
+    real_minimize = bi_acdc_module.minimize
+
+    def nonconverging_minimize(*args, **kwargs):
+        result = real_minimize(*args, **kwargs)
+        result.success = False
+        return result
+
+    calls = []
+    original = BIACDCMixedLogit.variance_diagnostics
+
+    def spy(self, *args, **kwargs):
+        calls.append(self)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(bi_acdc_module, "minimize", nonconverging_minimize)
+    monkeypatch.setattr(BIACDCMixedLogit, "variance_diagnostics", spy)
+    model = BIACDCMixedLogit(spec, n_draws=20, seed=11)
+    model.fit(subset, y[:300], method="bfgs", options={"maxiter": 5})
+    assert model.converged is False
+    assert calls == []
+    assert model.result_["variance_boundaries"] is None
+    diagnostics = _model_diagnostics(model)
+    assert diagnostics["converged"] is False
+    assert diagnostics["variance_boundaries"] is None
+
+
+def test_boundary_flag_helpers_skip_non_converged_models(synthetic):
+    from SearchLibrium.experiment import (
+        _model_boundary_flag, _models_boundary_flag,
+    )
+
+    data, _spec, _beta, y = synthetic
+    mspec = BIACDCSpec(landuse=("retail",), random={"ln_dist": "n"})
+
+    def fitted(sd, success=True):
+        model = BIACDCMixedLogit(mspec, n_draws=10, seed=3)
+        model._setup(data, y, None, "distance")
+        model.result_ = {
+            "coef": {
+                **{name: 0.0 for name in mspec.coef_names},
+                "sd_ln_dist": sd,
+            },
+            "success": success,
+            "loglike": -100.0,
+            "n_params": len(mspec.coef_names) + 1,
+            "bic": 250.0,
+        }
+        return model
+
+    boundary = fitted(1e-6)
+    healthy = fitted(0.5)
+    failed = fitted(1e-6, success=False)
+    assert boundary.variance_diagnostics()["at_boundary"] is True
+    assert healthy.variance_diagnostics()["at_boundary"] is False
+    assert _model_boundary_flag(boundary) is True
+    assert _model_boundary_flag(healthy) is False
+    assert _model_boundary_flag(failed) is None
+    assert _models_boundary_flag([healthy, boundary]) is True
+    assert _models_boundary_flag([healthy, healthy]) is False
+    assert _models_boundary_flag([healthy, failed]) is None
+
+
+def test_search_marks_boundary_mxl_not_best_and_records_history(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.chdir(tmp_path)
+    frame, site_attributes, distances = _bi_acdc_frame(n_groups=36)
+
+    def boundary_diagnostics(self, *args, **kwargs):
+        return {"at_boundary": True, "coefficients": {}, "covariance": {}}
+
+    monkeypatch.setattr(
+        BIACDCMixedLogit, "variance_diagnostics", boundary_diagnostics,
+    )
+    shared = dict(
+        choice_id_column="choice_id",
+        landuse_variables=("retail",),
+        acdc_variables=("retail",),
+        optimizer="bfgs",
+        validation_method="grouped_holdout",
+        validation_fraction=0.2, test_fraction=0.2,
+        random_seed=7, output_dir="results",
+        selection_objective="validation_loglikelihood",
+    )
+    mxl = ExperimentConfig(
+        name="mxl", model_family="bi_acdc_mxl",
+        random_coefficients={"ln_dist": "n"}, random_draws=20,
+        **shared,
+    )
+    cl = ExperimentConfig(name="cl", model_family="bi_acdc_cl", **shared)
+    search = Experiment(
+        cl, frame, site_attributes=site_attributes,
+        site_distances=distances,
+    ).search_candidates([mxl, cl])
+    by_name = {candidate.name: candidate for candidate in search.candidates}
+    boundary = by_name["mxl"]
+    assert boundary.status == "boundary"
+    assert boundary.selection_score is None
+    assert boundary.result is not None
+    assert boundary.result.status == "success"
+    assert boundary.result.selection_score is not None
+    assert boundary.result.model.result_["variance_boundaries"][
+        "at_boundary"
+    ] is True
+    assert "variance boundary" in boundary.error
+    assert search.status == "success"
+    assert search.best is not None and search.best.name == "cl"
+    assert by_name["cl"].status == "success"
+    history = json.loads(
+        (tmp_path / "results" / "cl_search_history.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    assert history["best"]["name"] == "cl"
+    entries = {entry["name"]: entry for entry in history["candidates"]}
+    assert entries["mxl"]["status"] == "boundary"
+    assert entries["mxl"]["selection_score"] is None
+    assert entries["mxl"]["converged"] is True
+    assert entries["mxl"]["variance_boundary"] is True
+    assert entries["cl"]["status"] == "success"
+    assert entries["cl"]["variance_boundary"] is None
