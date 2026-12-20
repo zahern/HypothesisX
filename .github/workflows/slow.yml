@@ -1,0 +1,32 @@
+name: Nightly slow tests
+
+on:
+  schedule:
+    # 03:00 UTC every day.
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  slow:
+    name: Slow tests (Python 3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package and dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      # Push CI skips the slow marker; this job runs every slow test, including
+      # the BI-ACDC multi-seed recovery fits and the installed-wheel checks.
+      - name: Run slow tests
+        run: python -m pytest tests/ -q -m slow

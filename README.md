@@ -90,8 +90,8 @@ Unsupported or partial combinations:
   separate optional CI job.
 
 Test markers: `backend` selects the frozen reference baseline tests; `slow`
-selects long-running numerical checks. CI fails if either marker collects zero
-tests.
+selects long-running numerical checks. Push CI skips `slow` tests and the
+nightly workflow runs them. CI fails if either marker collects zero tests.
 
 <details>
 <summary>Install inside a Jupyter notebook</summary>

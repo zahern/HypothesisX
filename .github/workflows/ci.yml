@@ -55,11 +55,12 @@ jobs:
       - name: Smoke-test search on bundled data
         run: pytest tests/test_smoke_search.py -q
 
-      # The full suite runs in ~75s; gate on it for the newest supported
-      # interpreter so regressions beyond the smoke path cannot ship.
+      # Slow tests (including the BI-ACDC multi-seed fit) run in the nightly
+      # slow-tests workflow, not on every push. Gate on everything else for the
+      # newest supported interpreter so regressions cannot ship.
       - name: Run the test suite
         if: matrix.python-version == '3.12'
-        run: pytest tests/ -q
+        run: pytest tests/ -q -m "not slow"
 
   biogeme:
     name: Biogeme 3.3 hybrid parity (Python 3.12)
@@ -74,8 +75,9 @@ jobs:
       - run: pip install -e ".[dev,biogeme]"
       # The parity tests are the external check of the ICLV likelihood, so a
       # skip here (Biogeme missing) means nothing was compared; fail instead.
+      # Slow marker tests run nightly, like the rest of the slow suite.
       - name: Run the hybrid benchmark tests (a skip counts as a failure)
-        run: python -m pytest tests/test_hybrid_benchmark.py -q -p tests.no_skips_plugin
+        run: python -m pytest tests/test_hybrid_benchmark.py -q -m "not slow" -p tests.no_skips_plugin
 
   larch:
     name: Larch 6.0.46 integration (Python 3.12)
