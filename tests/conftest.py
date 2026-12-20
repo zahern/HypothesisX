@@ -17,3 +17,14 @@ def mnl_jax_adapter():
 
     jax.config.update("jax_enable_x64", True)
     return MNLAdapter(backend="jax")
+
+
+@pytest.fixture(scope="session")
+def jax_x64():
+    """JAX with float64 enabled, shared by the reference baseline tests."""
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", True)
+    import jax.numpy as jnp
+
+    assert jnp.asarray(1.0).dtype == jnp.float64
+    return jax, jnp

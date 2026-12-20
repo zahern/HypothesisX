@@ -1,21 +1,42 @@
 import numpy as np
+from scipy.stats import norm
 
 from SearchLibrium import ZeroInflatedOrderedProbit
 
 
-def test_structural_zero_mixture_has_valid_probabilities():
+def test_structural_zero_mixture_matches_the_hand_formula():
+    """Observed probabilities equal (1-p) on zero plus p times the ordered probit vector.
+
+    Computed directly with ``scipy.stats.norm`` from the documented parameter
+    layout, independently of ``_probabilities_from_params``. The 1e-12
+    tolerance leaves room for the model's clipping only.
+    """
     X = np.array([[-1.0], [0.0], [1.0]])
     y = np.array([0, 1, 2])
     model = ZeroInflatedOrderedProbit(_jax=False)
     model.setup(X, y, n_categories=3)
-    model.params = np.array([0.4, 0.6, -0.3, 0.2, 0.8, -0.1])
-    model.coeff_est = model.params.copy()
+    params = np.array([0.4, 0.6, -0.3, 0.2, 0.8, -0.1])
+    model.params = params
+    model.coeff_est = params.copy()
+
+    design = np.column_stack([np.ones(len(X)), X[:, 0]])
+    participation = norm.cdf(design @ params[:2])
+    activity = design @ params[2:4]
+    thresholds = np.cumsum([params[4], np.exp(params[5])])
+    ordered = np.column_stack([
+        norm.cdf(thresholds[0] - activity),
+        norm.cdf(thresholds[1] - activity) - norm.cdf(thresholds[0] - activity),
+        1.0 - norm.cdf(thresholds[1] - activity),
+    ])
+    expected = ordered * participation[:, None]
+    expected[:, 0] += 1.0 - participation
+    expected /= expected.sum(axis=1, keepdims=True)
 
     probabilities = model.predict_proba()
-
-    assert probabilities.shape == (3, 3)
-    np.testing.assert_allclose(probabilities.sum(axis=1), 1.0)
+    assert np.all(np.isfinite(probabilities))
     assert np.all(probabilities >= 0.0)
+    np.testing.assert_allclose(probabilities.sum(axis=1), 1.0, atol=1e-12)
+    np.testing.assert_allclose(probabilities, expected, rtol=0, atol=1e-12)
 
 
 def test_fit_recovers_finite_ordered_model():
@@ -43,5 +64,7 @@ def test_fit_recovers_finite_ordered_model():
     assert result.success
     assert np.isfinite(model.loglik)
     assert np.all(np.diff(model.thresholds_) > 0.0)
-    np.testing.assert_allclose(predicted.sum(axis=1), 1.0)
+    assert np.all(np.isfinite(predicted))
+    assert np.all(predicted >= 0.0)
+    np.testing.assert_allclose(predicted.sum(axis=1), 1.0, atol=1e-12)
     assert model.predict_expected_frequency().shape == (len(X),)

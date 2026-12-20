@@ -1,10 +1,10 @@
-"""Recovery check for MixedRandomRegret.
+"""Determinism and masking checks for MixedRandomRegret.
 
-Data are simulated from known coefficients and a known standard deviation, and
-the fit must read them back.  This is the numerical check issue #8 asks for;
-until now only the shares and the distribution mapping were tested.
+Data are simulated from known coefficients and a known standard deviation, so
+the same draw bank can be reused across fitted checks.
 """
 import numpy as np
+import pytest
 
 from SearchLibrium.mixedrrm import MixedRandomRegret
 
@@ -33,20 +33,59 @@ def _simulate(n_draws=128, seed=2024):
     return model
 
 
-def test_mixed_rrm_recovers_its_coefficients_and_standard_deviation():
-    model = _simulate()
-    model.fit(n_draws=128)
+def test_fixed_draws_are_reproducible_and_two_fits_repeat():
+    """The Halton draws and the full fit must repeat without hidden RNG state."""
+    model = _simulate(n_draws=32)
+    eta_first, uni_first = model._halton_draws(32)
+    eta_second, uni_second = model._halton_draws(32)
+    np.testing.assert_array_equal(eta_first, eta_second)
+    np.testing.assert_array_equal(uni_first, uni_second)
 
-    assert [str(n) for n in model.coeff_names] == ["x1", "x2", "sd.x2"]
-    est = np.asarray(model.coeff_est, dtype=float)
-    se = np.asarray(model.stderr, dtype=float)
-    truth = np.array([B1, MU2, SD2])
+    model.fit(n_draws=32)
+    first_beta = np.asarray(model.beta, dtype=float).copy()
+    first_est = np.asarray(model.coeff_est, dtype=float).copy()
+    first_ll = float(model.loglik)
+    first_prob = np.asarray(model.prob, dtype=float).copy()
 
-    assert np.all(np.isfinite(est))
-    assert np.all(np.isfinite(se))
-    # Each estimate must sit within three standard errors of the truth, and
-    # the standard deviation must come back positive and on the right scale.
-    error_in_se = np.abs(est - truth) / np.maximum(se, 1e-12)
-    assert np.all(error_in_se <= 3.0), (est, truth, se, error_in_se)
-    assert model.coeff_est[2] > 0.0
-    assert np.isfinite(model.loglik)
+    model.fit(n_draws=32)
+    np.testing.assert_allclose(np.asarray(model.beta, dtype=float),
+                               first_beta, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(model.coeff_est, dtype=float),
+                               first_est, rtol=0, atol=1e-12)
+    assert model.loglik == pytest.approx(first_ll, rel=0, abs=1e-12)
+    np.testing.assert_allclose(np.asarray(model.prob, dtype=float),
+                               first_prob, rtol=0, atol=1e-12)
+
+
+def test_masked_alternatives_stay_zero_after_fit_and_predict_proba():
+    """Masked alternatives stay zero through the public setup, fit and predict path."""
+    rng = np.random.default_rng(31)
+    n, j, m = 30, 3, 2
+    X = rng.uniform(0.2, 3.0, size=(n, j, m))
+    avail = np.ones((n, j))
+    avail[:, 2] = 0.0
+    chosen = rng.integers(0, 2, size=n)
+    y = np.eye(j)[chosen].ravel()
+
+    model = MixedRandomRegret()
+    model.setup(X=X.reshape(n * j, m), y=y, varnames=["x1", "x2"],
+                alts=np.tile(np.arange(j), n),
+                ids=np.repeat(np.arange(n), j), avail=avail.ravel(),
+                isvars=[], transvars=[], randvars={"x2": "n"},
+                maxiter=10, reg_penalty=0.0, sd_penalty=0.0)
+    model.fit(n_draws=8)
+
+    probs = model.predict_proba()
+    assert probs.shape == (n, j)
+    assert np.all(np.isfinite(probs))
+    assert np.all(probs >= 0.0)
+    assert np.all(probs[:, 2] == 0.0)
+    np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-12)
+
+    # An explicit mask on predict_proba must override the fitted mask.
+    override = np.ones((n, j))
+    override[:5, 0] = 0.0
+    masked = model.predict_proba(avail=override)
+    assert np.all(masked[:5, 0] == 0.0)
+    assert np.all(masked[:5, 1:] > 0.0)
+    np.testing.assert_allclose(masked.sum(axis=1), 1.0, atol=1e-12)

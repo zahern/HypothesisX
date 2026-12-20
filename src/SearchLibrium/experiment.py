@@ -1,0 +1,931 @@
+"""Grouped data splitting and the initial ``Experiment.run()`` facade.
+
+Only the NumPy MNL contract is implemented. The split assigns whole groups from
+``ExperimentConfig.group_column`` to one partition, so no respondent appears in
+more than one partition. ``Experiment.run()`` translates the validated settings
+to the existing ``MultinomialLogit`` estimator and fits the training rows only.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import platform
+import re
+from bisect import bisect_left, bisect_right
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from importlib import metadata
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from scipy.special import logsumexp
+
+from .experiment_config import ExperimentConfig
+from .multinomial_logit import MultinomialLogit
+
+
+_MNL_METHODS = {"slsqp": "slsqp", "bfgs": "bfgs", "l-bfgs-b": "L-BFGS-B"}
+_MANIFEST_PACKAGES = ("SearchLibrium", "numpy", "scipy", "pandas")
+_CANDIDATE_COMPARABLE_FIELDS = (
+    "selection_objective",
+    "validation_method",
+    "group_column",
+    "choice_column",
+    "alternative_column",
+    "choice_id_column",
+    "availability_column",
+    "validation_fraction",
+    "test_fraction",
+    "validation_folds",
+    "random_seed",
+    "time_column",
+)
+
+
+@dataclass(frozen=True)
+class ExperimentSplit:
+    """Row positions and group labels for the three partitions."""
+
+    train_idx: np.ndarray
+    validation_idx: np.ndarray
+    test_idx: np.ndarray
+    train_groups: tuple[Any, ...]
+    validation_groups: tuple[Any, ...]
+    test_groups: tuple[Any, ...]
+
+
+@dataclass(frozen=True)
+class ExperimentFoldResult:
+    """One fitted fold of grouped cross-validation."""
+
+    fold: int
+    split: ExperimentSplit
+    model: MultinomialLogit
+    validation_loglik: float
+    validation_log_loss: float | None = None
+
+
+@dataclass(frozen=True)
+class ExperimentResult:
+    """Result of ``Experiment.run()``.
+
+    Holdout methods set ``model``, ``split`` and ``validation_loglik``.
+    Grouped cross-validation sets ``folds`` and ``mean_validation_loglik``
+    instead, leaving ``model`` and ``split`` as ``None``.
+    """
+
+    config: ExperimentConfig
+    model: MultinomialLogit | None
+    split: ExperimentSplit | None
+    manifest: dict[str, Any]
+    validation_loglik: float | None = None
+    validation_log_loss: float | None = None
+    folds: tuple[ExperimentFoldResult, ...] = ()
+    mean_validation_loglik: float | None = None
+    selection_score: float | None = None
+    selection_direction: str | None = None
+    status: str = "success"
+
+
+@dataclass(frozen=True)
+class CandidateResult:
+    """One candidate in a candidate search."""
+
+    index: int
+    name: str
+    config: ExperimentConfig
+    status: str
+    selection_score: float | None
+    selection_direction: str
+    error: str | None = None
+    result: ExperimentResult | None = None
+
+
+@dataclass(frozen=True)
+class CandidateSearchResult:
+    """Ranked outcomes of ``Experiment.search_candidates()``."""
+
+    selection_objective: str
+    selection_direction: str
+    candidates: tuple[CandidateResult, ...]
+    best: CandidateResult | None
+
+    @property
+    def status(self) -> str:
+        return "success" if self.best is not None else "failed"
+
+    @property
+    def failed(self) -> tuple[CandidateResult, ...]:
+        return tuple(
+            candidate for candidate in self.candidates
+            if candidate.status == "failed"
+        )
+
+
+def _package_version(name: str) -> str:
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        if name == "SearchLibrium":
+            version_file = Path(__file__).with_name("version.txt")
+            try:
+                return version_file.read_text(encoding="utf-8").strip() or "unknown"
+            except OSError:
+                pass
+        return "unknown"
+
+
+def build_run_manifest(
+    config: ExperimentConfig,
+    artifacts: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Return a JSON-serialisable manifest for an experiment run.
+
+    The manifest records the configuration, runtime versions, and links to
+    saved run artifacts only. It does not copy any experiment data. Artifact
+    links should be relative to the manifest location.
+    """
+    if not isinstance(config, ExperimentConfig):
+        raise TypeError("config must be an ExperimentConfig")
+    if artifacts is not None and not isinstance(artifacts, Mapping):
+        raise TypeError("artifacts must be a mapping when provided")
+    config_payload = config.to_dict()
+    return {
+        "config": config_payload,
+        "artifacts": dict(artifacts) if artifacts else {},
+        "package_versions": {
+            name: _package_version(name) for name in _MANIFEST_PACKAGES
+        },
+        "python_version": platform.python_version(),
+    }
+
+
+def _write_manifest(manifest: dict[str, Any], path: str | Path) -> None:
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(
+        json.dumps(
+            manifest, indent=2, sort_keys=True, allow_nan=False,
+        ) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _finite_number(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _safe_artifact_stem(name: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._-")
+    return (stem or "experiment")[:80]
+
+
+def _run_artifact_path(config: ExperimentConfig) -> Path:
+    filename = f"{_safe_artifact_stem(config.name)}_run_artifact.json"
+    return (Path(config.output_dir) / filename).resolve(strict=False)
+
+
+def _validate_artifact_destination(
+    artifact_path: Path, manifest_path: str | Path | None,
+) -> None:
+    if artifact_path.exists() and artifact_path.is_dir():
+        raise ValueError("run artifact path points to an existing directory")
+    if artifact_path.parent.exists() and not artifact_path.parent.is_dir():
+        raise ValueError("run artifact parent path is not a directory")
+    if manifest_path is not None:
+        manifest_resolved = Path(manifest_path).resolve(strict=False)
+        if manifest_resolved == artifact_path:
+            raise ValueError(
+                "manifest_path must differ from the run artifact path"
+            )
+
+
+def _model_coefficients(model: MultinomialLogit) -> dict[str, float | None]:
+    names_raw = getattr(model, "coeff_names", None)
+    names = [] if names_raw is None else list(names_raw)
+    raw = getattr(model, "coeff_est", None)
+    if raw is None:
+        return {}
+    try:
+        values = np.asarray(raw, dtype=float).ravel().tolist()
+    except (TypeError, ValueError):
+        return {}
+    coefficients: dict[str, float | None] = {}
+    for index, value in enumerate(values):
+        name = str(names[index]) if index < len(names) else f"param_{index}"
+        coefficients[name] = _finite_number(value)
+    return coefficients
+
+
+def _model_diagnostics(model: MultinomialLogit) -> dict[str, Any]:
+    return {
+        "converged": bool(getattr(model, "converged", False)),
+        "loglik": _finite_number(getattr(model, "loglik", None)),
+        "aic": _finite_number(getattr(model, "aic", None)),
+        "bic": _finite_number(getattr(model, "bic", None)),
+    }
+
+
+def _build_run_artifact(result: "ExperimentResult") -> dict[str, Any]:
+    config = result.config
+    holdout = None
+    if result.model is not None:
+        holdout = {
+            "validation_loglik": _finite_number(result.validation_loglik),
+            "validation_log_loss": _finite_number(result.validation_log_loss),
+            "coefficients": _model_coefficients(result.model),
+            "diagnostics": _model_diagnostics(result.model),
+        }
+    folds = []
+    for fold in result.folds:
+        folds.append({
+            "fold": fold.fold,
+            "validation_loglik": _finite_number(fold.validation_loglik),
+            "validation_log_loss": _finite_number(fold.validation_log_loss),
+            "coefficients": _model_coefficients(fold.model),
+            "diagnostics": _model_diagnostics(fold.model),
+        })
+    mean_validation_log_loss = (
+        _finite_number(result.validation_log_loss) if result.folds else None
+    )
+    return {
+        "schema_version": 1,
+        "config_schema_version": config.schema_version,
+        "kind": "experiment_run",
+        "name": config.name,
+        "status": result.status,
+        "validation_method": config.validation_method,
+        "estimation_objective": config.estimation_objective,
+        "selection_objective": config.selection_objective,
+        "selection_score": _finite_number(result.selection_score),
+        "selection_direction": result.selection_direction,
+        "holdout": holdout,
+        "folds": folds,
+        "mean_validation_loglik": _finite_number(result.mean_validation_loglik),
+        "mean_validation_log_loss": mean_validation_log_loss,
+    }
+
+
+def _write_artifact(artifact: dict[str, Any], path: str | Path) -> None:
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(
+        json.dumps(artifact, indent=2, sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _manifest_artifact_link(
+    artifact_path: Path, manifest_path: str | Path | None,
+) -> str:
+    """Return a portable artifact link relative to the manifest location.
+
+    When no manifest path is given, the link is relative to the current
+    working directory, where an in-memory manifest is read from.
+    """
+    if manifest_path is None:
+        manifest_dir = Path.cwd()
+    else:
+        manifest_dir = Path(manifest_path).resolve(strict=False).parent
+    try:
+        relative = os.path.relpath(artifact_path, manifest_dir)
+    except ValueError:
+        # Windows cannot make a relative path across different drives.
+        return artifact_path.as_posix()
+    return Path(relative).as_posix()
+
+
+def _finalize_run(
+    result: "ExperimentResult",
+    artifact_path: Path | None,
+    manifest_path: str | Path | None,
+) -> "ExperimentResult":
+    artifacts = None
+    if artifact_path is not None:
+        _write_artifact(_build_run_artifact(result), artifact_path)
+        artifacts = {"run": _manifest_artifact_link(artifact_path, manifest_path)}
+    manifest = build_run_manifest(result.config, artifacts)
+    if manifest_path is not None:
+        _write_manifest(manifest, manifest_path)
+    return replace(result, manifest=manifest)
+
+
+def _validated_groups(data: pd.DataFrame, config: ExperimentConfig):
+    if not isinstance(data, pd.DataFrame):
+        raise TypeError("data must be a pandas DataFrame")
+    if not isinstance(config, ExperimentConfig):
+        raise TypeError("config must be an ExperimentConfig")
+    group_column = config.group_column
+    if group_column not in data.columns:
+        raise ValueError(f"group column {group_column!r} is not in the data")
+    groups = data[group_column]
+    if groups.isna().any():
+        raise ValueError(f"group column {group_column!r} contains missing values")
+    unique_groups = list(pd.unique(groups))
+    try:
+        unique_groups = sorted(unique_groups)
+    except TypeError as exc:
+        raise ValueError("group column values must be mutually comparable") from exc
+    return groups.to_numpy(), unique_groups
+
+
+def _indices_for_groups(group_values: np.ndarray, selected: list[Any]) -> np.ndarray:
+    return np.flatnonzero(np.isin(group_values, selected))
+
+
+def grouped_split(data: pd.DataFrame, config: ExperimentConfig) -> ExperimentSplit:
+    """Split rows by whole ``config.group_column`` values.
+
+    The unique groups are sorted, shuffled with ``config.random_seed`` and cut
+    into test, validation and training groups. Every row of a group stays in
+    exactly one partition, and the three partitions cover all rows.
+    """
+    group_values, unique_groups = _validated_groups(data, config)
+    n_groups = len(unique_groups)
+    if n_groups < 3:
+        raise ValueError("grouped split needs at least 3 groups")
+    n_test = max(1, int(round(config.test_fraction * n_groups)))
+    n_validation = max(1, int(round(config.validation_fraction * n_groups)))
+    while n_test + n_validation > n_groups - 1:
+        if n_validation >= n_test and n_validation > 1:
+            n_validation -= 1
+        elif n_test > 1:
+            n_test -= 1
+        else:
+            raise ValueError(
+                "not enough groups for non-empty train, validation and test splits"
+            )
+    order = np.random.default_rng(config.random_seed).permutation(n_groups)
+    test_groups = [unique_groups[i] for i in order[:n_test]]
+    validation_groups = [unique_groups[i] for i in order[n_test:n_test + n_validation]]
+    train_groups = [unique_groups[i] for i in order[n_test + n_validation:]]
+
+    return ExperimentSplit(
+        train_idx=_indices_for_groups(group_values, train_groups),
+        validation_idx=_indices_for_groups(group_values, validation_groups),
+        test_idx=_indices_for_groups(group_values, test_groups),
+        train_groups=tuple(train_groups),
+        validation_groups=tuple(validation_groups),
+        test_groups=tuple(test_groups),
+    )
+
+
+def grouped_cv_splits(
+    data: pd.DataFrame, config: ExperimentConfig,
+) -> tuple[ExperimentSplit, ...]:
+    """Create grouped cross-validation folds with a held-out test set.
+
+    Test groups are reserved first using ``config.test_fraction``. The other
+    groups are shuffled with ``config.random_seed`` and divided into
+    ``config.validation_folds`` folds. Each fold validates on one whole fold
+    and trains on the remaining non-test groups. The test groups stay outside
+    training and validation in every fold.
+    """
+    group_values, unique_groups = _validated_groups(data, config)
+    n_groups = len(unique_groups)
+    n_test = max(1, int(round(config.test_fraction * n_groups)))
+    n_folds = config.validation_folds
+    n_pool = n_groups - n_test
+    if n_pool < n_folds + 1:
+        raise ValueError(
+            f"grouped_cv needs at least {n_folds + 1} non-test groups for "
+            f"{n_folds} folds with non-empty training folds; only "
+            f"{n_pool} remain after reserving {n_test} test group(s)"
+        )
+    order = np.random.default_rng(config.random_seed).permutation(n_groups)
+    shuffled = [unique_groups[i] for i in order]
+    test_groups = shuffled[:n_test]
+    pool = shuffled[n_test:]
+    test_idx = _indices_for_groups(group_values, test_groups)
+    test_groups_tuple = tuple(test_groups)
+    splits = []
+    for fold_positions in np.array_split(np.arange(len(pool)), n_folds):
+        validation_positions = set(fold_positions.tolist())
+        validation_groups = [pool[i] for i in fold_positions]
+        train_groups = [
+            group for i, group in enumerate(pool)
+            if i not in validation_positions
+        ]
+        train_idx = _indices_for_groups(group_values, train_groups)
+        validation_idx = _indices_for_groups(group_values, validation_groups)
+        splits.append(ExperimentSplit(
+            train_idx=train_idx,
+            validation_idx=validation_idx,
+            test_idx=test_idx,
+            train_groups=tuple(train_groups),
+            validation_groups=tuple(validation_groups),
+            test_groups=test_groups_tuple,
+        ))
+    return tuple(splits)
+
+
+def temporal_holdout_split(
+    data: pd.DataFrame, config: ExperimentConfig,
+) -> ExperimentSplit:
+    """Create a chronological train/validation/test split by whole groups.
+
+    Rows are ordered by ``config.time_column`` and cut at two time gaps. A gap
+    is eligible only when no group crosses it and all rows on the later side
+    have a strictly later time. The cutoffs are placed near the configured
+    validation and test fractions.
+    """
+    if not isinstance(data, pd.DataFrame):
+        raise TypeError("data must be a pandas DataFrame")
+    if not isinstance(config, ExperimentConfig):
+        raise TypeError("config must be an ExperimentConfig")
+    if config.time_column is None:
+        raise ValueError("time_column is required for temporal_holdout")
+    group_values, unique_groups = _validated_groups(data, config)
+    time_column = config.time_column
+    if time_column not in data.columns:
+        raise ValueError(f"time column {time_column!r} is not in the data")
+    times = data[time_column]
+    if times.isna().any():
+        raise ValueError(f"time column {time_column!r} contains missing values")
+    case_column = config.choice_id_column or config.group_column
+    if case_column not in data.columns:
+        raise ValueError(f"case column {case_column!r} is not in the data")
+    case_times = data.groupby(case_column, sort=False)[time_column].nunique(
+        dropna=False,
+    )
+    if (case_times > 1).any():
+        raise ValueError(
+            "each choice situation must have a single time value for temporal holdout"
+        )
+    if len(unique_groups) < 3:
+        raise ValueError("temporal holdout needs at least 3 groups")
+    times_array = times.to_numpy()
+    try:
+        sorted_positions = np.argsort(times_array, kind="stable")
+        sorted_times = times_array[sorted_positions]
+        time_increases = np.asarray(sorted_times[:-1] < sorted_times[1:], dtype=bool)
+    except TypeError as exc:
+        raise ValueError("time column values must be mutually comparable") from exc
+    group_codes, _ = pd.factorize(group_values, sort=False)
+    sorted_codes = group_codes[sorted_positions]
+    n_rows = len(sorted_positions)
+    last_position = np.full(len(unique_groups), -1, dtype=int)
+    np.maximum.at(last_position, sorted_codes, np.arange(n_rows))
+    group_end = last_position[sorted_codes]
+    prefix_max_end = np.maximum.accumulate(group_end)
+    boundary_positions = np.arange(1, n_rows)
+    valid = (prefix_max_end[:-1] < boundary_positions) & time_increases
+    candidates = (np.flatnonzero(valid) + 1).tolist()
+    if len(candidates) < 2:
+        raise ValueError(
+            "temporal holdout needs two time cutoffs that do not split any group"
+        )
+    target_train = (
+        1.0 - config.validation_fraction - config.test_fraction
+    ) * n_rows
+    target_validation_end = (1.0 - config.test_fraction) * n_rows
+    best_pair = None
+    best_key = None
+    for first_cut in candidates:
+        start = bisect_right(candidates, first_cut)
+        if start >= len(candidates):
+            continue
+        position = bisect_left(candidates, target_validation_end, start)
+        for candidate_index in (position - 1, position):
+            if start <= candidate_index < len(candidates):
+                second_cut = candidates[candidate_index]
+                cost = (
+                    abs(first_cut - target_train)
+                    + abs(second_cut - target_validation_end)
+                )
+                key = (cost, first_cut, second_cut)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_pair = (first_cut, second_cut)
+    if best_pair is None:
+        raise ValueError(
+            "temporal holdout needs two time cutoffs that do not split any group"
+        )
+    first_cut, second_cut = best_pair
+    sorted_groups = group_values[sorted_positions]
+    return ExperimentSplit(
+        train_idx=sorted_positions[:first_cut],
+        validation_idx=sorted_positions[first_cut:second_cut],
+        test_idx=sorted_positions[second_cut:],
+        train_groups=tuple(pd.unique(sorted_groups[:first_cut])),
+        validation_groups=tuple(pd.unique(sorted_groups[first_cut:second_cut])),
+        test_groups=tuple(pd.unique(sorted_groups[second_cut:])),
+    )
+
+
+def _new_mnl(
+    config: ExperimentConfig, X, y, alts, ids, avail,
+) -> MultinomialLogit:
+    options = config.optimizer_options
+    model = MultinomialLogit(_jax=False)
+    model.setup(
+        X=X,
+        y=y,
+        varnames=list(config.utility_variables),
+        alts=alts,
+        ids=ids,
+        isvars=[],
+        transvars=[],
+        avail=avail,
+        fit_intercept=config.fit_intercept,
+        maxiter=int(options.get("maxiter", config.max_iterations)),
+        method=_MNL_METHODS[config.optimizer],
+        scipy_optimisation=True,
+        l1_penalty=0.0,
+        l2_penalty=0.0,
+        ftol=float(options.get("ftol", 1e-6)),
+        gtol=float(options.get("gtol", 1e-6)),
+        return_grad=True,
+        return_hess=True,
+    )
+    return model
+
+
+def _fit_and_score(
+    config: ExperimentConfig,
+    split: ExperimentSplit,
+    X_all,
+    y_all,
+    alts_all,
+    ids_all,
+    avail_all,
+):
+    train_idx = split.train_idx
+    train_avail = None if avail_all is None else avail_all[train_idx]
+    model = _new_mnl(
+        config,
+        X_all[train_idx],
+        y_all[train_idx],
+        alts_all[train_idx],
+        ids_all[train_idx],
+        train_avail,
+    )
+    model.fit()
+    validation_idx = split.validation_idx
+    validation_avail = (
+        None if avail_all is None else avail_all[validation_idx]
+    )
+    evaluator = _new_mnl(
+        config,
+        X_all[validation_idx],
+        y_all[validation_idx],
+        alts_all[validation_idx],
+        ids_all[validation_idx],
+        validation_avail,
+    )
+    betas = np.asarray(model.coeff_est, dtype=float)
+    utility = evaluator._mnl_utility(betas, evaluator.X)
+    masked = (
+        np.where(evaluator.avail > 0, utility, -np.inf)
+        if evaluator.avail is not None else utility
+    )
+    logp = (
+        np.sum(evaluator.y * utility, axis=1)
+        - logsumexp(masked, axis=1)
+    )
+    return model, float(np.sum(logp)), -float(np.mean(logp))
+
+
+def _selection_score(
+    config: ExperimentConfig,
+    likelihood_score: float | None,
+    log_loss_score: float | None,
+    models: Sequence[MultinomialLogit],
+) -> tuple[float | None, str]:
+    if config.selection_objective == "validation_loglikelihood":
+        score = likelihood_score
+    elif config.selection_objective == "validation_log_loss":
+        score = log_loss_score
+    else:
+        bics = [getattr(model, "bic", None) for model in models]
+        if not bics or any(bic is None for bic in bics):
+            score = None
+        else:
+            score = float(np.mean([float(bic) for bic in bics]))
+    converged = bool(models) and all(
+        bool(getattr(model, "converged", False)) for model in models
+    )
+    if score is None or not math.isfinite(score) or not converged:
+        return None, "failed"
+    return float(score), "success"
+
+
+class Experiment:
+    """Run one validated experiment configuration against long-format data."""
+
+    def __init__(self, config: ExperimentConfig, data: pd.DataFrame | None = None):
+        if not isinstance(config, ExperimentConfig):
+            raise TypeError("config must be an ExperimentConfig")
+        if data is not None and not isinstance(data, pd.DataFrame):
+            raise TypeError("data must be a pandas DataFrame")
+        self.config = config
+        self.data = data
+
+    def run(
+        self,
+        data: pd.DataFrame | None = None,
+        manifest_path: str | Path | None = None,
+    ) -> ExperimentResult:
+        config = self.config
+        config.validate_preflight(manifest_path)
+        artifact_path = _run_artifact_path(config) if config.save_model else None
+        if artifact_path is not None:
+            _validate_artifact_destination(artifact_path, manifest_path)
+        frame = self.data if data is None else data
+        if not isinstance(frame, pd.DataFrame):
+            raise TypeError("data must be a pandas DataFrame")
+        case_column = self._validate_data(frame)
+        X_all, y_all, alts_all, ids_all, avail_all = self._mnl_frame_arrays(
+            frame, case_column,
+        )
+        if config.validation_method == "grouped_cv":
+            folds = []
+            for fold_index, fold_split in enumerate(
+                grouped_cv_splits(frame, config)
+            ):
+                model, validation_loglik, validation_log_loss = _fit_and_score(
+                    config, fold_split,
+                    X_all, y_all, alts_all, ids_all, avail_all,
+                )
+                folds.append(ExperimentFoldResult(
+                    fold=fold_index,
+                    split=fold_split,
+                    model=model,
+                    validation_loglik=validation_loglik,
+                    validation_log_loss=validation_log_loss,
+                ))
+            fold_tuple = tuple(folds)
+            mean_validation_loglik = float(np.mean(
+                [fold.validation_loglik for fold in fold_tuple]
+            ))
+            mean_validation_log_loss = float(np.mean([
+                fold.validation_log_loss for fold in fold_tuple
+            ]))
+            selection_score, status = _selection_score(
+                config,
+                mean_validation_loglik,
+                mean_validation_log_loss,
+                [fold.model for fold in fold_tuple],
+            )
+            return _finalize_run(
+                ExperimentResult(
+                    config=config,
+                    model=None,
+                    split=None,
+                    manifest={},
+                    folds=fold_tuple,
+                    mean_validation_loglik=mean_validation_loglik,
+                    validation_log_loss=mean_validation_log_loss,
+                    selection_score=selection_score,
+                    selection_direction=config.selection_direction,
+                    status=status,
+                ),
+                artifact_path,
+                manifest_path,
+            )
+        if config.validation_method == "temporal_holdout":
+            split = temporal_holdout_split(frame, config)
+        else:
+            split = grouped_split(frame, config)
+        model, validation_loglik, validation_log_loss = _fit_and_score(
+            config, split, X_all, y_all, alts_all, ids_all, avail_all,
+        )
+        selection_score, status = _selection_score(
+            config, validation_loglik, validation_log_loss, [model],
+        )
+        return _finalize_run(
+            ExperimentResult(
+                config=config,
+                model=model,
+                split=split,
+                manifest={},
+                validation_loglik=validation_loglik,
+                validation_log_loss=validation_log_loss,
+                selection_score=selection_score,
+                selection_direction=config.selection_direction,
+                status=status,
+            ),
+            artifact_path,
+            manifest_path,
+        )
+
+    def search_candidates(
+        self,
+        candidate_configs: Sequence[ExperimentConfig],
+        data: pd.DataFrame | None = None,
+    ) -> CandidateSearchResult:
+        """Run comparable candidate configs and choose the best selection score."""
+        if (
+            isinstance(candidate_configs, (str, bytes))
+            or not isinstance(candidate_configs, Sequence)
+        ):
+            raise TypeError(
+                "candidate_configs must be a sequence of ExperimentConfig"
+            )
+        candidates = list(candidate_configs)
+        if not candidates:
+            raise ValueError("candidate_configs must contain at least one config")
+        if any(not isinstance(candidate, ExperimentConfig) for candidate in candidates):
+            raise TypeError(
+                "candidate_configs must contain ExperimentConfig instances"
+            )
+        reference = candidates[0]
+        for candidate in candidates[1:]:
+            differing = [
+                field_name
+                for field_name in _CANDIDATE_COMPARABLE_FIELDS
+                if getattr(candidate, field_name) != getattr(reference, field_name)
+            ]
+            if differing:
+                raise ValueError(
+                    "candidate configs need the same validation and selection "
+                    f"settings; differing fields: {differing}"
+                )
+        frame = self.data if data is None else data
+        if not isinstance(frame, pd.DataFrame):
+            raise TypeError("data must be a pandas DataFrame")
+        direction = reference.selection_direction
+        outcomes = []
+        for index, candidate in enumerate(candidates):
+            try:
+                run_result = Experiment(candidate, frame).run()
+            except Exception as exc:
+                outcomes.append(CandidateResult(
+                    index=index,
+                    name=candidate.name,
+                    config=candidate,
+                    status="failed",
+                    selection_score=None,
+                    selection_direction=candidate.selection_direction,
+                    error=f"{type(exc).__name__}: {exc}",
+                ))
+                continue
+            score = run_result.selection_score
+            if (
+                run_result.status != "success"
+                or score is None
+                or not math.isfinite(score)
+            ):
+                outcomes.append(CandidateResult(
+                    index=index,
+                    name=candidate.name,
+                    config=candidate,
+                    status="failed",
+                    selection_score=None,
+                    selection_direction=run_result.selection_direction or direction,
+                    error="experiment run did not produce a finite selection score",
+                    result=run_result,
+                ))
+            else:
+                outcomes.append(CandidateResult(
+                    index=index,
+                    name=candidate.name,
+                    config=candidate,
+                    status="success",
+                    selection_score=float(score),
+                    selection_direction=run_result.selection_direction or direction,
+                    result=run_result,
+                ))
+        successful = [
+            outcome for outcome in outcomes
+            if outcome.status == "success"
+            and outcome.selection_score is not None
+        ]
+        if not successful:
+            best = None
+        elif direction == "maximize":
+            best = max(
+                successful,
+                key=lambda outcome: (outcome.selection_score, -outcome.index),
+            )
+        else:
+            best = min(
+                successful,
+                key=lambda outcome: (outcome.selection_score, outcome.index),
+            )
+        return CandidateSearchResult(
+            selection_objective=reference.selection_objective,
+            selection_direction=direction,
+            candidates=tuple(outcomes),
+            best=best,
+        )
+
+    def _validate_data(self, frame: pd.DataFrame) -> str:
+        config = self.config
+        if not config.utility_variables:
+            raise ValueError("utility_variables must name at least one data column")
+        required = [
+            config.group_column,
+            config.choice_column,
+            config.alternative_column,
+            *config.utility_variables,
+        ]
+        if config.choice_id_column is not None:
+            required.append(config.choice_id_column)
+        if config.availability_column is not None:
+            required.append(config.availability_column)
+        if config.validation_method == "temporal_holdout":
+            if config.time_column is None:
+                raise ValueError("time_column is required for temporal_holdout")
+            required.append(config.time_column)
+        missing = [name for name in dict.fromkeys(required) if name not in frame.columns]
+        if missing:
+            raise ValueError(f"data is missing required column(s): {missing}")
+        if frame.empty:
+            raise ValueError("data is empty")
+        case_column = config.choice_id_column or config.group_column
+        checked_columns = [
+            config.group_column,
+            config.choice_column,
+            config.alternative_column,
+            case_column,
+        ]
+        if config.validation_method == "temporal_holdout":
+            checked_columns.append(config.time_column)
+        for name in checked_columns:
+            if frame[name].isna().any():
+                raise ValueError(f"column {name!r} contains missing values")
+        cases_per_group = frame[[case_column, config.group_column]].drop_duplicates()
+        duplicated_cases = cases_per_group[case_column].duplicated()
+        if duplicated_cases.any():
+            bad = cases_per_group.loc[duplicated_cases, case_column].iloc[0]
+            raise ValueError(
+                f"choice situation {bad!r} appears in more than one group; "
+                "a choice situation must belong to one group"
+            )
+        return case_column
+
+    def _mnl_frame_arrays(self, frame: pd.DataFrame, case_column: str):
+        config = self.config
+        choice_raw = frame[config.choice_column]
+        if pd.api.types.is_bool_dtype(choice_raw):
+            chosen = choice_raw.astype(float).to_numpy()
+        else:
+            numeric = pd.to_numeric(choice_raw, errors="coerce")
+            values = set(numeric.dropna().unique().tolist())
+            if numeric.isna().any() or not values <= {0.0, 1.0}:
+                raise ValueError(
+                    f"choice column {config.choice_column!r} must contain boolean or 0/1 values"
+                )
+            chosen = numeric.astype(float).to_numpy()
+        case_codes, uniques = pd.factorize(frame[case_column], sort=False)
+        block_starts = np.r_[0, np.flatnonzero(case_codes[1:] != case_codes[:-1]) + 1]
+        if len(block_starts) != len(uniques):
+            raise ValueError(
+                "rows for each choice situation must form one contiguous block"
+            )
+        block_ends = np.r_[block_starts[1:], len(frame)]
+        lengths = block_ends - block_starts
+        n_alternatives = int(lengths[0])
+        if np.any(lengths != n_alternatives):
+            raise ValueError(
+                "each choice situation must have the same number of alternatives"
+            )
+        if n_alternatives < 2:
+            raise ValueError("each choice situation needs at least two alternatives")
+        alt_values = frame[config.alternative_column].to_numpy()
+        first_alts = set(alt_values[block_starts[0]:block_ends[0]].tolist())
+        for start, end in zip(block_starts[1:], block_ends[1:]):
+            if set(alt_values[start:end].tolist()) != first_alts:
+                raise ValueError(
+                    "each choice situation must contain the same set of alternatives"
+                )
+        n_cases = len(uniques)
+        case_of_row = np.repeat(np.arange(n_cases), n_alternatives)
+        chosen_per_case = np.bincount(case_of_row, weights=chosen, minlength=n_cases)
+        if np.any(chosen_per_case != 1.0):
+            raise ValueError(
+                "each choice situation must have exactly one chosen alternative"
+            )
+        try:
+            X = frame[list(config.utility_variables)].to_numpy(dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("utility_variables must contain numeric columns") from exc
+        if not np.all(np.isfinite(X)):
+            raise ValueError("utility_variables must contain only finite values")
+        avail = None
+        if config.availability_column is not None:
+            avail_raw = pd.to_numeric(frame[config.availability_column], errors="coerce")
+            avail_values = set(avail_raw.dropna().unique().tolist())
+            if avail_raw.isna().any() or not avail_values <= {0.0, 1.0}:
+                raise ValueError(
+                    f"availability column {config.availability_column!r} must contain 0/1 values"
+                )
+            avail = avail_raw.astype(float).to_numpy()
+            if np.any((chosen > 0) & (avail <= 0)):
+                raise ValueError("chosen alternative must be available")
+            available_per_case = np.bincount(case_of_row, weights=avail, minlength=n_cases)
+            if np.any(available_per_case <= 0):
+                raise ValueError(
+                    "each choice situation needs at least one available alternative"
+                )
+        return X, chosen, alt_values, frame[case_column].to_numpy(), avail

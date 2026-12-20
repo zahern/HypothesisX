@@ -11,7 +11,8 @@ CI run:
 * agreement between the JAX objective/gradient and finite differences, plus
   agreement between the JAX and NumPy objectives on the same parameters,
 * probability invariants and parameter recovery for the probit, exploded
-  logit, multinomial-logit and logistic-regression wrappers,
+  logit, multinomial-logit, latent-class and logistic-regression wrappers,
+* equivalent row ordering for Multinomial Logit and Mixed Logit,
 * covariance and inference for Multinomial Logit, Multinomial Probit, Mixed
   Logit, ExplodedLogit and Random Regret: positive finite standard errors,
   z-values/p-values recomputed from them, and agreement with an independent
@@ -22,8 +23,8 @@ CI run:
 
 ``MultinomialProbit`` overrides ``optimize`` so that ``fit`` minimises its own
 pairwise likelihood, which makes its recovery test meaningful.  The mixed
-exploded logit is covered by a recovery test and by an invariant: at zero
-heterogeneity its simulated likelihood must reproduce the exploded logit's.
+exploded logit is covered by recovery, zero-heterogeneity and
+gradient/finite-difference tests.
 
 Tolerances are deliberately loose enough to survive simulation error across
 platforms, but tight enough that a wrong sign, a dropped heterogeneity term or
@@ -35,8 +36,9 @@ import pandas as pd
 import pytest
 from scipy import stats
 
-from SearchLibrium import (ExplodedLogit, LogisticRegression, MixedLogit,
-                           MixedExplodedLogit, MultinomialLogit,
+from SearchLibrium import (ExplodedLogit, LatentClassMixedLogit,
+                           LogisticRegression, MixedLogit, MixedExplodedLogit,
+                           MixedRandomRegret, MultinomialLogit,
                            MultinomialProbit)
 from SearchLibrium.rrm import RandomRegret
 
@@ -332,6 +334,63 @@ def test_multinomial_logit_gradient_matches_finite_differences(fitted_mnl):
         _check_gradient_against_finite_differences(model, point)
 
 
+def test_multinomial_logit_is_invariant_to_equivalent_row_order():
+    """Reordering cases, or reversing alternatives with their labels, changes nothing.
+
+    The long format pairs each row's covariates, choice and label by position.
+    Permuting whole choice situations, or reversing the alternatives inside
+    every situation while moving their labels with them, describes the same
+    data. The likelihood, score and probabilities (in label order) must agree
+    to round-off; a positional mismatch would swap choices between
+    alternatives and show up immediately.
+    """
+    X, y = _mnl_data(n=120, seed=19)
+    n, j, k = X.shape
+    alts = np.tile(np.arange(j), n)
+    ids = np.repeat(np.arange(n), j)
+    beta = np.array([0.6, -0.3])
+
+    def build(X_long, y_long, alts_long, ids_long):
+        model = MultinomialLogit()
+        model.setup(
+            X=X_long, y=y_long, varnames=["a1", "a2"], alts=alts_long,
+            isvars=[], ids=ids_long, l1_penalty=0.0, l2_penalty=0.0)
+        return model
+
+    def evaluate(model):
+        ll, grad = model.get_loglik_and_gradient(
+            beta, model.X, model.y, model.weights, model.avail)[:2]
+        probs = model.compute_probabilities(beta, model.X, model.avail)
+        return (float(ll), np.asarray(grad, dtype=float),
+                np.asarray(probs, dtype=float))
+
+    base = build(X.reshape(-1, k), y.reshape(-1), alts, ids)
+    ll_base, grad_base, probs_base = evaluate(base)
+    assert np.isfinite(ll_base)
+
+    order = np.random.default_rng(23).permutation(n)
+    case_order = build(
+        X[order].reshape(-1, k), y[order].reshape(-1), alts,
+        np.repeat(np.arange(n), j))
+    assert not np.array_equal(base.X, case_order.X)
+    ll_case, grad_case, probs_case = evaluate(case_order)
+    assert ll_case == pytest.approx(ll_base, abs=1e-12)
+    np.testing.assert_allclose(grad_case, grad_base, rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(probs_case, probs_base[order], rtol=0, atol=1e-12)
+
+    alt_order = build(
+        X[:, ::-1, :].reshape(-1, k), y[:, ::-1].reshape(-1),
+        alts.reshape(n, j)[:, ::-1].reshape(-1), ids)
+    assert not np.array_equal(base.X, alt_order.X)
+    np.testing.assert_array_equal(np.asarray(alt_order.alts),
+                                  np.arange(j)[::-1])
+    ll_alt, grad_alt, probs_alt = evaluate(alt_order)
+    assert ll_alt == pytest.approx(ll_base, abs=1e-12)
+    np.testing.assert_allclose(grad_alt, grad_base, rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(probs_alt[:, ::-1], probs_base,
+                               rtol=0, atol=1e-12)
+
+
 def test_multinomial_logit_predicts_new_cases_without_disturbing_the_fit(
         fitted_mnl):
     """``predict_setup`` must score new data with the fitted coefficients.
@@ -528,6 +587,178 @@ def test_jax_gradient_matches_finite_differences_random_regret():
         fd[k] = (float(RandomRegret._jax_rrm_negloglik(jnp.asarray(up), X_jax, y_jax))
                  - float(RandomRegret._jax_rrm_negloglik(jnp.asarray(dn), X_jax, y_jax))) / (2 * eps)
     np.testing.assert_allclose(grad, fd, rtol=0, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# Mixed Random Regret
+# ---------------------------------------------------------------------------
+MRRM_TRUE_B1 = 0.8
+MRRM_TRUE_MU2 = -0.5
+MRRM_TRUE_SD2 = 0.4
+MRRM_TRUE = np.array([MRRM_TRUE_B1, MRRM_TRUE_MU2, MRRM_TRUE_SD2])
+MRRM_TRUE_THETA = np.array([MRRM_TRUE_B1, MRRM_TRUE_MU2, np.log(MRRM_TRUE_SD2)])
+# Fixed before the fit: 400 situations and 128 draws must recover the two means
+# and the standard deviation within these absolute tolerances.
+MRRM_RECOVERY_ATOL = np.array([0.15, 0.15, 0.25])
+
+
+def _mrrm_model(n=400, j=3, seed=2024, avail=None, n_draws=128):
+    """Build Mixed RRM and simulate choices on its own fixed draws."""
+    rng = np.random.default_rng(seed)
+    X = rng.uniform(0.2, 3.0, size=(n, j, 2))
+    X[:, 0, :] = 0.0
+    y0 = np.eye(j)[rng.integers(0, j, size=n)].ravel()
+    model = MixedRandomRegret()
+    model.setup(
+        X=X.reshape(n * j, 2), y=y0, varnames=["x1", "x2"],
+        alts=np.tile(np.arange(j), n), ids=np.repeat(np.arange(n), j),
+        avail=None if avail is None else np.asarray(avail).ravel(),
+        isvars=[], transvars=[], randvars={"x2": "n"},
+        maxiter=2000, reg_penalty=0.0, sd_penalty=0.0,
+    )
+    model.n_draws = int(n_draws)
+    probs = model._sim_probs_numpy(MRRM_TRUE_THETA)
+    cum = np.cumsum(probs, axis=1)
+    chosen = (rng.random((n, 1)) > cum).sum(axis=1).clip(0, j - 1)
+    model.y = chosen
+    return model
+
+
+@pytest.fixture(scope="module")
+def fitted_mrrm():
+    model = _mrrm_model()
+    model.fit(n_draws=128)
+    return model
+
+
+def test_mixed_random_regret_recovers_coefficients_and_heterogeneity(
+        fitted_mrrm):
+    """Means and heterogeneity recover the known truth within fixed bounds."""
+    model = fitted_mrrm
+    assert model.converged, model.loglik
+    assert [str(n) for n in model.coeff_names] == ["x1", "x2", "sd.x2"]
+    est = np.asarray(model.coeff_est, dtype=float)
+    se = np.asarray(model.stderr, dtype=float)
+    assert np.all(np.isfinite(est))
+    assert np.all(np.isfinite(se)) and np.all(se > 0.0)
+    assert np.all(np.abs(est - MRRM_TRUE) < MRRM_RECOVERY_ATOL), (
+        est, MRRM_TRUE, MRRM_RECOVERY_ATOL)
+    assert est[2] > 0.0
+    assert np.isfinite(model.loglik)
+
+
+def test_mixed_random_regret_probabilities_are_valid_and_respect_availability(
+        fitted_mrrm):
+    """Probabilities are finite, normalized, and zero off the menu."""
+    model = fitted_mrrm
+    probs = np.asarray(model.predict_proba(), dtype=float)
+    assert probs.shape == (400, 3)
+    assert np.all(np.isfinite(probs))
+    assert np.all(probs >= 0.0)
+    np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-12)
+
+    avail = np.ones((400, 3))
+    avail[:10, 1] = 0.0
+    masked = np.asarray(model.predict_proba(avail=avail), dtype=float)
+    assert masked.shape == probs.shape
+    assert np.all(np.isfinite(masked))
+    assert np.all(masked >= 0.0)
+    assert np.all(masked[:10, 1] == 0.0)
+    assert np.all(masked[:10, [0, 2]] > 0.0)
+    np.testing.assert_allclose(masked.sum(axis=1), 1.0, atol=1e-12)
+    # Passing a mask must not overwrite the fitted model's cached probabilities.
+    np.testing.assert_allclose(model.predict_proba(), probs, rtol=0, atol=1e-12)
+
+
+def test_jax_gradient_matches_finite_differences_mixed_random_regret(
+        jax_x64):
+    """The JAX Mixed RRM gradient agrees with the NumPy likelihood."""
+    jax, jnp = jax_x64
+    model = _mrrm_model(n=80, seed=7, n_draws=16)
+    eta, uni = model._halton_draws(model.n_draws)
+    theta = np.array([0.4, -0.2, 0.1])
+    value_np = model._neg_ll_numpy(theta, eta=eta, uni=uni)
+    assert np.isfinite(value_np)
+
+    eps = 1e-6
+    grad_fd = np.empty_like(theta)
+    for k in range(theta.size):
+        step = np.zeros_like(theta)
+        step[k] = eps
+        grad_fd[k] = (model._neg_ll_numpy(theta + step, eta=eta, uni=uni)
+                      - model._neg_ll_numpy(theta - step, eta=eta, uni=uni)) / (2.0 * eps)
+    assert np.all(np.isfinite(grad_fd)) and np.all(np.abs(grad_fd) > 1e-8)
+
+    D = model.X[:, None, :, :] - model.X[:, :, None, :]
+    fn = lambda th: MixedRandomRegret._jax_mrrm_negloglik(
+        th, jnp.asarray(D), jnp.asarray(np.asarray(model.y, dtype=np.int32)),
+        jnp.asarray(eta), jnp.asarray(uni),
+        jnp.asarray(model.fixed_idx, dtype=jnp.int32),
+        jnp.asarray(model.rand_idx, dtype=jnp.int32),
+        jnp.asarray(np.asarray(model.dist_ids, dtype=jnp.int32)),
+        None, reg_pen=0.0, sd_pen=0.0)
+    value_jax, grad_jax = jax.value_and_grad(fn)(jnp.asarray(theta))
+    assert np.asarray(value_jax).dtype == np.float64
+    assert float(value_jax) == pytest.approx(value_np, rel=0, abs=1e-10)
+    np.testing.assert_allclose(np.asarray(grad_jax), grad_fd,
+                               rtol=1e-5, atol=1e-5)
+
+
+def test_mixed_random_regret_standard_errors_match_an_independent_hessian(
+        fitted_mrrm):
+    """A real fit stores Hinv and reports covariance from the right Hessian."""
+    model = fitted_mrrm
+    names = [str(n) for n in model.coeff_names]
+    assert getattr(model, "Hinv", None) is not None
+    cov_frame = model.cov_params()
+    assert list(cov_frame.index) == names
+    assert list(cov_frame.columns) == names
+    cov = cov_frame.to_numpy(dtype=float)
+    se = np.asarray(model.stderr, dtype=float)
+    est = np.asarray(model.coeff_est, dtype=float)
+    assert cov.shape == (est.size, est.size)
+    assert np.all(np.isfinite(cov))
+    assert np.all(se > 0.0)
+    assert np.all(np.linalg.eigvalsh(cov) > 0.0)
+    np.testing.assert_allclose(cov, cov.T, atol=1e-12)
+    np.testing.assert_allclose(np.sqrt(np.diag(cov)), se, rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(model.zvalues, dtype=float),
+                               est / se, rtol=1e-8)
+    pvals = np.asarray(model.pvalues, dtype=float)
+    assert np.all((pvals >= 0.0) & (pvals <= 1.0))
+
+    # Independent central-difference Hessian of the NumPy negative
+    # log-likelihood on the theta scale, then the same sd delta transform.
+    theta = np.asarray(model.beta, dtype=float)
+
+    def negloglik(th):
+        return float(model._neg_ll_numpy(th))
+
+    eps = 1e-4
+    k = theta.size
+
+    def grad(th):
+        g = np.empty(k)
+        for m in range(k):
+            step = np.zeros(k)
+            step[m] = eps
+            g[m] = (negloglik(th + step) - negloglik(th - step)) / (2.0 * eps)
+        return g
+
+    hess = np.empty((k, k))
+    for i in range(k):
+        step = np.zeros(k)
+        step[i] = eps
+        hess[i] = (grad(theta + step) - grad(theta - step)) / (2.0 * eps)
+    hess = (hess + hess.T) / 2.0
+    assert np.all(np.linalg.eigvalsh(hess) > 0.0)
+
+    cov_theta = np.linalg.inv(hess)
+    jac = np.ones(k)
+    jac[-1] = np.exp(theta[-1])
+    cov_ref = jac[:, None] * cov_theta * jac[None, :]
+    np.testing.assert_allclose(cov, cov_ref, rtol=0.03, atol=1e-12)
+    np.testing.assert_allclose(se, np.sqrt(np.diag(cov_ref)), rtol=0.02)
 
 
 # ---------------------------------------------------------------------------
@@ -828,6 +1059,46 @@ def test_exploded_logit_gradient_matches_finite_differences():
         np.testing.assert_allclose(analytic, numeric, rtol=1e-5, atol=1e-7)
 
 
+def test_exploded_logit_conditional_probabilities_are_valid():
+    """Conditional probabilities from the exploded construction are proper distributions.
+
+    ``ExplodedLogit`` has no public probability API, but its rank-ordered
+    likelihood is the product of conditional logits over each shrinking
+    choice set. Rebuild those probabilities directly from the exploded design
+    at a fixed beta and check that every group is finite, non-negative and
+    sums to one; then tie them back to ``_loglik`` and ``_grad``. This checks
+    the probability invariant independently of any fitted optimum.
+    """
+    X, ranks = _ranking_data(n=80)
+    model = _exploded_model(X, ranks)
+    beta = np.array([0.8, -0.35])
+    total_ll = 0.0
+    total_grad = np.zeros_like(beta)
+
+    for uid in np.unique(model.exploded_ids):
+        ranks_uid = np.unique(model.exploded_ranks[model.exploded_ids == uid])
+        for rank in ranks_uid:
+            mask = (model.exploded_ids == uid) & (model.exploded_ranks == rank)
+            V = model.exploded_X[mask] @ beta
+            shifted = np.exp(V - V.max())
+            probs = shifted / shifted.sum()
+            assert np.all(np.isfinite(probs))
+            assert np.all(probs >= 0.0)
+            assert probs.sum() == pytest.approx(1.0, abs=1e-12)
+            chosen = np.flatnonzero(model.exploded_y[mask] == 1)
+            assert chosen.size == 1
+            total_ll += float(np.log(probs[chosen[0]]))
+            total_grad += np.sum(
+                (model.exploded_y[mask] - probs)[:, None]
+                * model.exploded_X[mask], axis=0)
+
+    # ``_loglik`` adds 1e-10 inside each log, so allow that known bias;
+    # the gradient is unaffected and is checked much more tightly.
+    assert model._loglik(beta) == pytest.approx(total_ll, abs=1e-5)
+    np.testing.assert_allclose(model._grad(beta), total_grad,
+                               rtol=1e-7, atol=1e-10)
+
+
 def test_exploded_logit_standard_errors_match_an_independent_hessian(
         fitted_exploded):
     """Reported inference must follow from the observed information at the MLE.
@@ -937,6 +1208,32 @@ def test_mixed_exploded_logit_is_invariant_to_an_intercept_shift():
     base = mixed._loglik(theta)
     assert np.isfinite(base)
     assert mixed._loglik(shifted) == pytest.approx(base, abs=1e-9)
+
+
+def test_mixed_exploded_logit_gradient_matches_finite_differences():
+    """The JAX gradient of the simulated rank-ordered objective matches a numeric one.
+
+    Penalties are disabled so ``_grad`` is the derivative of the unpenalised
+    ``_loglik``. The central difference uses a step of 1e-6 at two off-optimum
+    points, including non-zero heterogeneity, so a wrong derivative of the
+    draw average or Cholesky transform cannot hide. ``atol=1e-5`` is far
+    below the score's magnitude but above finite-difference round-off.
+    """
+    X, ranks = _ranking_data(n=30, seed=11)
+    model = _mixed_exploded_model(
+        X, ranks, n_draws=16, reg_penalty=0.0, l1_penalty=0.0, sd_penalty=0.0)
+    for theta in (np.array([0.3, -0.2, 0.4]), np.array([-0.5, 0.8, -0.15])):
+        analytic = np.asarray(model._grad(theta), dtype=float)
+        assert np.all(np.isfinite(analytic))
+        assert np.isfinite(model._loglik(theta))
+        eps = 1e-6
+        numeric = np.empty_like(analytic)
+        for i in range(theta.size):
+            step = np.zeros_like(theta)
+            step[i] = eps
+            numeric[i] = (model._loglik(theta + step)
+                          - model._loglik(theta - step)) / (2.0 * eps)
+        np.testing.assert_allclose(analytic, numeric, rtol=1e-5, atol=1e-5)
 
 
 # ---------------------------------------------------------------------------
@@ -1107,3 +1404,65 @@ def test_random_regret_standard_errors_match_an_independent_hessian(fitted_rrm):
     ratio = reported / independent
     assert np.all(np.isfinite(ratio))
     assert np.all((ratio > 0.5) & (ratio < 2.0)), f"se ratio {ratio}"
+
+
+# ---------------------------------------------------------------------------
+# Latent-class mixed logit
+# ---------------------------------------------------------------------------
+LATENT_CLASS_TRUE_BETA = np.array([[-1.2, 0.4], [-0.2, 1.1]])
+
+
+def test_latent_class_mixed_logit_recovers_class_coefficients():
+    """Both classes' coefficients and their shares are recovered up to label order.
+
+    Two well-separated classes with a strong membership covariate make the
+    model identified. Class labels can swap between runs, so match the
+    estimate to the truth under both permutations before checking; the data
+    seed and fit ``random_state`` are fixed and the NumPy engine keeps the fit
+    deterministic.
+    """
+    rng = np.random.default_rng(17)
+    n, j = 1200, 3
+    z = rng.normal(size=n)
+    p1 = 1.0 / (1.0 + np.exp(-(0.4 + 1.8 * z)))
+    cls = (rng.random(n) < p1).astype(int)
+    X, y, ids, alts = [], [], [], []
+    for i in range(n):
+        x = rng.normal(size=(j, 2))
+        V = x @ LATENT_CLASS_TRUE_BETA[cls[i]]
+        pr = np.exp(V - V.max())
+        pr /= pr.sum()
+        chosen = int(rng.choice(j, p=pr))
+        for a in range(j):
+            X.append([x[a, 0], x[a, 1], z[i]])
+            y.append(int(a == chosen))
+            ids.append(i)
+            alts.append(a + 1)
+    X = np.asarray(X, dtype=float)
+    y = np.asarray(y, dtype=float)
+    ids = np.asarray(ids)
+    alts = np.asarray(alts)
+    true_share = np.array([1.0 - np.mean(cls), np.mean(cls)])
+
+    model = LatentClassMixedLogit(
+        n_classes=2, maxiter=100, class_maxiter=80, random_state=0,
+        n_init=4, smart_init=True, membership_intercept=True,
+        membership_standardize=False, engine="numpy", l2_penalty=0.0)
+    model.setup(
+        X=X, y=y, varnames=["x1", "x2", "z"], ids=ids, alts=alts,
+        class_params_spec=[["x1", "x2"], ["x1", "x2"]],
+        membership_vars=["z"])
+    model.fit()
+
+    assert model.converged
+    assert np.isfinite(model.loglik)
+    betas = np.asarray(model.class_betas, dtype=float)
+    assert betas.shape == LATENT_CLASS_TRUE_BETA.shape
+    permutations = np.array([[0, 1], [1, 0]])
+    errors = np.max(
+        np.abs(betas[permutations] - LATENT_CLASS_TRUE_BETA), axis=(1, 2))
+    best = permutations[int(np.argmin(errors))]
+    np.testing.assert_allclose(
+        betas[best], LATENT_CLASS_TRUE_BETA, atol=0.30)
+    shares = np.asarray(model.class_probs, dtype=float)
+    np.testing.assert_allclose(shares[best], true_share, atol=0.10)

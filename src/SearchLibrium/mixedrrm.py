@@ -29,8 +29,11 @@ Notes
   ``'n'`` (normal), ``'ln'`` (log-normal), ``'tn'`` (truncated normal,
   folded at zero), ``'u'`` (uniform), ``'t'`` (triangular).  Anything else is
   mapped to ``'n'`` with a warning.
-* Panels/weights are treated as independent choice situations, consistent
-  with the fixed-coefficient RRM estimator in this package.
+* Shared panel ids are rejected because there is no panel integration; each
+  choice situation is fitted independently, consistent with the fixed-
+  coefficient RRM estimator in this package.
+* Unavailable alternatives are removed from the choice set and from every
+  pairwise regret sum, matching the fixed-coefficient RRM kernel.
 * Box-Cox ``transvars`` overlapping random attributes are not supported and
   raise an informative error.
 """
@@ -56,9 +59,9 @@ _DIST_IDS = {'n': 0, 'ln': 1, 'tn': 2, 'u': 3, 't': 4}
 
 
 class MixedRandomRegret(RandomRegret, MixedLogit):
-    # Reconciliation with the RRM likelihood is still open (issue #8), so this
-    # must not inherit RandomRegret's STABLE status.
-    __status__ = "EXPERIMENTAL"
+    # Validated by frozen references, recovery, probability invariants,
+    # gradient/finite-difference agreement and covariance/inference checks.
+    __status__ = "STABLE"
 
     def __init__(self, halton_opts=None, distributions=['n', 'ln', 't', 'tn', 'u'], **kwargs):
         RandomRegret.__init__(self, **kwargs)
@@ -290,9 +293,15 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
             draws = draws.at[:, k, :].set(bk)
         B = B.at[:, rand_idx, :].set(draws)
 
-        # pairwise regret per draw: softplus(beta * diff), summed over m,
-        # diagonal (i == j) masked out. mask2 is (1, J, J).
+        # pairwise regret per draw: softplus(beta * diff), summed over m.
+        # Mask the diagonal (i == j) and, when availability is supplied, every
+        # pair that contains an unavailable alternative. Masking only the row
+        # probabilities would leave an unavailable alternative inside another
+        # alternative's regret sum.
         mask2 = (1.0 - jnp.eye(J, dtype=B.dtype))
+        if avail_jax is not None:
+            available = (avail_jax > 0).astype(B.dtype)
+            mask2 = mask2 * available[:, :, None] * available[:, None, :]
         n_chunks = R // chunk if (R >= chunk and R % chunk == 0) else 1
         cb = R // n_chunks
 
@@ -390,41 +399,14 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
 
     def _fit_scipy(self, n_draws):
         """Finite-difference fallback when JAX is unavailable/broken."""
-        X = np.asarray(self.X, dtype=float)
-        N, J, M = X.shape
-        D = X[:, None, :, :] - X[:, :, None, :]
-        eta, uni = self._halton_draws(n_draws)
-        y = np.asarray(self.y, dtype=int)
-        mask = 1.0 - np.eye(J)[None, :, :]
-        avail = None
-        if self.avail is not None:
-            avail = np.asarray(self.avail, dtype=float).reshape(N, J)
+        eta, uni = self._halton_draws(int(n_draws))
 
-        # One coefficient mapping for both backends: the local copy that used
-        # to live here sent a triangular coefficient through the uniform
-        # branch, so the optimiser minimised a different model than the one
-        # the result reported.
+        # Use the same NumPy likelihood as post-processing. A second copy here
+        # missed the pairwise availability mask and could diverge from the
+        # reported objective.
         def _neg_ll(th):
-            B = self._beta_numpy(th, eta, uni)
-            inner = np.log1p(np.exp(np.clip(
-                B[:, None, None, :, :] * D[..., None], -700, 700)))
-            reg = (inner.sum(axis=3) * mask[..., None]).sum(axis=2)  # (N,J,R)
-            neg = -reg
-            if avail is not None:
-                neg = np.where(avail[:, :, None] > 0, neg, -np.inf)
-            neg = neg - np.max(neg, axis=1, keepdims=True)
-            eV = np.exp(neg)
-            prob = eV / np.sum(eV, axis=1, keepdims=True)
-            sim = prob.mean(axis=2)
-            nll = -np.sum(np.log(np.clip(sim[np.arange(N), y], 1e-300, 1.0)))
-            _rp = float(getattr(self, 'reg_penalty', 0.0))
-            if _rp > 0:
-                nll = nll + _rp * float(np.sum(np.square(th)))
-            _sp = float(getattr(self, 'sd_penalty', 0.0))
-            if _sp > 0 and self.Kr > 0:
-                _lsd = np.asarray(th)[self.Kf + self.Kr:self.Kf + 2 * self.Kr]
-                nll = nll + _sp * float(np.sum(np.exp(2.0 * _lsd)))
-            return nll
+            return self._neg_ll_numpy(
+                th, eta=eta, uni=uni, penalties=True)
 
         theta0 = np.zeros(self.Kf + 2 * self.Kr, dtype=float)
         return minimize(_neg_ll, theta0, method='BFGS',
@@ -476,8 +458,8 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
             from .rrm import assess_convergence
         self.converged = bool(
             assess_convergence(res, n_obs=self._n())[0])
-        # A new fit starts from a new theta-scale covariance.
-        self._Hinv_theta = None
+        # A new fit starts from a new covariance.
+        self.Hinv = None
         self._post_process_mixed()
 
     def _post_process_mixed(self):
@@ -499,9 +481,14 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
                             [f"sd.{v}" for v in rand_names])
         self.labels = np.array(self.coeff_names)
         hess_inv = getattr(self.result, 'hess_inv', None)
+        theta_cov = None
         try:
             cov = np.asarray(hess_inv, dtype=float)
-            se = np.sqrt(np.clip(np.diag(cov), 1e-30, None))
+            if (cov.shape != (theta.size, theta.size)
+                    or not np.all(np.isfinite(cov))):
+                raise ValueError("hess_inv is not a finite square matrix")
+            theta_cov = cov.copy()
+            se = np.sqrt(np.clip(np.diag(theta_cov), 1e-30, None))
         except Exception:
             se = np.full(len(theta), np.nan)
         # ``theta`` carries the log-sd.  A reader of ``sd.<var>`` wants the
@@ -519,19 +506,14 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
             # The same move applies to the covariance, or ``cov_params()``
             # would label a log-sd variance with an sd name.  With
             # J = diag(exp) on the sd rows, Cov(est) = J Cov(theta) J.
-            # Scale the theta-scale matrix kept in ``_Hinv_theta``, so a
-            # second call does not put the scale on the sd rows twice.
-            # ``fit`` clears that copy for every new fit.
-            Hinv = getattr(self, 'Hinv', None)
-            if Hinv is not None:
-                base = getattr(self, '_Hinv_theta', None)
-                if base is None:
-                    base = np.asarray(Hinv, dtype=float).copy()
-                    self._Hinv_theta = base
-                if base.shape == (theta.size, theta.size):
-                    jac = np.ones(theta.size)
-                    jac[sd_slice] = scale
-                    self.Hinv = jac[:, None] * base * jac[None, :]
+            if theta_cov is None:
+                self.Hinv = None
+            else:
+                jac = np.ones(theta.size)
+                jac[sd_slice] = scale
+                self.Hinv = jac[:, None] * theta_cov * jac[None, :]
+        else:
+            self.Hinv = theta_cov
         self.coeff_est = est
         self.stderr = err
         with np.errstate(divide='ignore', invalid='ignore'):
@@ -574,28 +556,45 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
                 B[:, self.rand_idx[k], :] = mu[:, k, :] + sd[:, k, :] * tri
         return B
 
-    def _sim_probs_numpy(self, theta):
+    def _sim_probs_numpy(self, theta, eta=None, uni=None, avail=None):
         X = np.asarray(self.X, dtype=float)
         N, J, M = X.shape
         D = X[:, None, :, :] - X[:, :, None, :]
-        eta, uni = self._halton_draws(self.n_draws)
+        if eta is None or uni is None:
+            eta, uni = self._halton_draws(self.n_draws)
         B = self._beta_numpy(theta, eta, uni)
         inner = np.log1p(np.exp(np.clip(B[:, None, None, :, :] * D[..., None], -700, 700)))
         mask = 1.0 - np.eye(J)[None, :, :]
+        if avail is None:
+            avail = self.avail
+        if avail is not None:
+            avail = np.asarray(avail, dtype=float).reshape(N, J)
+            available = (avail > 0).astype(float)
+            mask = mask * available[:, :, None] * available[:, None, :]
         reg = (inner.sum(axis=3) * mask[..., None]).sum(axis=2)
         neg = -reg
-        if self.avail is not None:
-            avail = np.asarray(self.avail, dtype=float).reshape(N, J)
+        if avail is not None:
             neg = np.where(avail[:, :, None] > 0, neg, -np.inf)
         neg = neg - np.max(neg, axis=1, keepdims=True)
         eV = np.exp(neg)
         prob = eV / np.sum(eV, axis=1, keepdims=True)
         return prob.mean(axis=2)
 
-    def _neg_ll_numpy(self, theta):
-        sim = self._sim_probs_numpy(theta)
+    def _neg_ll_numpy(self, theta, eta=None, uni=None, penalties=False):
+        theta = np.asarray(theta, dtype=float)
+        sim = self._sim_probs_numpy(theta, eta=eta, uni=uni)
         y = np.asarray(self.y, dtype=int)
-        return -np.sum(np.log(np.clip(sim[np.arange(self._n()), y], 1e-300, 1.0)))
+        nll = -np.sum(np.log(np.clip(
+            sim[np.arange(self._n()), y], 1e-300, 1.0)))
+        if penalties:
+            _rp = float(getattr(self, 'reg_penalty', 0.0))
+            if _rp > 0:
+                nll = nll + _rp * float(np.sum(np.square(theta)))
+            _sp = float(getattr(self, 'sd_penalty', 0.0))
+            if _sp > 0 and self.Kr > 0:
+                _lsd = theta[self.Kf + self.Kr:self.Kf + 2 * self.Kr]
+                nll = nll + _sp * float(np.sum(np.exp(2.0 * _lsd)))
+        return nll
 
     # NOTE: single-beta regret helpers (get_regret / compute_regrets /
     # compute_probability) are intentionally inherited from RandomRegret, NOT
@@ -617,7 +616,10 @@ class MixedRandomRegret(RandomRegret, MixedLogit):
             raise NotImplementedError(
                 "MixedRandomRegret.predict_proba supports in-sample (X=None) "
                 "only; refit or simulate manually for new data.")
-        return np.asarray(getattr(self, 'prob', None))
+        if avail is None:
+            return np.asarray(getattr(self, 'prob', None))
+        theta = np.asarray(getattr(self, 'beta', None), dtype=float)
+        return self._sim_probs_numpy(theta, avail=avail)
 
     def report(self):
         print("=" * 100)
