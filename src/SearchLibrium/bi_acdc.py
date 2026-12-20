@@ -272,6 +272,7 @@ class BIACDCConditionalLogit:
         self.stderr = None
         self.robust_varcov = None
         self.robust_se = None
+        self.inference_status = None
         self.cluster_index = None
         self.n_clusters = None
 
@@ -386,28 +387,52 @@ class BIACDCConditionalLogit:
         hessian = 0.5 * (hessian + hessian.T)
         return -hessian
 
+    def _set_inference_status(self, status: str) -> None:
+        self.inference_status = status
+        if isinstance(self.result_, dict):
+            self.result_["inference_status"] = status
+
     def _compute_inference(self):
         self.Hinv = None
         self.stderr = None
         self.robust_varcov = None
         self.robust_se = None
+        status = "singular_information"
         theta = self._theta_fit
         if theta is None:
+            self._set_inference_status(status)
             return
         try:
             information = self._observed_information(theta)
+            information = 0.5 * (information + information.T)
             if not np.all(np.isfinite(information)):
+                self._set_inference_status(status)
                 return
-            Hinv = np.linalg.pinv(information)
+            eigenvalues = np.linalg.eigvalsh(information)
+            if (
+                not np.all(np.isfinite(eigenvalues))
+                or eigenvalues[-1] <= 0.0
+                or eigenvalues[0] <= 1e-10 * eigenvalues[-1]
+            ):
+                self._set_inference_status(status)
+                return
+            Hinv = np.linalg.inv(information)
             if not np.all(np.isfinite(Hinv)):
+                self._set_inference_status(status)
                 return
         except (np.linalg.LinAlgError, ValueError, FloatingPointError):
             logger.warning(
                 "BI-ACDC: observed information failed", exc_info=True,
             )
+            self._set_inference_status(status)
             return
         self.Hinv = Hinv
-        self.stderr = np.sqrt(np.abs(np.diag(Hinv)))
+        status = "ok"
+        diagonal = np.diag(Hinv)
+        if np.any(diagonal < 0.0):
+            status = "negative_variance"
+        else:
+            self.stderr = np.sqrt(diagonal)
         try:
             scores = np.asarray(self._cluster_scores(theta), float)
             if (
@@ -415,15 +440,22 @@ class BIACDCConditionalLogit:
                 or scores.shape[0] == 0
                 or scores.shape[1] != theta.size
             ):
+                self._set_inference_status(status)
                 return
             varcov = sandwich_covariance(Hinv, scores=scores)
         except (np.linalg.LinAlgError, ValueError, FloatingPointError):
             logger.warning(
                 "BI-ACDC: robust covariance failed", exc_info=True,
             )
+            self._set_inference_status(status)
             return
         self.robust_varcov = varcov
-        self.robust_se = np.sqrt(np.abs(np.diag(varcov)))
+        robust_diagonal = np.diag(varcov)
+        if np.any(robust_diagonal < 0.0):
+            status = "negative_variance"
+        else:
+            self.robust_se = np.sqrt(robust_diagonal)
+        self._set_inference_status(status)
 
     def _fit_prepared(self, start=None, method="BFGS", options=None,
                       compute_inference=True):
@@ -454,10 +486,13 @@ class BIACDCConditionalLogit:
             callback=_trace_callback(trace, last, self.loglike),
         )
         self._theta_fit = np.asarray(res.x, dtype=float).copy()
+        sample_size = len(self.y)
         self.result_ = {
             "model": self.spec.model_name, "coef": dict(zip(self.spec.coef_names, res.x)),
             "loglike": -res.fun, "success": bool(res.success), "n_params": k,
-            "bic": 2 * res.fun + k * np.log(len(self.y)), "trace": trace,
+            "bic": 2 * res.fun + k * np.log(sample_size),
+            "bic_sample_size": sample_size, "bic_sample_basis": "cases",
+            "trace": trace,
         }
         if compute_inference:
             self._compute_inference()
@@ -623,6 +658,32 @@ def _canonicalize_random_means(
     return est
 
 
+def _folded_normal_means_negative(est, rand_idx, rand_dist) -> bool:
+    """Return True when a folded-normal latent mean is negative."""
+    for position, dist in enumerate(rand_dist):
+        if dist != "tn":
+            continue
+        value = float(est[rand_idx[position]])
+        if np.isfinite(value) and value < 0.0:
+            return True
+    return False
+
+
+def _chi2_sf_df(statistic: float, df: int) -> float:
+    """Return the chi-square survival function, with df=0 as a point mass."""
+    if df <= 0:
+        return 1.0 if statistic <= 0.0 else 0.0
+    return float(chi2.sf(statistic, df))
+
+
+def _chi2_bar_sf(statistic: float, df_removed: int) -> float:
+    """Return the boundary-mixture p-value for df_removed parameters."""
+    return 0.5 * (
+        _chi2_sf_df(statistic, df_removed - 1)
+        + _chi2_sf_df(statistic, df_removed)
+    )
+
+
 class BIACDCMixedLogit(BIACDCConditionalLogit):
     """BI-ACDC-MXL: normal, lognormal and sign-constrained coefficients.
 
@@ -666,6 +727,7 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
         self.spec, self.n_draws, self.seed, self.result_ = (
             spec, n_draws, seed, None
         )
+        self.inference_status = None
         self.correlated = correlated
         self.rand_idx = [spec.coef_names.index(c) for c in spec.random]
         self.rand_dist = list(spec.random.values())
@@ -828,11 +890,14 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
             last["value"] = value
             return -value, -grad
 
-        res = minimize(
-            objective, x0, jac=True, method=method_name,
-            options=fit_options,
-            callback=_trace_callback(trace, last, self.loglike),
-        )
+        def run_minimize(start_point):
+            return minimize(
+                objective, start_point, jac=True, method=method_name,
+                options=fit_options,
+                callback=_trace_callback(trace, last, self.loglike),
+            )
+
+        res = run_minimize(x0)
         names = list(self.spec.coef_names) + [
             f"sd_{self.spec.coef_names[c]}" for c in self.rand_idx
         ] + [
@@ -840,13 +905,43 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
             f"{self.spec.coef_names[self.rand_idx[col]]}"
             for row, col in self.chol_pairs
         ]
-        theta = np.asarray(res.x, dtype=float).copy()
+        theta_raw = np.asarray(res.x, dtype=float).copy()
         theta = _canonicalize_random_means(
-            theta, self.rand_idx, self.rand_dist, self.chol_pairs, k, r,
+            theta_raw.copy(), self.rand_idx, self.rand_dist,
+            self.chol_pairs, k, r,
         )
-        est = theta.copy()
+        final_theta = theta_raw
+        final_loglike = float(self.loglike(theta_raw))
+        final_success = bool(res.success)
+        tn_refit = False
+        tn_sign_canonicalized = True
+        if not np.array_equal(theta, theta_raw):
+            refit = run_minimize(theta)
+            refit_theta = np.asarray(refit.x, dtype=float).copy()
+            refit_loglike = float(self.loglike(refit_theta))
+            tn_refit = True
+            if _folded_normal_means_negative(
+                refit_theta, self.rand_idx, self.rand_dist,
+            ):
+                tn_sign_canonicalized = False
+                if refit_loglike > final_loglike:
+                    final_theta = refit_theta
+                    final_loglike = refit_loglike
+                    final_success = bool(refit.success)
+                logger.warning(
+                    "BI-ACDC: folded-normal refit has a negative latent mean; "
+                    "keeping the higher-loglike solution"
+                )
+            else:
+                final_theta = refit_theta
+                final_loglike = refit_loglike
+                final_success = bool(refit.success)
+        est = final_theta.copy()
         est[k:k + r] = np.exp(est[k:k + r])
-        self._theta_fit = theta
+        self._theta_fit = final_theta
+        sample_basis = (
+            "panels" if self.panel_index is not None else "cases"
+        )
         sample_size = (
             int(self.n_panels)
             if self.panel_index is not None
@@ -854,11 +949,15 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
         )
         self.result_ = {
             "model": self.spec.model_name, "coef": dict(zip(names, est)),
-            "loglike": -res.fun, "success": bool(res.success),
+            "loglike": final_loglike, "success": final_success,
             "n_params": len(names),
-            "bic": 2 * res.fun + len(names) * np.log(sample_size),
+            "bic": -2.0 * final_loglike + len(names) * np.log(sample_size),
+            "bic_sample_size": sample_size,
+            "bic_sample_basis": sample_basis,
             "correlated": self.correlated, "panel": self.panel_index is not None,
             "n_panels": int(self.n_panels), "trace": trace,
+            "tn_refit": tn_refit,
+            "tn_sign_canonicalized": tn_sign_canonicalized,
         }
         if self.converged:
             self.result_["variance_boundaries"] = self.variance_diagnostics()
@@ -1098,12 +1197,16 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
     def boundary_lr_tests(self, *, method=None, options=None) -> dict:
         """Likelihood-ratio tests of each random SD at its zero boundary.
 
-        For each random coefficient, fit the nested model with only that
-        coefficient's random term removed. With one random coefficient this
-        is the equivalent BI-ACDC-CL model. The statistic is
-        ``2 * (loglike_full - loglike_restricted)``. Under the null the SD
-        lies on the boundary, so the p-value comes from the
-        ``0.5 * chi2(0) + 0.5 * chi2(1)`` mixture.
+        For each normal random coefficient, fit the nested model with only
+        that coefficient's random term removed. With one random coefficient
+        this is the equivalent BI-ACDC-CL model. The restricted fit reuses
+        the full model's draws for the remaining random coefficients. The
+        statistic is ``2 * (loglike_full - loglike_restricted)``. Under the
+        null the SD lies on the boundary, so the p-value comes from the
+        ``0.5 * chi2(df_removed - 1) + 0.5 * chi2(df_removed)`` mixture,
+        where ``df_removed`` counts the removed log-sd and Cholesky
+        loadings. Other distributions are not nested at zero variance and
+        are skipped with a reason.
         """
         if self.result_ is None:
             raise RuntimeError("model has not been fitted")
@@ -1112,8 +1215,20 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
             if options is None:
                 options = dict(getattr(self, "fit_options_", {}))
         full_loglike = float(self.loglik)
+        full_rand_names = list(self.spec.random)
+        full_n_params = int(self.result_["n_params"])
         tests = {}
         for name, distribution in self.spec.random.items():
+            if distribution != "n":
+                tests[name] = {
+                    "distribution": distribution,
+                    "full_loglike": full_loglike,
+                    "skipped": True,
+                    "reason": (
+                        f"not nested at zero variance for {distribution}"
+                    ),
+                }
+                continue
             restricted_random = {
                 key: value
                 for key, value in self.spec.random.items()
@@ -1122,7 +1237,11 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
             restricted_correlated = (
                 self.correlated and len(restricted_random) >= 2
             )
-            restricted_spec = replace(self.spec, random=restricted_random)
+            restricted_spec = replace(
+                self.spec,
+                random=restricted_random,
+                correlated=restricted_correlated,
+            )
             if restricted_random:
                 restricted = BIACDCMixedLogit(
                     restricted_spec,
@@ -1137,7 +1256,11 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
                 restricted.panel_index = self.panel_index
                 restricted.n_panels = self.n_panels
                 restricted.eps_index = self.eps_index
-                restricted.eps = restricted._draws(restricted.n_panels)
+                positions = [
+                    full_rand_names.index(rand_name)
+                    for rand_name in restricted_random
+                ]
+                restricted.eps = self.eps[:, :, positions]
             start = warm_start_vector(
                 self,
                 restricted_spec,
@@ -1153,6 +1276,9 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
             lr_statistic = max(
                 0.0, 2.0 * (full_loglike - restricted_loglike),
             )
+            df_removed = (
+                full_n_params - int(restricted.result_["n_params"])
+            )
             tests[name] = {
                 "distribution": distribution,
                 "full_loglike": full_loglike,
@@ -1160,12 +1286,18 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
                 "restricted_model": restricted.result_["model"],
                 "restricted_converged": bool(restricted.converged),
                 "restricted_n_params": int(restricted.result_["n_params"]),
+                "df_removed": int(df_removed),
                 "lr_statistic": float(lr_statistic),
-                "p_value": float(0.5 * chi2.sf(lr_statistic, 1)),
+                "mixture": (
+                    f"0.5*chi2_{df_removed - 1} + "
+                    f"0.5*chi2_{df_removed}"
+                ),
+                "p_value": float(_chi2_bar_sf(lr_statistic, df_removed)),
+                "skipped": False,
             }
         return {
             "test": "boundary_likelihood_ratio",
-            "mixture": "0.5*chi2_0 + 0.5*chi2_1",
+            "mixture": "0.5*chi2_(df_removed-1) + 0.5*chi2_df_removed",
             "full_loglike": full_loglike,
             "coefficients": tests,
         }

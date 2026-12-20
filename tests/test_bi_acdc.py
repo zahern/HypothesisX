@@ -462,6 +462,7 @@ def test_bi_acdc_cl_runs_through_experiment_path(tmp_path, monkeypatch):
         assert coefficients[name] == pytest.approx(value)
     diagnostics = artifact["holdout"]["diagnostics"]
     assert diagnostics["converged"] is True
+    assert diagnostics["inference_status"] == "ok"
     assert diagnostics["trace"]
     assert all(
         np.isfinite(entry["loglike"]) for entry in diagnostics["trace"]
@@ -563,6 +564,7 @@ def test_bi_acdc_mxl_runs_through_experiment_path(tmp_path, monkeypatch):
         "ln_dist", "retail", "sd_ln_dist",
     }
     diagnostics = artifact["holdout"]["diagnostics"]
+    assert diagnostics["inference_status"] == "ok"
     assert diagnostics["trace"]
     assert all(
         np.isfinite(entry["loglike"]) for entry in diagnostics["trace"]
@@ -1285,7 +1287,7 @@ def test_mxl_folded_normal_negative_start_recovers_positive_mean():
     )
     y = utility.argmax(axis=1)
     panels = np.repeat(np.arange(n_panels), cases_per_panel)
-    model = BIACDCMixedLogit(spec, n_draws=120, seed=11)
+    model = BIACDCMixedLogit(spec, n_draws=100, seed=11)
     model.fit(
         data, y, panels=panels, method="l-bfgs-b",
         start=np.array([-1.0, -1.5, np.log(0.8)]),
@@ -1297,6 +1299,17 @@ def test_mxl_folded_normal_negative_start_recovers_positive_mean():
     assert recovered_mean > 0
     assert model.result_["coef"]["sd_retail"] == pytest.approx(
         0.6, abs=0.12,
+    )
+    assert model.result_["tn_refit"] is True
+    assert model.result_["tn_sign_canonicalized"] is True
+    final_theta = model._theta_fit
+    assert model.result_["loglike"] == pytest.approx(
+        model.loglike(final_theta), abs=1e-8,
+    )
+    assert np.max(np.abs(model.gradient(final_theta))) < 1e-2
+    held_out = fitted_loglik(model, data, y, panels=panels)
+    assert held_out == pytest.approx(
+        model.loglike(final_theta), abs=1e-8,
     )
 
 
@@ -1706,6 +1719,9 @@ def test_mxl_panel_clustered_sandwich_matches_manual_panel_scores():
         options={"maxiter": 200, "gtol": 1e-4},
     )
     assert model.converged
+    assert model.result_["inference_status"] == "ok"
+    assert model.result_["bic_sample_basis"] == "panels"
+    assert model.result_["bic_sample_size"] == n_panels
     theta = model._theta_fit
     p = theta.size
     assert model.Hinv.shape == (p, p)
@@ -1758,6 +1774,9 @@ def test_cl_panel_clustered_sandwich_matches_manual_panel_scores():
         options={"maxiter": 200},
     )
     assert model.converged
+    assert model.result_["inference_status"] == "ok"
+    assert model.result_["bic_sample_basis"] == "cases"
+    assert model.result_["bic_sample_size"] == len(y)
     assert model.cluster_index is not None
     assert model.n_clusters == n_panels
     theta = model._theta_fit
@@ -1812,6 +1831,9 @@ def test_mxl_non_panel_clustered_sandwich_matches_manual_panel_scores():
     )
     assert model.converged
     assert model.result_["panel"] is False
+    assert model.result_["inference_status"] == "ok"
+    assert model.result_["bic_sample_basis"] == "cases"
+    assert model.result_["bic_sample_size"] == len(y)
     assert model.panel_index is None
     assert model.cluster_index is not None
     assert model.n_clusters == n_panels
@@ -1925,9 +1947,11 @@ def test_mxl_boundary_lr_does_not_reject_true_zero_sd():
     )
     expected_lr = max(0.0, 2.0 * (model.loglik - entry["restricted_loglike"]))
     assert entry["lr_statistic"] == pytest.approx(expected_lr)
-    assert entry["p_value"] == pytest.approx(
-        0.5 * chi2.sf(entry["lr_statistic"], 1),
-    )
+    assert entry["df_removed"] == 1
+    assert entry["skipped"] is False
+    lr = entry["lr_statistic"]
+    expected_p = 0.5 * (1.0 if lr <= 0 else 0.0) + 0.5 * chi2.sf(lr, 1)
+    assert entry["p_value"] == pytest.approx(expected_p)
     assert entry["p_value"] > 0.05
     with pytest.raises(RuntimeError, match="not been fitted"):
         BIACDCMixedLogit(mspec).boundary_lr_tests()
@@ -1953,10 +1977,117 @@ def test_mxl_boundary_lr_tests_each_random_coefficient():
         assert entry["restricted_model"] == "BI-ACDC-MXL"
         assert entry["restricted_converged"] is True
         assert entry["restricted_n_params"] == model.result_["n_params"] - 1
+        assert entry["df_removed"] == 1
+        assert entry["skipped"] is False
         assert entry["lr_statistic"] >= 0.0
-        assert 0.0 < entry["p_value"] <= 0.5
+        lr = entry["lr_statistic"]
+        expected_p = (
+            0.5 * (1.0 if lr <= 0 else 0.0) + 0.5 * chi2.sf(lr, 1)
+        )
+        assert entry["p_value"] == pytest.approx(expected_p)
+        assert 0.0 < entry["p_value"] <= 1.0
     retail = result["coefficients"]["retail"]
     assert retail["p_value"] < 0.05
+    restricted_spec = BIACDCSpec(
+        landuse=spec.landuse, random={"ln_dist": "n"},
+    )
+    manual = BIACDCMixedLogit(restricted_spec, n_draws=25, seed=17)
+    manual._setup_design(model.X, model.y, model.av)
+    manual.panel_index = model.panel_index
+    manual.n_panels = model.n_panels
+    manual.eps_index = model.eps_index
+    manual.eps = model.eps[:, :, [0]]
+    manual._fit_prepared(
+        start=warm_start_vector(model, restricted_spec),
+        method="bfgs",
+        options={"maxiter": 300, "gtol": 1e-4},
+        compute_inference=False,
+    )
+    assert retail["restricted_loglike"] == pytest.approx(
+        manual.loglik, abs=1e-9,
+    )
+
+
+def test_mxl_boundary_lr_correlated_uses_two_df_mixture():
+    data, spec, y, panels = _mxl_panel_dataset(
+        31, 120, 3, 4, heterogeneous=True,
+    )
+    mspec = BIACDCSpec(
+        landuse=spec.landuse,
+        random={"ln_dist": "n", "retail": "n"},
+        correlated=True,
+    )
+    model = BIACDCMixedLogit(mspec, n_draws=20, seed=17, correlated=True)
+    model.fit(
+        data, y, panels=panels, method="bfgs",
+        options={"maxiter": 300, "gtol": 1e-4},
+    )
+    assert model.converged
+    result = model.boundary_lr_tests()
+    assert set(result["coefficients"]) == {"ln_dist", "retail"}
+    for entry in result["coefficients"].values():
+        assert entry["skipped"] is False
+        assert entry["df_removed"] == 2
+        assert entry["restricted_n_params"] == model.result_["n_params"] - 2
+        assert entry["mixture"] == "0.5*chi2_1 + 0.5*chi2_2"
+        lr = entry["lr_statistic"]
+        expected = 0.5 * chi2.sf(lr, 1) + 0.5 * chi2.sf(lr, 2)
+        assert entry["p_value"] == pytest.approx(expected)
+        assert 0.0 < entry["p_value"] <= 1.0
+
+
+def test_mxl_boundary_lr_skips_non_normal_distributions():
+    mspec = BIACDCSpec(
+        landuse=("retail",),
+        random={"retail": "ln", "ln_dist": "tn"},
+    )
+    model = BIACDCMixedLogit(mspec, n_draws=10, seed=3)
+    model.result_ = {"loglike": -10.0, "n_params": 5}
+    result = model.boundary_lr_tests()
+    for name, distribution in (("retail", "ln"), ("ln_dist", "tn")):
+        entry = result["coefficients"][name]
+        assert entry["distribution"] == distribution
+        assert entry["skipped"] is True
+        assert entry["reason"] == (
+            f"not nested at zero variance for {distribution}"
+        )
+        assert "p_value" not in entry
+        assert "lr_statistic" not in entry
+
+
+def test_cl_singular_information_sets_none_se_and_status(monkeypatch):
+    import SearchLibrium.bi_acdc as bi_acdc_module
+    from SearchLibrium.experiment import _model_diagnostics
+
+    rng = np.random.default_rng(3)
+    n, j = 40, 3
+    x = rng.normal(size=(n, j))
+    X = np.stack([x, x], axis=-1)
+    y = rng.integers(0, j, size=n)
+    av = np.ones((n, j), bool)
+    spec = BIACDCSpec(landuse=("a", "b"), include_distance=False)
+    model = BIACDCConditionalLogit(spec)
+    monkeypatch.setattr(
+        bi_acdc_module, "identification_report",
+        lambda *args, **kwargs: {"identified": True},
+    )
+    model._setup_design(X, y, av)
+    model._theta_fit = np.array([0.4, 0.4])
+    model.result_ = {
+        "model": spec.model_name,
+        "coef": {"a": 0.4, "b": 0.4},
+        "loglike": -10.0, "success": False,
+        "n_params": 2, "bic": 30.0,
+    }
+    model._compute_inference()
+    assert model.Hinv is None
+    assert model.stderr is None
+    assert model.robust_varcov is None
+    assert model.robust_se is None
+    assert model.result_["inference_status"] == "singular_information"
+    assert _model_diagnostics(model)[
+        "inference_status"
+    ] == "singular_information"
 
 
 def test_mxl_sign_constrained_spec_validation():
@@ -2308,3 +2439,146 @@ def test_search_marks_boundary_mxl_not_best_and_records_history(
     assert entries["mxl"]["variance_boundary"] is True
     assert entries["cl"]["status"] == "success"
     assert entries["cl"]["variance_boundary"] is None
+
+
+def test_search_bic_rejects_mixed_panel_integration_before_fit(monkeypatch):
+    frame, site_attributes, distances = _bi_acdc_frame(n_groups=24)
+    shared = dict(
+        model_family="bi_acdc_mxl",
+        choice_id_column="choice_id",
+        landuse_variables=("retail",),
+        acdc_variables=("retail",),
+        random_coefficients={"ln_dist": "n"},
+        random_draws=10,
+        optimizer="bfgs",
+        validation_method="grouped_holdout",
+        validation_fraction=0.2, test_fraction=0.2,
+        random_seed=7, output_dir="results",
+        selection_objective="bic",
+    )
+    panel = ExperimentConfig(
+        name="panel", panel_integration=True, **shared,
+    )
+    cross = ExperimentConfig(
+        name="cross", panel_integration=False, **shared,
+    )
+    calls = []
+
+    def fail_fit(self, *args, **kwargs):
+        calls.append(self)
+
+    monkeypatch.setattr(BIACDCMixedLogit, "fit", fail_fit)
+    with pytest.raises(ValueError, match="panel_integration"):
+        Experiment(
+            panel, frame, site_attributes=site_attributes,
+            site_distances=distances,
+        ).search_candidates([panel, cross])
+    assert calls == []
+
+
+def test_search_validation_loglikelihood_allows_mixed_panel_integration(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        BIACDCMixedLogit, "variance_diagnostics",
+        lambda self, *args, **kwargs: {
+            "at_boundary": False, "coefficients": {}, "covariance": {},
+        },
+    )
+    frame, site_attributes, distances = _bi_acdc_frame(n_groups=36)
+    shared = dict(
+        model_family="bi_acdc_mxl",
+        choice_id_column="choice_id",
+        landuse_variables=("retail",),
+        acdc_variables=("retail",),
+        random_coefficients={"ln_dist": "n"},
+        random_draws=10,
+        optimizer="bfgs",
+        optimizer_options={"maxiter": 200},
+        validation_method="grouped_holdout",
+        validation_fraction=0.2, test_fraction=0.2,
+        random_seed=7, output_dir="results",
+        selection_objective="validation_loglikelihood",
+    )
+    panel = ExperimentConfig(name="panel", panel_integration=True, **shared)
+    cross = ExperimentConfig(name="cross", panel_integration=False, **shared)
+    search = Experiment(
+        panel, frame, site_attributes=site_attributes,
+        site_distances=distances,
+    ).search_candidates([panel, cross])
+    assert search.status == "success"
+    by_name = {candidate.name: candidate for candidate in search.candidates}
+    assert by_name["panel"].status == "success"
+    assert by_name["cross"].status == "success"
+    assert by_name["panel"].result.model.result_["panel"] is True
+    assert by_name["cross"].result.model.result_["panel"] is False
+
+
+def test_search_history_records_bic_sample_basis(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        BIACDCMixedLogit, "variance_diagnostics",
+        lambda self, *args, **kwargs: {
+            "at_boundary": False, "coefficients": {}, "covariance": {},
+        },
+    )
+    frame, site_attributes, distances = _bi_acdc_frame(n_groups=36)
+    cl_config = ExperimentConfig(
+        name="cl_bic", model_family="bi_acdc_cl",
+        choice_id_column="choice_id",
+        landuse_variables=("retail",), acdc_variables=("retail",),
+        optimizer="bfgs",
+        validation_method="grouped_holdout",
+        validation_fraction=0.2, test_fraction=0.2,
+        random_seed=7, output_dir="results",
+        selection_objective="bic",
+    )
+    cl_search = Experiment(
+        cl_config, frame, site_attributes=site_attributes,
+        site_distances=distances,
+    ).search_candidates([cl_config])
+    assert cl_search.status == "success"
+    cl_model = cl_search.best.result.model
+    assert cl_model.result_["bic_sample_basis"] == "cases"
+    assert cl_model.result_["bic_sample_size"] > 0
+    cl_history = json.loads(
+        (tmp_path / "results" / "cl_bic_search_history.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    cl_entry = cl_history["candidates"][0]
+    assert cl_entry["bic_sample_basis"] == "cases"
+    assert cl_entry["bic_sample_size"] == cl_model.result_["bic_sample_size"]
+
+    mxl_config = ExperimentConfig(
+        name="panel_bic", model_family="bi_acdc_mxl",
+        choice_id_column="choice_id",
+        landuse_variables=("retail",),
+        random_coefficients={"ln_dist": "n"},
+        random_draws=10,
+        panel_integration=True,
+        optimizer="bfgs", optimizer_options={"maxiter": 200},
+        validation_method="grouped_holdout",
+        validation_fraction=0.2, test_fraction=0.2,
+        random_seed=7, output_dir="results",
+        selection_objective="bic",
+    )
+    mxl_search = Experiment(
+        mxl_config, frame, site_attributes=site_attributes,
+        site_distances=distances,
+    ).search_candidates([mxl_config])
+    assert mxl_search.status == "success"
+    mxl_model = mxl_search.best.result.model
+    assert mxl_model.result_["bic_sample_basis"] == "panels"
+    assert mxl_model.result_["bic_sample_size"] == mxl_model.result_["n_panels"]
+    mxl_history = json.loads(
+        (tmp_path / "results" / "panel_bic_search_history.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    mxl_entry = mxl_history["candidates"][0]
+    assert mxl_entry["bic_sample_basis"] == "panels"
+    assert mxl_entry["bic_sample_size"] == mxl_model.result_[
+        "bic_sample_size"
+    ]

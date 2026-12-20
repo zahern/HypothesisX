@@ -318,6 +318,33 @@ def _result_boundary_flag(result) -> bool | None:
     return None
 
 
+def _model_inference_status(model) -> str | None:
+    result = getattr(model, "result_", None)
+    if isinstance(result, dict):
+        status = result.get("inference_status")
+        if isinstance(status, str):
+            return status
+    status = getattr(model, "inference_status", None)
+    if isinstance(status, str):
+        return status
+    return None
+
+
+def _model_bic_basis(model) -> tuple[int | None, str | None]:
+    result = getattr(model, "result_", None)
+    if not isinstance(result, dict):
+        return None, None
+    size = result.get("bic_sample_size")
+    basis = result.get("bic_sample_basis")
+    if isinstance(size, bool) or not isinstance(size, (int, np.integer)):
+        size = None
+    else:
+        size = int(size)
+    if not isinstance(basis, str):
+        basis = None
+    return size, basis
+
+
 def _model_diagnostics(model: MultinomialLogit) -> dict[str, Any]:
     return {
         "converged": bool(getattr(model, "converged", False)),
@@ -326,6 +353,7 @@ def _model_diagnostics(model: MultinomialLogit) -> dict[str, Any]:
         "bic": _finite_number(getattr(model, "bic", None)),
         "trace": _model_trace(model),
         "variance_boundaries": _model_variance_boundaries(model),
+        "inference_status": _model_inference_status(model),
     }
 
 
@@ -394,6 +422,8 @@ def _candidate_comparison_entry(candidate: CandidateResult) -> dict[str, Any]:
         "validation_log_loss": None,
         "converged": False,
         "bic": None,
+        "bic_sample_size": None,
+        "bic_sample_basis": None,
         "variance_boundary": None,
         "trace": _candidate_trace(candidate),
     }
@@ -415,6 +445,14 @@ def _candidate_comparison_entry(candidate: CandidateResult) -> dict[str, Any]:
             entry["bic"] = _finite_number(
                 np.mean([float(bic) for bic in bics])
             )
+    if model is not None:
+        size, basis = _model_bic_basis(model)
+        entry["bic_sample_size"] = size
+        entry["bic_sample_basis"] = basis
+    elif result.folds:
+        bases = [_model_bic_basis(fold.model) for fold in result.folds]
+        if bases and all(pair == bases[0] for pair in bases):
+            entry["bic_sample_size"], entry["bic_sample_basis"] = bases[0]
     entry["variance_boundary"] = _result_boundary_flag(result)
     return entry
 
@@ -1248,7 +1286,14 @@ class Experiment:
         site_attributes: pd.DataFrame | None = None,
         site_distances=None,
     ) -> CandidateSearchResult:
-        """Run comparable candidate configs and choose the best selection score."""
+        """Run comparable candidate configs and choose the best selection score.
+
+        With ``selection_objective="bic"``, all candidates must use the same
+        ``panel_integration`` setting. Panel-integrated BI-ACDC MXL fits use
+        the number of panels as the BIC sample size, while other fits use
+        the number of cases, so mixed candidates have BIC values on different
+        scales. Other selection objectives allow mixed panel integration.
+        """
         if (
             isinstance(candidate_configs, (str, bytes))
             or not isinstance(candidate_configs, Sequence)
@@ -1264,6 +1309,14 @@ class Experiment:
                 "candidate_configs must contain ExperimentConfig instances"
             )
         reference = candidates[0]
+        if reference.selection_objective == "bic":
+            for candidate in candidates[1:]:
+                if candidate.panel_integration != reference.panel_integration:
+                    raise ValueError(
+                        "BIC search cannot compare candidates that mix "
+                        "panel_integration; BIC uses panels as the sample "
+                        "size for panel-integrated fits and cases otherwise"
+                    )
         for candidate in candidates[1:]:
             differing = [
                 field_name
