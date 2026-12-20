@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field, replace
-from itertools import combinations
+from itertools import combinations, product
 from typing import Iterable, Mapping, Sequence
 
 import numpy as np
@@ -103,6 +103,8 @@ class BIACDCSpec:
     random : mapping of coefficient name -> distribution (``"n"``,
         ``"ln"``, ``"nln"`` or ``"tn"``). Empty for BI-ACDC-CL.
     include_distance : include beta_d ln(d_ij).
+    correlated : give the random coefficients a full covariance matrix.
+        Requires at least two random coefficients.
     """
 
     landuse: tuple[str, ...] = ()
@@ -110,6 +112,7 @@ class BIACDCSpec:
     interactions: tuple[tuple[str, str], ...] = ()
     random: Mapping[str, str] = field(default_factory=dict)
     include_distance: bool = True
+    correlated: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "landuse", tuple(self.landuse))
@@ -137,7 +140,9 @@ class BIACDCSpec:
 
     @property
     def n_params(self) -> int:
-        return len(self.coef_names) + len(self.random)
+        r = len(self.random)
+        chol = r * (r - 1) // 2 if self.correlated else 0
+        return len(self.coef_names) + r + chol
 
     @property
     def model_name(self) -> str:
@@ -151,6 +156,7 @@ class BIACDCSpec:
             tuple(sorted(self.acdc)),
             tuple(sorted(self.interactions)),
             tuple(sorted(self.random.items())),
+            self.correlated,
         )
 
     # -- constraints -----------------------------------------------------
@@ -171,6 +177,13 @@ class BIACDCSpec:
         bad = {d for d in self.random.values() if d not in RANDOM_DISTRIBUTIONS}
         if bad:
             raise ValueError(f"unsupported distributions: {sorted(bad)}")
+        if not isinstance(self.correlated, bool):
+            raise ValueError("correlated must be boolean")
+        if self.correlated and len(self.random) < 2:
+            raise ValueError(
+                "correlated coefficients require at least two random "
+                "coefficients"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -619,7 +632,8 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
     ``correlated`` is true]. Lognormal coefficients use mean/sd of the
     underlying normal on the log scale; folded-normal coefficients use the
     latent normal mean/sd and take the absolute value. With ``correlated=True``
-    the random coefficients share a full covariance matrix, reported as the
+    (or ``spec.correlated=True`` when ``correlated`` is not given) the random
+    coefficients share a full covariance matrix, reported as the
     Cholesky factor L with covariance L L'. Panel integration shares one draw
     across all cases of a panel when ``fit`` or :func:`fitted_loglik` gets
     panel ids. Robust standard errors cluster by panel for panel-integrated
@@ -627,11 +641,17 @@ class BIACDCMixedLogit(BIACDCConditionalLogit):
     """
 
     def __init__(self, spec: BIACDCSpec, n_draws: int = 200,
-                 seed: int = 12345, correlated: bool = False):
+                 seed: int = 12345, correlated: bool | None = None):
         if not spec.random:
             raise ValueError("BIACDCMixedLogit requires random coefficients")
+        if correlated is None:
+            correlated = spec.correlated
         if not isinstance(correlated, bool):
             raise ValueError("correlated must be boolean")
+        if spec.correlated and not correlated:
+            raise ValueError(
+                "spec requests correlated coefficients; pass correlated=True"
+            )
         if correlated and len(spec.random) < 2:
             raise ValueError(
                 "correlated coefficients require at least two random "
@@ -1432,6 +1452,29 @@ class BIACDCSearchSpace:
     max_interactions: int = 3
     max_params: int = 20
     random_candidates: tuple[str, ...] = ()
+    random_distributions: tuple[str, ...] = ("n", "ln", "nln", "tn")
+    max_random: int = 2
+    include_correlated: bool = True
+
+    def __post_init__(self) -> None:
+        distributions = tuple(self.random_distributions)
+        if not distributions:
+            raise ValueError("random_distributions must not be empty")
+        bad = set(distributions) - RANDOM_DISTRIBUTIONS
+        if bad:
+            raise ValueError(f"unsupported distributions: {sorted(bad)}")
+        if (
+            isinstance(self.max_random, bool)
+            or not isinstance(self.max_random, int)
+            or self.max_random < 1
+        ):
+            raise ValueError("max_random must be a positive integer")
+        if not isinstance(self.include_correlated, bool):
+            raise ValueError("include_correlated must be boolean")
+        object.__setattr__(
+            self, "random_candidates", tuple(self.random_candidates),
+        )
+        object.__setattr__(self, "random_distributions", distributions)
 
     def candidate_interactions(self, spec: BIACDCSpec) -> list[tuple[str, str]]:
         return [(z, t) for z in self.individual for t in spec.main_effects]
@@ -1446,17 +1489,33 @@ class BIACDCSearchSpace:
                         pool = self.candidate_interactions(base)
                         for ni in range(self.min_interactions, self.max_interactions + 1):
                             for inter in combinations(pool, ni):
-                                for rnd in self._random_options(base, include_mixed):
-                                    spec = BIACDCSpec(landuse=lu, acdc=ac,
-                                                      interactions=inter, random=rnd)
+                                for rnd, correlated in self._random_options(
+                                    base, include_mixed,
+                                ):
+                                    spec = BIACDCSpec(
+                                        landuse=lu, acdc=ac,
+                                        interactions=inter, random=rnd,
+                                        correlated=correlated,
+                                    )
                                     if spec.n_params > self.max_params or spec.key() in seen:
                                         continue
                                     seen.add(spec.key())
                                     yield spec
 
     def _random_options(self, base, include_mixed):
-        yield {}
-        if include_mixed:
-            for c in self.random_candidates:
-                if c in base.main_effects:
-                    yield {c: "n"}
+        yield {}, False
+        if not include_mixed:
+            return
+        eligible = [
+            name for name in dict.fromkeys(self.random_candidates)
+            if name in base.main_effects
+        ]
+        for size in range(1, min(self.max_random, len(eligible)) + 1):
+            for names in combinations(eligible, size):
+                for distributions in product(
+                    self.random_distributions, repeat=size,
+                ):
+                    random = dict(zip(names, distributions))
+                    yield random, False
+                    if self.include_correlated and size >= 2:
+                        yield random, True

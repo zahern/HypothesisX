@@ -373,6 +373,7 @@ class ExperimentConfig:
             interactions=self.interactions,
             random=self.random_coefficients,
             include_distance=self.include_distance,
+            correlated=self.correlated_random_coefficients,
         )
 
     @classmethod

@@ -1070,7 +1070,10 @@ def _bi_acdc_spec_distance(left: BIACDCSpec, right: BIACDCSpec) -> int:
     """Return how many coefficient and random terms differ between specs."""
     terms = set(left.coef_names) ^ set(right.coef_names)
     random_terms = set(left.random.items()) ^ set(right.random.items())
-    return len(terms) + len(random_terms)
+    return (
+        len(terms) + len(random_terms)
+        + int(left.correlated != right.correlated)
+    )
 
 
 def _candidate_warm_start(outcomes, candidate, candidate_spec):
