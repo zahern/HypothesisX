@@ -169,6 +169,102 @@ def test_search_space_constraints_and_dedup():
         assert s.n_params <= 8
 
 
+def test_search_space_proposes_distributions_and_correlated_candidates():
+    space = BIACDCSearchSpace(
+        landuse=("retail",), acdc=(), individual=(),
+        min_interactions=0, max_interactions=0,
+        random_candidates=("ln_dist", "retail"),
+    )
+    specs = list(space.iter_specs(include_mixed=True))
+    assert any(not spec.random for spec in specs)
+    mixed = [spec for spec in specs if spec.random]
+    single = {
+        (name, dist)
+        for spec in mixed
+        if len(spec.random) == 1
+        for name, dist in spec.random.items()
+    }
+    assert single == {
+        (name, dist)
+        for name in ("ln_dist", "retail")
+        for dist in ("n", "ln", "nln", "tn")
+    }
+    pair_distributions = {
+        tuple(sorted(spec.random.items()))
+        for spec in mixed
+        if len(spec.random) == 2 and not spec.correlated
+    }
+    assert len(pair_distributions) == 16
+    correlated = [spec for spec in mixed if spec.correlated]
+    assert correlated
+    assert {
+        tuple(sorted(spec.random.items())) for spec in correlated
+    } == pair_distributions
+    for spec in correlated:
+        assert len(spec.random) == 2
+        assert spec.n_params == len(spec.coef_names) + 3
+    assert all(
+        not spec.correlated for spec in mixed if len(spec.random) < 2
+    )
+    keys = [spec.key() for spec in specs]
+    assert len(set(keys)) == len(keys)
+
+
+def test_search_space_can_disable_correlated_and_limit_random_terms():
+    space = BIACDCSearchSpace(
+        landuse=("retail",), acdc=(), individual=(),
+        min_interactions=0, max_interactions=0,
+        random_candidates=("ln_dist", "retail"),
+        random_distributions=("n", "ln"), max_random=1,
+    )
+    mixed = [
+        spec for spec in space.iter_specs(include_mixed=True) if spec.random
+    ]
+    assert mixed and all(
+        len(spec.random) == 1 and not spec.correlated for spec in mixed
+    )
+    assert {d for spec in mixed for d in spec.random.values()} == {"n", "ln"}
+
+
+def test_search_space_rejects_invalid_random_settings():
+    base = dict(landuse=("retail",), acdc=(), individual=())
+    with pytest.raises(ValueError, match="unsupported distributions"):
+        BIACDCSearchSpace(**base, random_distributions=("n", "bad"))
+    with pytest.raises(ValueError, match="must not be empty"):
+        BIACDCSearchSpace(**base, random_distributions=())
+    with pytest.raises(ValueError, match="max_random"):
+        BIACDCSearchSpace(**base, max_random=0)
+    with pytest.raises(ValueError, match="at least two random"):
+        BIACDCSpec(
+            landuse=("retail",), random={"ln_dist": "n"}, correlated=True,
+        )
+
+
+def test_mxl_uses_correlated_from_spec():
+    spec = BIACDCSpec(
+        landuse=("retail",), acdc=(),
+        random={"ln_dist": "n", "retail": "n"}, correlated=True,
+    )
+    model = BIACDCMixedLogit(spec, n_draws=10)
+    assert model.correlated is True
+    assert model.chol_pairs == ((1, 0),)
+    assert model.n_params == spec.n_params
+    with pytest.raises(ValueError, match="correlated"):
+        BIACDCMixedLogit(spec, n_draws=10, correlated=False)
+
+
+def test_config_spec_carries_correlated_flag():
+    config = ExperimentConfig(
+        name="mxl_corr", model_family="bi_acdc_mxl",
+        landuse_variables=("retail", "recreation"),
+        random_coefficients={"ln_dist": "n", "retail": "nln"},
+        correlated_random_coefficients=True,
+    )
+    spec = config.bi_acdc_spec()
+    assert spec.correlated is True
+    assert spec.n_params == len(spec.coef_names) + 3
+
+
 def _bi_acdc_frame(n_groups=36, cases_per_group=2, seed=17):
     rng = np.random.default_rng(seed)
     site_ids = np.array([10, 20, 30, 40, 50])
@@ -1108,6 +1204,63 @@ def test_mxl_synthetic_sd_recovery_for_random_distributions(
     assert entry["at_large"] is False
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    ("distribution", "mu", "sigma"),
+    [
+        ("n", 1.0, 0.6),
+        ("ln", 0.0, 0.45),
+        ("nln", 0.0, 0.45),
+        ("tn", 1.5, 0.6),
+    ],
+)
+def test_mxl_multi_seed_sd_recovery(distribution, mu, sigma):
+    for seed in (5, 19, 43):
+        rng = np.random.default_rng(seed)
+        n_panels, cases_per_panel, alternatives = 600, 3, 4
+        n_cases = n_panels * cases_per_panel
+        data = {
+            "distance": rng.uniform(0.3, 5.0, (n_cases, alternatives)),
+            "retail": rng.uniform(-2.0, 2.0, (n_cases, alternatives)),
+        }
+        spec = BIACDCSpec(
+            landuse=("retail",), random={"retail": distribution},
+        )
+        design = build_design(data, spec)
+        latent = mu + sigma * rng.standard_normal(n_panels)
+        if distribution == "ln":
+            coefficient = np.exp(latent)
+        elif distribution == "nln":
+            coefficient = -np.exp(latent)
+        elif distribution == "tn":
+            coefficient = np.abs(latent)
+        else:
+            coefficient = latent
+        retail = spec.coef_names.index("retail")
+        distance = spec.coef_names.index("ln_dist")
+        utility = (
+            design[:, :, retail] * np.repeat(
+                coefficient, cases_per_panel,
+            )[:, None]
+            + design[:, :, distance] * -1.0
+            + rng.gumbel(size=(n_cases, alternatives))
+        )
+        y = utility.argmax(axis=1)
+        panels = np.repeat(np.arange(n_panels), cases_per_panel)
+        model = BIACDCMixedLogit(spec, n_draws=100, seed=11 + seed)
+        model.fit(
+            data, y, panels=panels, method="l-bfgs-b",
+            options={"maxiter": 500, "ftol": 1e-12, "gtol": 1e-3},
+        )
+        label = f"{distribution} seed {seed}"
+        assert model.result_["success"] is True, label
+        recovered = model.result_["coef"]["sd_retail"]
+        assert recovered == pytest.approx(sigma, abs=0.2), label
+        diagnostics = model.result_["variance_boundaries"]
+        assert diagnostics is not None, label
+        assert diagnostics["at_boundary"] is False, label
+
+
 def test_mxl_folded_normal_negative_start_recovers_positive_mean():
     rng = np.random.default_rng(7)
     n_panels, cases_per_panel, alternatives = 600, 3, 4
@@ -1752,6 +1905,15 @@ def test_mxl_boundary_lr_does_not_reject_true_zero_sd():
         options={"maxiter": 300, "gtol": 1e-4},
     )
     assert model.converged
+    diagnostics = model.result_["variance_boundaries"]
+    assert diagnostics is not None
+    assert diagnostics["at_boundary"] is True
+    flagged = diagnostics["coefficients"]["retail"]
+    assert flagged["at_zero"] is True
+    assert flagged["at_large"] is False
+    assert flagged["at_boundary"] is True
+    assert flagged["utility_sd"] <= diagnostics["zero_tolerance"]
+    assert model.variance_diagnostics()["at_boundary"] is True
     result = model.boundary_lr_tests()
     assert result["test"] == "boundary_likelihood_ratio"
     entry = result["coefficients"]["retail"]
