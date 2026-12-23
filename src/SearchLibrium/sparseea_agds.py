@@ -132,6 +132,13 @@ def reclaim_memory(force=False, clear_jax=False):
             jax.clear_caches()
         except Exception:
             pass
+    if force or CLEAR_JAX:
+        # Bounded, so the periodic in-loop clear leaves it alone.
+        try:
+            from .larch_cache import clear
+            clear()
+        except Exception:
+            pass
     _malloc_trim()
 
 

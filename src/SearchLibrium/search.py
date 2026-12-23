@@ -1017,8 +1017,13 @@ class Parameters:
             #elif self.lambdas_mapping is None:
              #   raise ValueError('lambdas mapping must be intialized')
 
+        elif "larch_nested" in self.models_avail:
+            # Larch estimates the nest parameters, so only the nests are needed.
+            self.nests = nests
+            self.lambdas = lambdas
+            self.lambdas_mapping = lambdas_mapping
         else:
-            # If nested_logit is not in models, set nests and lambdas to None
+            # Without a nested model, set nests and lambdas to None
             self.nests = None
             self.lambdas = None
             self.lambdas_mapping = None
@@ -2698,8 +2703,10 @@ class Search():
                 selected_randvars[variable_name] = self.random_choice(available_distributions)
 
         for variable_name in self.param.ps_corvars:
-            if variable_name in pool and variable_name not in selected_randvars and available_distributions:
-                selected_randvars[variable_name] = self.random_choice(available_distributions)
+            # Prespecified correlation needs Normal mixing unless the user
+            # prespecified the distribution as well.
+            if variable_name in pool and variable_name not in self.param.ps_randvars:
+                selected_randvars[variable_name] = 'n'
 
         return self.normalize_randvars(asvars, selected_randvars, isvars)
     # }
@@ -2709,6 +2716,11 @@ class Search():
     ''' random parameters. Randomly select variables for correlated'''
     ''' random parameters and include prespecified ones            '''
     ''' ---------------------------------------------------------- '''
+    def _can_correlate(self, var, randvars):
+        """Correlated coefficients must be Normal (prespecified ones are kept)."""
+        return var in randvars and (
+            randvars[var] == 'n' or var in self.param.ps_corvars)
+
     def select_corvars(self, randvars, bcvars):
     # {
         corvars = []
@@ -2719,7 +2731,7 @@ class Search():
             corvar_select_pos = [i for i, x in enumerate(ind_availcorvar) if x == 1]
             corvars = [var for var in self.param.avail_corvars if self.param.avail_corvars.index(var) in corvar_select_pos]
             corvars.extend(self.param.ps_corvars)
-            corvars = [var for var in corvars if var in randvars.keys() and var not in bcvars]
+            corvars = [var for var in corvars if self._can_correlate(var, randvars) and var not in bcvars]
             if len(corvars) < 2:
                 cor, corvars = False, []
         # }
@@ -4553,7 +4565,9 @@ class Search():
         # Update corvars:
         if cor:
         # {
-            new_corvars = [var for var in solution['randvars'] if var not in solution['bcvars']]
+            new_corvars = [var for var in solution['randvars']
+                           if self._can_correlate(var, solution['randvars'])
+                           and var not in solution['bcvars']]
             solution['corvars'] = sorted(set(solution['corvars']).union(new_corvars))
             # }
 
@@ -6184,6 +6198,7 @@ class Search():
                     nests=nests if nests is not None else getattr(self.param, 'nests', None),
                     corvars=list(corvars or []),
                     compute_engine=_opts.get('compute_engine'),
+                    reuse=_opts.get('reuse', True),
                     reg_alpha=_opts.get('reg_alpha', 0.0),
                     l1_ratio=_opts.get('l1_ratio', 0.0),
                     draw_method=draw_method if draw_method is not None else _opts.get('draw_method', 'larch'),

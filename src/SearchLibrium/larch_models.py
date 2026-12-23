@@ -37,6 +37,7 @@ informative ``ImportError`` only when actually used.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import re
@@ -56,6 +57,15 @@ try:
     from ._choice_model import DiscreteChoiceModel
 except ImportError:  # pragma: no cover - running as a top-level module
     from _choice_model import DiscreteChoiceModel
+
+try:
+    from .larch_cache import (
+        reusing_model, shared_draws,
+        simulated_probability as _simulated_probability)
+except ImportError:  # pragma: no cover - flat-module import
+    from larch_cache import (
+        reusing_model, shared_draws,
+        simulated_probability as _simulated_probability)
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +161,13 @@ def _distribution_mixture(lx, target, scale, dist, sign=1.0):
         def param_names(self):
             return {self.target_: 0.0, self.scale_: 0.1}
 
+        # For larch_cache: what shapes the compiled code, and which attributes
+        # are parameter positions.
+        slot_names = ("itarget", "iscale")
+
+        def structure(self):
+            return (self.dist_, self.sign_)
+
         def prep(self, bucket):
             self.itarget = bucket.get_param_loc(self.target_)
             self.iscale = bucket.get_param_loc(self.scale_)
@@ -223,6 +240,11 @@ def _correlated_normal_mixture(lx, mean_names, chol_labels, draw_index):
                            for name in chol_names})
             return values
 
+        slot_names = ("mean_locs", "chol_locs")
+
+        def structure(self):
+            return ("chol", k, self.draw_index, tuple(self.draw_cols))
+
         def prep(self, bucket):
             self.mean_locs = [bucket.get_param_loc(n) for n in mean_names]
             self.chol_locs = [bucket.get_param_loc(n) for n in chol_names]
@@ -256,6 +278,7 @@ def _correlated_normal_mixture(lx, mean_names, chol_labels, draw_index):
     return CorrelatedNormal()
 
 
+@functools.lru_cache(maxsize=None)
 def _correlated_model_class(lx):
     """Return a Larch model class that supports full-vector mixture draws.
 
@@ -282,13 +305,30 @@ def _correlated_model_class(lx):
 
 
 def _configure_larch_draws(model, mixture_count, n_draws, seed,
-                           draw_method, common_draws, n_panels):
+                           draw_method, common_draws, n_panels, reuse=True):
     """Configure reproducible Larch draws, including SearchLibrium sequences."""
     method = str(draw_method or "larch").lower()
     model.n_draws = int(n_draws)
     model.seed = int(seed)
     model.common_draws = bool(common_draws)
-    if mixture_count <= 0 or method in {"larch", "random", "numpy"}:
+    if mixture_count <= 0:
+        return
+    # Larch drops ``_draws`` whenever it rebuilds itself, so let the pending
+    # rebuild happen before the draws are attached.
+    model.unmangle()
+    key = (method, int(n_draws), int(mixture_count), int(seed),
+           None if common_draws else int(n_panels))
+    if method in {"larch", "random", "numpy"}:
+        if reuse:
+            # The draws Larch would generate itself (Model.make_random_draws).
+            def generate():
+                if common_draws:
+                    return model._make_random_draws_numpy(
+                        int(n_draws), int(mixture_count), int(seed))[0]
+                return model._make_random_draws_numpy_2(
+                    int(n_draws), int(mixture_count), int(n_panels),
+                    int(seed))[0]
+            model._draws = shared_draws(key, generate)
         return
     if method not in {"halton", "sobol"}:
         raise ValueError(
@@ -297,17 +337,18 @@ def _configure_larch_draws(model, mixture_count, n_draws, seed,
         from .Halton import Halton
     except ImportError:  # pragma: no cover
         from Halton import Halton
-    generator = Halton(
-        use_sobol=(method == "sobol"),
-        seed=int(seed),
-    )
-    sample_size = 1 if common_draws else int(n_panels)
-    raw = generator.generate_draws(
-        sample_size, int(n_draws), int(mixture_count))
-    # SearchLibrium stores (person, variable, draw); Larch expects
-    # (draw, mixture) for common draws or (person, draw, mixture) otherwise.
-    model._draws = np.asarray(raw.transpose(0, 2, 1)[
-        0 if common_draws else slice(None)], dtype=float)
+
+    def generate():
+        generator = Halton(use_sobol=(method == "sobol"), seed=int(seed))
+        sample_size = 1 if common_draws else int(n_panels)
+        raw = generator.generate_draws(
+            sample_size, int(n_draws), int(mixture_count))
+        # SearchLibrium stores (person, variable, draw); Larch expects
+        # (draw, mixture) for common draws or (person, draw, mixture) otherwise.
+        return np.asarray(raw.transpose(0, 2, 1)[
+            0 if common_draws else slice(None)], dtype=float)
+
+    model._draws = shared_draws(key, generate) if reuse else generate()
 
 
 def _require_larch():
@@ -336,7 +377,7 @@ def _set_choice_columns(model):
             continue
     else:
         raise AttributeError("Larch model has no supported choice-column API")
-    if _AVAIL_COL in getattr(model.datatree, "data_vars", {}):
+    if _AVAIL_COL in model.datatree.root_dataset:
         try:
             model.availability_ca_var = _AVAIL_COL
         except (AttributeError, TypeError):
@@ -354,7 +395,7 @@ class _LarchBase(DiscreteChoiceModel):
               l1_ratio=0.0, verbose=False, draw_method="larch",
               draw_seed=0, common_draws=True, structural_equations=None,
               corvars=None, panels=None,
-              float_dtype=np.float64,
+              float_dtype=np.float64, reuse=True,
               **kwargs):
         # {
         _require_larch()
@@ -419,6 +460,7 @@ class _LarchBase(DiscreteChoiceModel):
         self.n_draws = int(n_draws)
         self.nests = dict(nests or {})
         self.compute_engine = compute_engine
+        self.reuse = bool(reuse)
         self.reg_alpha = float(reg_alpha)
         self.l1_ratio = float(l1_ratio)
         self.draw_method = str(draw_method)
@@ -514,17 +556,22 @@ class _LarchBase(DiscreteChoiceModel):
         except Exception:
             return "numba"
 
+    def _model_class(self, base):
+        """``base``, sharing compiled functions between fits unless disabled."""
+        return reusing_model(base) if self.reuse else base
+
     def _new_model(self, ds, lx, graph=None):
         from . import larch_compat
         larch_compat.apply_larch_patches()
         kw = {}
         if graph is not None:
             kw["graph"] = graph
+        cls = self._model_class(lx.Model)
         try:
-            return lx.Model(ds, compute_engine=self._engine(),
-                            float_dtype=self.float_dtype, **kw)
+            return cls(ds, compute_engine=self._engine(),
+                       float_dtype=self.float_dtype, **kw)
         except Exception:
-            return lx.Model(ds, **kw)
+            return cls(ds, **kw)
 
     def _display_name(self, name):
         """Map a sanitised Larch parameter name back to the genome name."""
@@ -825,7 +872,8 @@ class LarchNestedLogit(_LarchBase):
     """
 
     def _build_tree(self, lx):
-        g = lx.NestingTree()
+        # Alternatives are coded from 0, which is also Larch's default root.
+        g = lx.NestingTree(root_id=-1)
         alt_names = {}
         for alt in self.alt_codes:
             try:
@@ -844,7 +892,7 @@ class LarchNestedLogit(_LarchBase):
             except (TypeError, ValueError):
                 kids = []
             kids = [c for c in kids if c in alt_names]
-            if not kids:
+            if len(kids) < 2:  # the parameter of a one-member nest is not identified
                 continue
             try:
                 g.new_node(name=str(nest), children=kids, parameter=f"Mu_{nest}")
@@ -858,7 +906,10 @@ class LarchNestedLogit(_LarchBase):
         try:
             lx, P, LX = _require_larch()
             ds, frame = self._idca_dataset(lx)
-            m = self._new_model(ds, lx, graph=self._build_tree(lx))
+            m = self._new_model(ds, lx)
+            # Set afterwards: with an alternative coded 0, Larch's constructor
+            # replaces a ``graph`` argument by a flat tree.
+            m.graph = self._build_tree(lx)
             _set_choice_columns(m)
             self._set_case_weights(m, frame)
             cols = list(self.larch_varnames)
@@ -1040,7 +1091,8 @@ class LarchMixedLogit(_LarchBase):
             terms = self._random_terms()
             block = self._correlated_block(terms)
             ds, frame = self._idca_dataset(lx)
-            model_class = _correlated_model_class(lx) if block else lx.Model
+            model_class = self._model_class(
+                _correlated_model_class(lx) if block else lx.Model)
             m = model_class(ds, compute_engine="jax",
                             float_dtype=self.float_dtype)
             if terms and m.compute_engine != "jax":
@@ -1108,13 +1160,11 @@ class LarchMixedLogit(_LarchBase):
             self.n_panels = n_panels
             _configure_larch_draws(
                 m, len(mixtures), self.n_draws, self.draw_seed,
-                self.draw_method, self.common_draws, n_panels)
+                self.draw_method, self.common_draws, n_panels, self.reuse)
             if mixtures and self.draw_method.lower() in {"halton", "sobol"}:
                 injected = m._draws
                 drawn = m.make_random_draws("jax")
-                if injected is not None and (
-                        drawn is None
-                        or np.shape(drawn) != np.shape(injected)):
+                if drawn is not injected:
                     raise RuntimeError(
                         f"Larch rejected {self.draw_method} draws of shape "
                         f"{np.shape(injected)} (expected "
@@ -1171,33 +1221,14 @@ class LarchMixedLogit(_LarchBase):
         them.  Returns ``(n_cases, n_alts)`` in Larch's (panel-sorted) case
         order; padding rows of unbalanced panels are dropped.
         """
-        import jax
-        import jax.numpy as jnp
-        from larch.model.jaxmodel import _as_jnp_array, _get_jnp_array
-
         m = m if m is not None else self._larch_model
-        m.check_random_draws()
-        params = jnp.asarray(m.pvals)
-        rand = m.jax_random_params(params)
-        bundle = {"ca": _get_jnp_array(m.dataset, "ca"),
-                  "co": _get_jnp_array(m.dataset, "co"),
-                  "av": _as_jnp_array(m._data_arrays.av)}
-
-        def one_case(rp, db):
-            pr = jax.vmap(m._jax_probability, in_axes=(0, None))(rp, db)
-            return pr.mean(axis=0)
-
         J = len(self.alt_codes)
-        if m.groupid is not None:
-            f = jax.vmap(jax.vmap(one_case, in_axes=(None, 0)),
-                         in_axes=(0, 0))
-            probs = np.asarray(f(rand, bundle), dtype=float)
-            probs = probs.reshape(-1, probs.shape[-1])[:, :J]
-            ch = np.asarray(m._data_arrays.ch, dtype=float)
-            real = ch.reshape(-1, ch.shape[-1])[:, :J].sum(axis=1) > 0
-            return probs[real]
-        f = jax.vmap(one_case, in_axes=(0, 0))
-        return np.asarray(f(rand, bundle), dtype=float)[:, :J]
+        probs = np.asarray(_simulated_probability(m), dtype=float)
+        probs = probs.reshape(-1, probs.shape[-1])[:, :J]
+        if m.groupid is None:
+            return probs
+        ch = np.asarray(m._data_arrays.ch, dtype=float)
+        return probs[ch.reshape(-1, ch.shape[-1])[:, :J].sum(axis=1) > 0]
 
     def _mixed_pred_prob(self, m):
         try:

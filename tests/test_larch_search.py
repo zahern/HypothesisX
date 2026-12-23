@@ -141,6 +141,22 @@ def test_unsupported_mixed_specs_fail_clearly(data, kw, reason):
     assert not model.converged and model.loglik == -np.inf
 
 
+def test_generated_correlated_coefficients_are_normal(data):
+    """Larch rejects non-Normal correlated coefficients, so a candidate that
+    asks for them wastes a fit."""
+    s = _search(data, models=["larch_mnl", "larch_mixed"], random_state=0,
+                allow_random=True, allow_corvars=True, distr=["n", "u"])
+    correlated = 0
+    for _ in range(200):
+        sol = s.generate_solution()
+        for candidate in (copy.deepcopy(sol), s.perturb_add_corfeature(sol)):
+            correlated += bool(candidate["corvars"])
+            assert len(candidate["corvars"]) != 1
+            assert all(candidate["randvars"][v] == "n"
+                       for v in candidate["corvars"]), candidate["randvars"]
+    assert correlated
+
+
 def test_agds_searches_larch_models_end_to_end(data, monkeypatch, tmp_path):
     from SearchLibrium.call_meta import call_agds
     monkeypatch.chdir(tmp_path)
@@ -154,10 +170,9 @@ def test_agds_searches_larch_models_end_to_end(data, monkeypatch, tmp_path):
         return model
 
     monkeypatch.setattr(Search, "fit_larch", spy)
-    np.random.seed(0)
     df = data[data["pid"] < 60]
     param = _search(df, models=["larch_mnl", "larch_mixed"], n_draws=20,
-                    allow_random=True, allow_corvars=True,
+                    random_state=0, allow_random=True, allow_corvars=True,
                     distr=["n", "ln", "nln", "tn", "u", "t", "f"]).param
     best = call_agds(param, ctrl=(3, 1, 0.9, 0.5))
 
@@ -173,3 +188,48 @@ def test_agds_searches_larch_models_end_to_end(data, monkeypatch, tmp_path):
             assert all(randvars.get(v) == "n" for v in corvars)
             assert any(str(n).startswith(("sd.", "chol."))
                        for n in model.coeff_names)
+
+
+@pytest.mark.parametrize("kind", ["numba", "jax", "nested", "mixed", "latent"])
+def test_unavailable_alternatives_are_excluded(data, kind):
+    """Availability used to be ignored without any warning."""
+    from SearchLibrium.larch_models import (
+        LarchLatentClass, LarchMNL, LarchNestedLogit)
+    cols = ["x", "time"]
+    avail = np.ones(len(data))
+    avail[((data["alt"] == 2) & (data["ch"] == 0)
+           & (data["cid"] % 2 == 0)).to_numpy()] = 0
+    cls, kw = {
+        "numba": (LarchMNL, {"compute_engine": "numba"}),
+        "jax": (LarchMNL, {"compute_engine": "jax"}),
+        "nested": (LarchNestedLogit, {"nests": {"a": [0], "b": [1, 2]}}),
+        "mixed": (LarchMixedLogit, {"randvars": {"time": "n"}, "n_draws": 20}),
+        "latent": (LarchLatentClass, {"num_classes": 2,
+                                      "class_params_spec": [cols, cols]}),
+    }[kind]
+
+    def fit(availability):
+        m = cls().setup(X=data[cols].to_numpy(), y=data["ch"], varnames=cols,
+                        alts=data["alt"], ids=data["cid"], fit_intercept=False,
+                        avail=availability, ftol=1e-9, **kw)
+        m.fit()
+        return m
+
+    masked, full = fit(avail), fit(None)
+    assert masked.converged
+    assert masked.loglik > full.loglik + 10
+    if kind in {"numba", "jax"}:
+        v = data[cols].to_numpy() @ np.array(
+            [_coef(masked)[c] for c in cols])
+        expv = (np.exp(v) * avail).reshape(-1, 3)
+        chosen = data["ch"].to_numpy().reshape(-1, 3).astype(bool)
+        by_hand = np.log(expv[chosen] / expv.sum(axis=1)).sum()
+        assert masked.loglik == pytest.approx(by_hand, abs=1e-6)
+
+
+def test_search_fits_nested_candidates_with_their_nests(data):
+    s = _search(data, models=["larch_nested"], nests={"a": [0], "b": [1, 2]})
+    result = s.evaluate_larch_nested(_sol(model_n="larch_nested"))
+    model = result[-1]["model"]
+    assert model.converged and np.isfinite(result[1])
+    assert "Mu_b" in _coef(model)

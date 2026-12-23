@@ -80,6 +80,14 @@ Larch model families available to the search (`models=[...]`):
 | `larch_mixed` | JAX only | Distributions `n`, `ln`, `nln`, `tn`, `u`, `t`; correlated Normal blocks; panels from `ind_id`; random individual-specific variables. Larch's Numba engine ignores mixtures, so it is never used here. `n`, `u`, `t` and `nln` are checked against the native mixed logit. |
 | `larch_latent_class` | JAX | Fixed coefficients within each class. |
 
+- Compiled likelihoods and seeded draws are shared between Larch candidates
+  (`SearchLibrium.larch_cache`). A candidate with the same number of coefficients,
+  mixing distributions and data size as an earlier one skips JAX compilation. Only
+  executables and read-only draws are shared, never a model or its data. Nested
+  and latent-class models are not shared. `larch_cache.info()` reports hits,
+  `larch_cache.clear()` empties it, `larch_opts={"reuse": False}` turns it off.
+- A Larch nest needs at least two alternatives; a one-member nest gets no nest
+  parameter, because it is not identified.
 - Larch `tn` truncates at zero on the side of the coefficient's sign; the native
   mixed logit always uses `max(b, 0)`, so the two differ for negative coefficients.
 - Panel `larch_mixed` ignores case weights and warns. Unknown distributions and
