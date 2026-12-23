@@ -520,10 +520,34 @@ combination has been exercised. The limits below bound what a status means.
 - **`spatial.acdc` (ACDC2 variables).** The package builds the AC/AS columns
   (`expanded_acdc2`, `select_acdc2_attributes`, `map_acdc2_to_alternatives`)
   and reports identification from the utility differences
-  (`identified_design_diagnostics`), but no model has a `setup_with_acdc2`
-  method: the only end-to-end path is the test adapter in
-  `tests/p0_adapters.py`, which the recovery test in
-  `tests/test_acdc2_recovery.py` uses. Issue #11 tracks the gap.
+  (`identified_design_diagnostics`). The destination-choice models that use
+  them are `BIACDCConditionalLogit` and `BIACDCMixedLogit`:
+  `V_ij = b_d ln(d) + b_g L_g + theta_g AC_g + phi_g AS_g`, plus traveller
+  characteristics interacted with any of those terms. Search the form with
+  `Experiment.search_space`:
+
+  ```python
+  space = BIACDCSearchSpace(
+      landuse=("retail", "recreation", "education"),   # L_g
+      acdc=("retail", "recreation", "education"),      # AC_g, AS_g
+      individual=("income", "age"),                    # traveller variables
+      max_interactions=5,
+      # optional: require behavioural terms in each block
+      min_block_interactions={"distance": 1, "landuse": 1, "acdc": 1},
+  )
+  result = Experiment(config, trips, site_attributes=sites,
+                      site_distances=distances).search_space(space)
+  result.best.config.bi_acdc_spec()
+  ```
+
+  Pass `include_mixed=True` to add random coefficients. It is a local search,
+  so it does not guarantee the global best. Limits: land use enters linearly
+  (add a transformed column such as `log_retail` as another land use to test a
+  curved effect); there are no destination constants, which would absorb the
+  land-use effects; `distance_power` and `substitute_threshold` are fixed by
+  the configuration. `AC_g` is zero everywhere when every site has land use
+  `g`, unless `substitute_threshold` is raised. AC/AS usually vary little
+  within a choice set, so they need large samples to detect.
 - **`MDCEVModel`.** `fit` is a moment-based heuristic and `fit_mle` a quasi-MLE
   refinement; neither is covered by the cross-model validation suite.
 - **`BETA` choice models** (`NestedLogit`, `MultiLayerNestedLogit`,
