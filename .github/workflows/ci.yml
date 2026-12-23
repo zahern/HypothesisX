@@ -93,4 +93,4 @@ jobs:
       # The pinned environment must exercise every Larch test: a skip here
       # means the installed Larch cannot run, so a green job would hide it.
       - name: Run the Larch tests (a skip counts as a failure)
-        run: python -m pytest tests/test_larch_compat.py tests/test_larch_genomes.py tests/test_larch_integration.py -q -p tests.no_skips_plugin
+        run: python -m pytest tests/test_larch_compat.py tests/test_larch_genomes.py tests/test_larch_integration.py tests/test_larch_search.py tests/test_larch_cache.py tests/test_larch_recovery.py -q -p tests.no_skips_plugin

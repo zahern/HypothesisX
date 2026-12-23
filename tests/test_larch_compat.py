@@ -220,6 +220,7 @@ def _patch_sites():
             NumbaModel._rebuild_work_arrays,
         ),
         "latent_class_membership_wiring": (lx.LatentClass.__init__,),
+        "numba_d_logloss_all_cases": (NumbaModel.d_logloss,),
         "ridge_aware_d2_loglike": (NumbaModel.d2_loglike,),
         "ridge_aware_jax_param_cov": (JaxModel.jax_param_cov,),
         "logsums_datatree_shim": (NumbaModel.logsums, JaxModel.logsums),

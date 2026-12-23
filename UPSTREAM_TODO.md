@@ -87,6 +87,12 @@ datatree=lx.DataTree(main=dataset))` with an IDCA dataset and inspect
 Dataset input takes a wiring branch. Upstream should implement DataTree
 and grouped membership wiring without losing case/group identifiers.
 
+`NumbaModel.d_logloss` defaults to `stop_case=-1`, which drops the last case
+from the gradient SLSQP/BFGS follow (the objective uses every case), so numba
+fits stop short of the maximum while reporting success. Reproduce on stock
+6.0.46 by comparing `d_logloss(x)` with `-d_loglike(x) / total_weight()`.
+Patched as `numba_d_logloss_all_cases` in `larch_compat.py`; report upstream.
+
 The remaining compatibility shims are process-wide monkey patches:
 ridge-adjusted Numba Hessian and JAX covariance, logsums signature adaptation,
 covariance/parameter-frame synchronization, and the two issue #1 guards.

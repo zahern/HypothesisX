@@ -1017,8 +1017,13 @@ class Parameters:
             #elif self.lambdas_mapping is None:
              #   raise ValueError('lambdas mapping must be intialized')
 
+        elif "larch_nested" in self.models_avail:
+            # Larch estimates the nest parameters, so only the nests are needed.
+            self.nests = nests
+            self.lambdas = lambdas
+            self.lambdas_mapping = lambdas_mapping
         else:
-            # If nested_logit is not in models, set nests and lambdas to None
+            # Without a nested model, set nests and lambdas to None
             self.nests = None
             self.lambdas = None
             self.lambdas_mapping = None
@@ -2698,8 +2703,10 @@ class Search():
                 selected_randvars[variable_name] = self.random_choice(available_distributions)
 
         for variable_name in self.param.ps_corvars:
-            if variable_name in pool and variable_name not in selected_randvars and available_distributions:
-                selected_randvars[variable_name] = self.random_choice(available_distributions)
+            # Prespecified correlation needs Normal mixing unless the user
+            # prespecified the distribution as well.
+            if variable_name in pool and variable_name not in self.param.ps_randvars:
+                selected_randvars[variable_name] = 'n'
 
         return self.normalize_randvars(asvars, selected_randvars, isvars)
     # }
@@ -2709,6 +2716,11 @@ class Search():
     ''' random parameters. Randomly select variables for correlated'''
     ''' random parameters and include prespecified ones            '''
     ''' ---------------------------------------------------------- '''
+    def _can_correlate(self, var, randvars):
+        """Correlated coefficients must be Normal (prespecified ones are kept)."""
+        return var in randvars and (
+            randvars[var] == 'n' or var in self.param.ps_corvars)
+
     def select_corvars(self, randvars, bcvars):
     # {
         corvars = []
@@ -2719,7 +2731,7 @@ class Search():
             corvar_select_pos = [i for i, x in enumerate(ind_availcorvar) if x == 1]
             corvars = [var for var in self.param.avail_corvars if self.param.avail_corvars.index(var) in corvar_select_pos]
             corvars.extend(self.param.ps_corvars)
-            corvars = [var for var in corvars if var in randvars.keys() and var not in bcvars]
+            corvars = [var for var in corvars if self._can_correlate(var, randvars) and var not in bcvars]
             if len(corvars) < 2:
                 cor, corvars = False, []
         # }
@@ -4553,7 +4565,9 @@ class Search():
         # Update corvars:
         if cor:
         # {
-            new_corvars = [var for var in solution['randvars'] if var not in solution['bcvars']]
+            new_corvars = [var for var in solution['randvars']
+                           if self._can_correlate(var, solution['randvars'])
+                           and var not in solution['bcvars']]
             solution['corvars'] = sorted(set(solution['corvars']).union(new_corvars))
             # }
 
@@ -4709,11 +4723,21 @@ class Search():
     ''' ---------------------------------------------------------- '''
     def change_distribution(self, randvar, new_distr, solution):
     # {
-        solution['randvars'][randvar] = new_distr  # Make change
+        if new_distr == 'f':
+            # 'f' (fixed) means "not random": drop it rather than carrying an
+            # 'f' entry that mixed estimators would have to guess about.
+            solution['randvars'] = {var: val for var, val in solution['randvars'].items()
+                                    if var != randvar}
+        else:
+            solution['randvars'][randvar] = new_distr  # Make change
 
-         # Corvars need to be normally distributed:
+        # Corvars need to be normally distributed (and random at all):
         if randvar in solution['corvars'] and new_distr != 'n':
             solution['corvars'] = [var for var in solution['corvars'] if var != randvar]
+
+        # Keep model_n consistent: e.g. dropping the last random parameter
+        # must move a mixed candidate to a fixed-coefficient model.
+        self.align_model_with_solution(solution)
     # }
 
     # Requirement: solution['randvars'] is not None
@@ -6072,7 +6096,8 @@ class Search():
                   base_alt, maxiter, ftol, gtol, randvars=None, nests=None,
                   n_draws=None, draw_method=None, draw_seed=None,
                   common_draws=None, corvars=None, class_params_spec=None,
-                  member_params_spec=None, num_classes=None):
+                  member_params_spec=None, num_classes=None, panels=None,
+                  tn_signs=None):
     # {
         _opts = dict(getattr(self.param, 'larch_opts', {}) or {})
         if not transvars:
@@ -6084,7 +6109,8 @@ class Search():
                 common_draws=common_draws, corvars=corvars,
                 class_params_spec=class_params_spec,
                 member_params_spec=member_params_spec,
-                num_classes=num_classes)
+                num_classes=num_classes, panels=panels,
+                tn_signs=tn_signs)
         try:
             from boxcox_functions import transform as _bc_transform
         except ImportError:
@@ -6114,7 +6140,8 @@ class Search():
                 common_draws=common_draws, corvars=corvars,
                 class_params_spec=class_params_spec,
                 member_params_spec=member_params_spec,
-                num_classes=num_classes)
+                num_classes=num_classes, panels=panels,
+                tn_signs=tn_signs)
         grid = _opts.get('boxcox_grid', (0.0, 0.5, 1.0))
         best = None
         for lam in grid:
@@ -6126,7 +6153,8 @@ class Search():
                 draw_seed=draw_seed, common_draws=common_draws,
                 corvars=corvars, class_params_spec=class_params_spec,
                 member_params_spec=member_params_spec,
-                num_classes=num_classes)
+                num_classes=num_classes, panels=panels,
+                tn_signs=tn_signs)
             model.boxcox_lambda = float(lam)
             if best is None or float(getattr(model, 'bic', np.inf)) < float(
                     getattr(best, 'bic', np.inf)):
@@ -6139,7 +6167,7 @@ class Search():
                         nests=None, n_draws=None, draw_method=None,
                         draw_seed=None, common_draws=None, corvars=None,
                         class_params_spec=None, member_params_spec=None,
-                        num_classes=None):
+                        num_classes=None, panels=None, tn_signs=None):
     # {
         _opts = dict(getattr(self.param, 'larch_opts', {}) or {})
         try:
@@ -6151,7 +6179,16 @@ class Search():
         _cls = {'LarchMNL': LarchMNL, 'LarchNestedLogit': LarchNestedLogit,
                 'LarchMixedLogit': LarchMixedLogit,
                 'LarchLatentClass': LarchLatentClass}[cls_name]
+        # Same convention as the native estimators: 'intercept' among the
+        # isvars requests alternative-specific constants.
+        isvars = list(isvars or [])
+        if 'intercept' in isvars:
+            fit_intercept = True
+            isvars = [v for v in isvars if v != 'intercept']
         model = _cls()
+        # Same significance penalty as the native estimators; otherwise native
+        # and Larch candidates are ranked on different objectives.
+        self.apply_pval_penalty(model)
         model.setup(X=X, y=y, varnames=list(varnames), alts=alts, ids=ids,
                     isvars=list(isvars or []), weights=weights, avail=avail,
                     randvars=dict(randvars or {}), base_alt=base_alt,
@@ -6161,11 +6198,15 @@ class Search():
                     nests=nests if nests is not None else getattr(self.param, 'nests', None),
                     corvars=list(corvars or []),
                     compute_engine=_opts.get('compute_engine'),
+                    reuse=_opts.get('reuse', True),
                     reg_alpha=_opts.get('reg_alpha', 0.0),
                     l1_ratio=_opts.get('l1_ratio', 0.0),
                     draw_method=draw_method if draw_method is not None else _opts.get('draw_method', 'larch'),
                     draw_seed=draw_seed if draw_seed is not None else _opts.get('draw_seed', 0),
-                    common_draws=common_draws if common_draws is not None else _opts.get('common_draws', True),
+                    # Person-specific draws by default, as in the native MixedLogit.
+                    common_draws=common_draws if common_draws is not None else _opts.get('common_draws', False),
+                    panels=panels,
+                    **({'tn_signs': tn_signs} if tn_signs else {}),
                     class_params_spec=class_params_spec,
                     member_params_spec=member_params_spec,
                     num_classes=num_classes if num_classes is not None else 2)
@@ -6420,7 +6461,8 @@ class Search():
             base_alt=self.param.base_alt, maxiter=self.param.maxiter,
             ftol=self.param.ftol, gtol=self.param.gtol, randvars=randvars,
             n_draws=draws, draw_method=draw_method, draw_seed=draw_seed,
-            common_draws=common_draws, corvars=corvars)
+            common_draws=common_draws, corvars=corvars,
+            panels=self.param.ind_id)
 
         def _values(model, attr, size):
             value = getattr(model, attr, None)
@@ -6467,16 +6509,23 @@ class Search():
             },
         }
 
-    def _larch_mae(self, cls_name, model, all_vars, is_vars, bc_vars, asc_ind, randvars=None):
+    def _larch_mae(self, cls_name, model, all_vars, is_vars, bc_vars, asc_ind, randvars=None,
+                   corvars=None):
     # {
         _df_test = self.param.df_test if self.param.df_test is not None else self.param.df
+        _test_panels = None
+        if randvars:
+            _test_panels = (self.param.test_ind_id if self.param.df_test is not None
+                            else self.param.ind_id)
         X_test, _ = self._get_orthogonalized_X(all_vars, df=_df_test)
         y_test = self.param.test_choices
         test_model = self.fit_larch(cls_name, X_test, y_test, varnames=all_vars, isvars=is_vars,
                 alts=self.param.test_alt_var, ids=self.param.test_choice_id, transvars=bc_vars,
                 fit_intercept=asc_ind, init_coeff=model.coeff_est, weights=self.param.test_weight_var,
                 avail=self.param.test_avail, base_alt=self.param.base_alt,
-                maxiter=0, ftol=self.param.ftol, gtol=self.param.gtol, randvars=randvars)
+                maxiter=0, ftol=self.param.ftol, gtol=self.param.gtol, randvars=randvars,
+                corvars=corvars, panels=_test_panels,
+                tn_signs=getattr(model, 'tn_signs', None))
         # maxiter=0 warm-start still runs finalize; reuse its predictions.
         model.mae = self.compute_mae(test_model)
         return model.mae
@@ -6572,14 +6621,15 @@ class Search():
                 avail=self.param.avail, base_alt=self.param.base_alt,
                 maxiter=self.param.maxiter, ftol=self.param.ftol, gtol=self.param.gtol,
                 randvars=rand_vars if isinstance(rand_vars, dict) else {},
-                corvars=cor_vars)
+                corvars=cor_vars, panels=self.param.ind_id)
         sol['model'] = model
         sol['coeff'] = model.coeff_est
         converged = model.converged
         aic, bic, loglik = model.aic, model.bic, model.loglik
         if self.mae_is_an_objective():
             self._larch_mae('LarchMixedLogit', model, all_vars, is_vars, bc_vars, asc_ind,
-                            randvars=rand_vars if isinstance(rand_vars, dict) else {})
+                            randvars=rand_vars if isinstance(rand_vars, dict) else {},
+                            corvars=cor_vars)
         mae = model.mae
         if getattr(self.param, 'verbose', False):
             model.summarise()
