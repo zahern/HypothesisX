@@ -1807,6 +1807,85 @@ class MixedLogit(DiscreteChoiceModel):
         return ll
 
     # ------------------------------------------------------------------
+    # Masked (compile-once) negloglik — CORRELATED random coefficients.
+    #
+    # Same idea as _jax_mxl_negloglik_masked, but the random-coefficient
+    # spread is a full lower-triangular Cholesky at a fixed padded size KR
+    # instead of a diagonal. One compiled function serves every correlated
+    # spec (and every uncorrelated one too, as the degenerate diagonal case).
+    #
+    # beta layout (padded): [ Bf: KF | Br_b: KR | chol_full: T ]
+    #   T        = KR*(KR+1)//2   (full lower triangle of a KR x KR matrix)
+    #   chol_full is stored in jnp.tril_indices(KR) order: flat position of
+    #            matrix cell (r, c<=r) is r*(r+1)//2 + c.
+    # abs_mask : length-T float mask, 1.0 at the flat positions that hold an
+    #            INDEPENDENT (uncorrelated) standard deviation, so |value| is
+    #            taken there — exactly mirroring the per-shape path, which uses
+    #            the raw Cholesky element for correlated cells and jnp.abs(Br_w)
+    #            for the independent diagonals. 0.0 for correlated cells.
+    # mask_r   : length-KR, zeroes inactive (padded) random slots after the
+    #            distribution transforms (inactive design columns are already 0,
+    #            but this also keeps padded slots out of the reg/sd penalties).
+    # rvdist_codes: per random slot — 0:n 1:ln 2:nln 3:tn 4:u (padding uses 0).
+    #
+    # Numerically identical to _jax_mxl_negloglik for the correlated,
+    # no-heterogeneity, no-Box-Cox case (see tests/test_jax_mask_equivalence.py,
+    # the correlated parametrisations).
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _jax_mxl_negloglik_masked_corr(betas, X_jax, y_jax, panel_info_jax,
+                                       draws_jax, mask_f, mask_r, abs_mask,
+                                       rvdist_codes, KF, KR,
+                                       reg_penalty=0.0, sd_penalty=0.0):
+        import jax.numpy as jnp
+        T = KR * (KR + 1) // 2
+        Bf       = betas[:KF] * mask_f                   # inactive fixed -> 0
+        Br_b     = betas[KF:KF + KR]
+        chol_full = betas[KF + KR:KF + KR + T]
+        # Independent SDs enter as |value| (per-shape uses jnp.abs(Br_w)); the
+        # correlated Cholesky cells enter raw. abs_mask picks the SD positions.
+        chol_proc = jnp.where(abs_mask > 0.5, jnp.abs(chol_full), chol_full)
+        rows, cols = jnp.tril_indices(KR)
+        chol_mat = jnp.zeros((KR, KR)).at[rows, cols].set(chol_proc)  # (KR, KR)
+
+        d  = draws_jax[:, :KR, :]                        # (N, KR, R)
+        Br = Br_b[None, :, None] + jnp.einsum('kl,nlr->nkr', chol_mat, d)
+
+        codes = rvdist_codes[None, :, None]              # (1, KR, 1)
+        safe  = jnp.clip(Br, -50.0, 50.0)
+        Br = jnp.where(codes == 1, jnp.exp(safe), Br)                    # ln
+        Br = jnp.where(codes == 2, -jnp.exp(safe), Br)                   # nln
+        Br = jnp.where(codes == 3, jnp.abs(Br), Br)                      # tn
+        # code 4 ('u'): draws already U(-1,1); the Cholesky combination stands.
+        Br = Br * mask_r[None, :, None]                  # inactive random -> 0
+
+        Xf = X_jax[:, :, :, :KF]                         # (N, P, J, KF)
+        Xr = X_jax[:, :, :, KF:KF + KR]                  # (N, P, J, KR)
+        UB = jnp.einsum('npjk,k->npj', Xf, Bf)
+        UR = jnp.einsum('npjk,nkr->npjr', Xr, Br)
+        U  = UB[:, :, :, None] + UR
+
+        U   = U - jnp.max(U, axis=2, keepdims=True)
+        eU  = jnp.exp(U)
+        p   = eU / jnp.sum(eU, axis=2, keepdims=True)
+        pch = jnp.sum(y_jax[:, :, :, None] * p, axis=2)  # (N, P, R)
+        pi  = panel_info_jax[:, :, None]
+        pch = jnp.where(pi > 0, pch, 1.0)
+        pch = jnp.prod(pch, axis=1)                      # (N, R)
+        pch = jnp.clip(pch, 1e-300, None)
+        sim = jnp.clip(jnp.mean(pch, axis=1), 1e-300, None)
+        ll  = -jnp.sum(jnp.log(sim))
+        if reg_penalty:
+            # Padded entries are exactly 0, so the sum over the padded beta
+            # equals the per-shape reg*sum(square(real betas)).
+            ll = ll + reg_penalty * jnp.sum(jnp.square(betas))
+        if sd_penalty:
+            # abs_mask selects exactly the independent-SD Cholesky cells, so
+            # this is sd_penalty*sum(square(Br_w)) — matching the per-shape path.
+            ll = ll + sd_penalty * jnp.sum(jnp.square(chol_full * abs_mask))
+        return ll
+
+    # ------------------------------------------------------------------
     # Per-shape JIT cache: avoids recompilation when the same (N, P, J,
     # Kf, Kr, Kchol, Kbw) combination is visited again during GA search.
     #
@@ -2260,13 +2339,18 @@ class MixedLogit(DiscreteChoiceModel):
 
             # ── Optional masked (compile-once) path ────────────────
             # One JIT compilation serves every spec: pad to a running-max
-            # (KF, KR), mask inactive columns. Only for the uncorrelated,
-            # no-heterogeneity, no-Box-Cox case (the correlated/trans cases fall
-            # through to the exact per-shape path below).
+            # (KF, KR), mask inactive columns. Covers both uncorrelated and
+            # correlated (Cholesky) random coefficients; heterogeneity and
+            # Box-Cox still fall through to the exact per-shape path below
+            # (the masked negloglik does not model those terms).
             if (os.environ.get('SL_JAX_MASK', '0') == '1'
-                    and Kchol == 0 and correlationLength == 0 and Kbw == Kr
                     and int(getattr(self, 'Kftrans', 0)) == 0
-                    and int(getattr(self, 'Krtrans', 0)) == 0):
+                    and int(getattr(self, 'Krtrans', 0)) == 0
+                    and int(getattr(self, 'K_het_mean_rv', 0)) == 0
+                    and int(getattr(self, 'K_het_var_rv', 0)) == 0
+                    and int(getattr(self, 'K_het_mean_rvtrans', 0)) == 0
+                    and int(getattr(self, 'K_het_var_rvtrans', 0)) == 0
+                    and int(getattr(self, 'K_het_corr_cov', 0)) == 0):
                 _masked = self._run_masked_jax(
                     betas, X_jax, y_jax, pi_jax, draws_jax,
                     fxidx, rvidx, rvdist_names, Kf, Kr, jax, jnp, sp_min)
@@ -2365,6 +2449,10 @@ class MixedLogit(DiscreteChoiceModel):
                         fxidx, rvidx, rvdist_names, Kf, Kr, jax, jnp, sp_min):
         """Fit via the masked, compile-once negloglik. Returns a scipy-style
         result with REAL-length x and hess_inv, or None to fall back."""
+        if int(getattr(self, 'Kchol', 0)) > 0 or int(getattr(self, 'correlationLength', 0)) > 0:
+            return self._run_masked_jax_corr(
+                betas, X_jax, y_jax, pi_jax, draws_jax,
+                fxidx, rvidx, rvdist_names, Kf, Kr, jax, jnp, sp_min)
         try:
             _np = np
             KF = max(int(MixedLogit._jax_mask_KF), int(Kf))
@@ -2486,6 +2574,171 @@ class MixedLogit(DiscreteChoiceModel):
         except Exception as e:
             if not _SL_QUIET:
                 print(f"[JAX MXL masked] falling back: {e}")
+            return None
+
+    @staticmethod
+    def _corr_pad_maps(Kf, Kr, Kchol, Kbw, KF, KR, corr_local, indep_local):
+        """Build the index maps linking the REAL correlated beta vector
+        [Bf(Kf) | Br_b(Kr) | chol_v(Kchol) | Br_w(Kbw)] to the padded layout
+        [Bf(KF) | Br_b(KR) | chol_full(T)] used by the masked-corr negloglik.
+
+        Returns (active, abs_mask):
+          active   : padded index for each real beta (same order as the real
+                     vector), so bpad[active] = real and grad[active] = real-grad.
+          abs_mask : length-T float mask, 1.0 at the flat chol positions holding
+                     an independent SD (so |.| is taken there), 0.0 elsewhere.
+        Mirrors the per-shape Cholesky assembly in _jax_mxl_negloglik exactly:
+          corr cell (rv, corr_local[c]) <- chol_v, in i>=c order;
+          indep diagonal (rv, rv)       <- |Br_w|.
+        """
+        T = KR * (KR + 1) // 2
+
+        def _tri(r, c):            # flat index of (r, c<=r) in tril_indices order
+            return r * (r + 1) // 2 + c
+
+        chol_v_pos = []
+        for i, rv in enumerate(corr_local):
+            for c in range(i + 1):
+                chol_v_pos.append(_tri(rv, corr_local[c]))
+        br_w_pos = [_tri(rv, rv) for rv in indep_local]
+        if len(chol_v_pos) != Kchol or len(br_w_pos) != Kbw:
+            raise ValueError(
+                "correlated pad-map size mismatch: "
+                f"chol {len(chol_v_pos)}!={Kchol} or sd {len(br_w_pos)}!={Kbw}")
+        abs_mask = np.zeros(T, dtype=np.float64)
+        for p in br_w_pos:
+            abs_mask[p] = 1.0
+        active = (list(range(Kf))
+                  + [KF + i for i in range(Kr)]
+                  + [KF + KR + p for p in chol_v_pos]
+                  + [KF + KR + p for p in br_w_pos])
+        return np.asarray(active, dtype=int), abs_mask
+
+    def _run_masked_jax_corr(self, betas, X_jax, y_jax, pi_jax, draws_jax,
+                             fxidx, rvidx, rvdist_names, Kf, Kr, jax, jnp, sp_min):
+        """Correlated (Cholesky) counterpart of _run_masked_jax. Fits via the
+        compile-once _jax_mxl_negloglik_masked_corr and returns a scipy-style
+        result with REAL-length x and hess_inv, or None to fall back."""
+        try:
+            _np = np
+            Kchol = int(self.Kchol); Kbw = int(self.Kbw)
+            KF = max(int(MixedLogit._jax_mask_KF), int(Kf))
+            KR = max(int(MixedLogit._jax_mask_KR), int(Kr))
+            MixedLogit._jax_mask_KF, MixedLogit._jax_mask_KR = KF, KR
+            T = KR * (KR + 1) // 2
+
+            corr_local = [int(i) for i in (getattr(self, 'rv_corr_local', None) or [])]
+            indep_local = [int(i) for i in (getattr(self, 'rv_indep_local', None) or [])]
+            if sorted(corr_local + indep_local) != list(range(Kr)):
+                # Mirror the per-shape fallback: first correlationLength are
+                # correlated, the rest independent.
+                L = int(self.correlationLength)
+                corr_local = list(range(min(L, Kr)))
+                indep_local = list(range(min(L, Kr), Kr))
+
+            N = X_jax.shape[0]; P = X_jax.shape[1]; J = X_jax.shape[2]
+            fx = _np.asarray(fxidx, dtype=bool)
+            rv = _np.asarray(rvidx, dtype=bool)
+            Xnp = _np.asarray(X_jax)
+            X_pad = _np.zeros((N, P, J, KF + KR), dtype=_np.float64)
+            X_pad[:, :, :, :Kf] = Xnp[:, :, :, fx]
+            X_pad[:, :, :, KF:KF + Kr] = Xnp[:, :, :, rv]
+            X_pad_j = jnp.asarray(X_pad)
+
+            dr = _np.asarray(draws_jax)
+            R = dr.shape[2]
+            draws_pad = _np.zeros((N, KR, R), dtype=_np.float64)
+            draws_pad[:, :Kr, :] = dr[:, :Kr, :]
+            draws_pad_j = jnp.asarray(draws_pad)
+
+            mask_f = _np.zeros(KF); mask_f[:Kf] = 1.0
+            mask_r = _np.zeros(KR); mask_r[:Kr] = 1.0
+            _code = {'n': 0, 'ln': 1, 'nln': 2, 'tn': 3, 'u': 4}
+            codes = _np.zeros(KR, dtype=_np.float64)
+            for i, dname in enumerate(list(rvdist_names)[:Kr]):
+                codes[i] = _code.get(dname, 0)
+
+            active, abs_mask = self._corr_pad_maps(
+                Kf, Kr, Kchol, Kbw, KF, KR, corr_local, indep_local)
+
+            mask_f_j = jnp.asarray(mask_f); mask_r_j = jnp.asarray(mask_r)
+            codes_j = jnp.asarray(codes); abs_mask_j = jnp.asarray(abs_mask)
+
+            b0 = _np.asarray(betas, dtype=_np.float64)
+            if b0.shape[0] != Kf + Kr + Kchol + Kbw:
+                return None          # unexpected layout -> per-shape path
+
+            reg = float(getattr(self, 'reg_penalty', 0.0) or 0.0)
+            sdp = float(getattr(self, 'sd_penalty', 0.0) or 0.0)
+
+            key = ('masked_corr', N, P, J, KF, KR, reg, sdp)
+            fn = self._jit_cache_get(key)
+            if fn is None:
+                _sref = weakref.ref(self)
+
+                def _f(b, _X, _y, _pi, _dr, _mf, _mr, _ab, _cd):
+                    _self = _sref()
+                    if _self is None:
+                        raise RuntimeError(
+                            "MixedLogit instance was garbage-collected while "
+                            "its compiled objective was still in use")
+                    return _self._jax_mxl_negloglik_masked_corr(
+                        b, _X, _y, _pi, _dr, _mf, _mr, _ab, _cd, KF, KR,
+                        reg_penalty=reg, sd_penalty=sdp)
+                fn = jax.jit(jax.value_and_grad(_f))
+                self._jit_cache_put(key, fn, self)
+
+            def _scatter(real_bnp):
+                bpad = _np.zeros(KF + KR + T, dtype=_np.float64)
+                bpad[active] = real_bnp
+                return bpad
+
+            def _obj(real_bnp):
+                v, g = fn(jnp.asarray(_scatter(real_bnp), dtype=jnp.float64),
+                          X_pad_j, y_jax, pi_jax, draws_pad_j,
+                          mask_f_j, mask_r_j, abs_mask_j, codes_j)
+                return float(v), _np.asarray(g, dtype=_np.float64)[active]
+
+            opts = {'maxiter': self.maxiter, 'disp': False}
+            if self.method in ['bfgs', 'l-bfgs-b']:
+                opts['gtol'] = self.gtol; opts['ftol'] = self.ftol
+            elif self.method == 'slsqp':
+                opts['ftol'] = self.ftol
+            result = sp_min(_obj, b0, jac=True, method=self.method, options=opts)
+            xr = _scatter(_np.asarray(result['x'], dtype=_np.float64))
+
+            try:
+                hkey = key + ('hess',)
+                hfn = self._jit_cache_get(hkey)
+                if hfn is None:
+                    _sref_h = weakref.ref(self)
+
+                    def _fh(b, _X, _y, _pi, _dr, _mf, _mr, _ab, _cd):
+                        _self = _sref_h()
+                        if _self is None:
+                            raise RuntimeError(
+                                "MixedLogit instance was garbage-collected "
+                                "while its compiled objective was still in use")
+                        return _self._jax_mxl_negloglik_masked_corr(
+                            b, _X, _y, _pi, _dr, _mf, _mr, _ab, _cd, KF, KR,
+                            reg_penalty=reg, sd_penalty=sdp)
+                    hfn = jax.jit(jax.hessian(_fh))
+                    self._jit_cache_put(hkey, hfn, self)
+                H = _np.asarray(hfn(jnp.asarray(xr, dtype=jnp.float64), X_pad_j,
+                                    y_jax, pi_jax, draws_pad_j,
+                                    mask_f_j, mask_r_j, abs_mask_j, codes_j),
+                                dtype=float)
+                Hb = H[_np.ix_(active, active)]
+                try:
+                    result['hess_inv'] = _np.linalg.inv(Hb)
+                except _np.linalg.LinAlgError:
+                    result['hess_inv'] = _np.linalg.pinv(Hb)
+            except Exception:
+                pass
+            return result
+        except Exception as e:
+            if not _SL_QUIET:
+                print(f"[JAX MXL masked-corr] falling back: {e}")
             return None
 
     def _person_batch_slice(self, value, start, end):
