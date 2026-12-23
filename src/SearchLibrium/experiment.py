@@ -26,6 +26,7 @@ from scipy.special import logsumexp
 from .bi_acdc import (
     BIACDCConditionalLogit,
     BIACDCMixedLogit,
+    BIACDCSearchSpace,
     BIACDCSpec,
     fitted_loglik,
     prepare_acdc2_fold,
@@ -1151,6 +1152,113 @@ def _candidate_warm_start(outcomes, candidate, candidate_spec):
     return None if best is None else best[1]
 
 
+def _run_candidate(
+    index, candidate, outcomes, frame, site_attributes, site_distances,
+    direction,
+) -> CandidateResult:
+    """Fit one candidate and classify the outcome."""
+    warm_start = None
+    if candidate.model_family in BI_ACDC_FAMILIES:
+        warm_start = _candidate_warm_start(
+            outcomes, candidate, candidate.bi_acdc_spec(),
+        )
+    try:
+        experiment = Experiment(
+            candidate, frame,
+            site_attributes=site_attributes,
+            site_distances=site_distances,
+        )
+        run_result = (
+            experiment.run() if warm_start is None
+            else experiment.run(warm_start=warm_start)
+        )
+    except Exception as exc:
+        return CandidateResult(
+            index=index,
+            name=candidate.name,
+            config=candidate,
+            status="failed",
+            selection_score=None,
+            selection_direction=candidate.selection_direction,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+    score = run_result.selection_score
+    if (
+        run_result.status == "success"
+        and _result_boundary_flag(run_result) is True
+    ):
+        return CandidateResult(
+            index=index,
+            name=candidate.name,
+            config=candidate,
+            status="boundary",
+            selection_score=None,
+            selection_direction=run_result.selection_direction or direction,
+            error=(
+                "BI-ACDC mixed logit fit is at a variance boundary; "
+                "not eligible for selection"
+            ),
+            result=run_result,
+        )
+    if (
+        run_result.status != "success"
+        or score is None
+        or not math.isfinite(score)
+    ):
+        return CandidateResult(
+            index=index,
+            name=candidate.name,
+            config=candidate,
+            status="failed",
+            selection_score=None,
+            selection_direction=run_result.selection_direction or direction,
+            error="experiment run did not produce a finite selection score",
+            result=run_result,
+        )
+    return CandidateResult(
+        index=index,
+        name=candidate.name,
+        config=candidate,
+        status="success",
+        selection_score=float(score),
+        selection_direction=run_result.selection_direction or direction,
+        result=run_result,
+    )
+
+
+def _best_candidate(outcomes, direction) -> CandidateResult | None:
+    successful = [
+        outcome for outcome in outcomes
+        if outcome.status == "success"
+        and outcome.selection_score is not None
+    ]
+    if not successful:
+        best = None
+    elif direction == "maximize":
+        best = max(
+            successful,
+            key=lambda outcome: (outcome.selection_score, -outcome.index),
+        )
+    else:
+        best = min(
+            successful,
+            key=lambda outcome: (outcome.selection_score, outcome.index),
+        )
+    return best
+
+
+def _release_design(outcome: CandidateResult) -> None:
+    """Free the design matrix and draws of a candidate that was not selected."""
+    result = outcome.result
+    if result is None:
+        return
+    for model in [result.model, *(fold.model for fold in result.folds)]:
+        if model is not None:
+            model.X = None
+            if isinstance(model, BIACDCMixedLogit):
+                model.eps = None
+
+
 class Experiment:
     """Run one validated experiment configuration against long-format data."""
 
@@ -1340,93 +1448,15 @@ class Experiment:
         direction = reference.selection_direction
         outcomes = []
         for index, candidate in enumerate(candidates):
-            warm_start = None
-            if candidate.model_family in BI_ACDC_FAMILIES:
-                warm_start = _candidate_warm_start(
-                    outcomes, candidate, candidate.bi_acdc_spec(),
-                )
-            try:
-                experiment = Experiment(
-                    candidate, frame,
-                    site_attributes=site_attributes,
-                    site_distances=site_distances,
-                )
-                run_result = (
-                    experiment.run() if warm_start is None
-                    else experiment.run(warm_start=warm_start)
-                )
-            except Exception as exc:
-                outcomes.append(CandidateResult(
-                    index=index,
-                    name=candidate.name,
-                    config=candidate,
-                    status="failed",
-                    selection_score=None,
-                    selection_direction=candidate.selection_direction,
-                    error=f"{type(exc).__name__}: {exc}",
-                ))
-                continue
-            score = run_result.selection_score
-            if (
-                run_result.status == "success"
-                and _result_boundary_flag(run_result) is True
-            ):
-                outcomes.append(CandidateResult(
-                    index=index,
-                    name=candidate.name,
-                    config=candidate,
-                    status="boundary",
-                    selection_score=None,
-                    selection_direction=run_result.selection_direction or direction,
-                    error=(
-                        "BI-ACDC mixed logit fit is at a variance boundary; "
-                        "not eligible for selection"
-                    ),
-                    result=run_result,
-                ))
-                continue
-            if (
-                run_result.status != "success"
-                or score is None
-                or not math.isfinite(score)
-            ):
-                outcomes.append(CandidateResult(
-                    index=index,
-                    name=candidate.name,
-                    config=candidate,
-                    status="failed",
-                    selection_score=None,
-                    selection_direction=run_result.selection_direction or direction,
-                    error="experiment run did not produce a finite selection score",
-                    result=run_result,
-                ))
-            else:
-                outcomes.append(CandidateResult(
-                    index=index,
-                    name=candidate.name,
-                    config=candidate,
-                    status="success",
-                    selection_score=float(score),
-                    selection_direction=run_result.selection_direction or direction,
-                    result=run_result,
-                ))
-        successful = [
-            outcome for outcome in outcomes
-            if outcome.status == "success"
-            and outcome.selection_score is not None
-        ]
-        if not successful:
-            best = None
-        elif direction == "maximize":
-            best = max(
-                successful,
-                key=lambda outcome: (outcome.selection_score, -outcome.index),
-            )
-        else:
-            best = min(
-                successful,
-                key=lambda outcome: (outcome.selection_score, outcome.index),
-            )
+            outcomes.append(_run_candidate(
+                index, candidate, outcomes, frame,
+                site_attributes, site_distances, direction,
+            ))
+        return self._finish_search(
+            reference, direction, outcomes, _best_candidate(outcomes, direction),
+        )
+
+    def _finish_search(self, reference, direction, outcomes, best):
         search = CandidateSearchResult(
             selection_objective=reference.selection_objective,
             selection_direction=direction,
@@ -1442,6 +1472,113 @@ class Experiment:
                 history_path=_manifest_artifact_link(history_path, None),
             )
         return search
+
+    def search_space(
+        self,
+        space: BIACDCSearchSpace,
+        data: pd.DataFrame | None = None,
+        *,
+        site_attributes: pd.DataFrame | None = None,
+        site_distances=None,
+        include_mixed: bool = False,
+        max_candidates: int = 1000,
+    ) -> CandidateSearchResult:
+        """Search a BI-ACDC specification space for the best utility.
+
+        Starting from the distance-only model and from the model with every
+        main effect, the search repeatedly fits all specifications one change
+        away and moves to the best, until no change helps. Required terms of
+        ``space`` are added first, and only specifications that have them all
+        can be selected. With ``include_mixed``, random coefficients are then
+        added to the selected fixed-coefficient model.
+
+        Each specification is fitted once with this experiment's validation
+        and selection settings. This is a local search: it does not guarantee
+        the global best. Selecting on a validation score uses the validation
+        data, so report performance on the test split.
+        """
+        if not isinstance(space, BIACDCSearchSpace):
+            raise TypeError("space must be a BIACDCSearchSpace")
+        config = self.config
+        if config.model_family not in BI_ACDC_FAMILIES:
+            raise ValueError("search_space needs a BI-ACDC model_family")
+        if (
+            isinstance(max_candidates, bool)
+            or not isinstance(max_candidates, int) or max_candidates < 1
+        ):
+            raise ValueError("max_candidates must be a positive integer")
+        if (
+            include_mixed and config.panel_integration
+            and config.selection_objective == "bic"
+        ):
+            raise ValueError(
+                "BIC cannot compare panel-integrated mixed logit with "
+                "conditional logit; use a validation objective"
+            )
+        frame = self.data if data is None else data
+        if not isinstance(frame, pd.DataFrame):
+            raise TypeError("data must be a pandas DataFrame")
+        site_attributes = (
+            self.site_attributes if site_attributes is None else site_attributes
+        )
+        site_distances = (
+            self.site_distances if site_distances is None else site_distances
+        )
+        direction = config.selection_direction
+        sign = -1.0 if direction == "maximize" else 1.0
+        base = replace(config, save_model=False)
+        outcomes, specs, fitted = [], [], {}
+        best = None  # (key, index)
+
+        def rank(index):
+            outcome = outcomes[index]
+            if outcome.status != "success":
+                return (math.inf, math.inf)
+            return (space.shortfall(specs[index]), sign * outcome.selection_score)
+
+        def evaluate(spec):
+            nonlocal best
+            if spec.key() in fitted:
+                return fitted[spec.key()]
+            if len(outcomes) >= max_candidates:
+                return None
+            index = len(outcomes)
+            candidate = space.to_config(
+                base, spec, f"{config.name}_{index:04d}",
+            )
+            outcomes.append(_run_candidate(
+                index, candidate, outcomes, frame,
+                site_attributes, site_distances, direction,
+            ))
+            specs.append(spec)
+            fitted[spec.key()] = index
+            key = rank(index)
+            if best is None or key < best[0]:
+                if best is not None:
+                    _release_design(outcomes[best[1]])
+                best = (key, index)
+            else:
+                _release_design(outcomes[index])
+            return index
+
+        def climb(index, **moves):
+            while index is not None and math.isfinite(rank(index)[0]):
+                tried = [evaluate(spec)
+                         for spec in space.neighbours(specs[index], **moves)]
+                tried = [i for i in tried if i is not None]
+                step = min(tried, key=lambda i: (rank(i), i), default=index)
+                if not rank(step) < rank(index):
+                    return
+                index = step
+
+        for start in space.starts():
+            climb(evaluate(start))
+        if include_mixed and best is not None:
+            climb(best[1], include_mixed=True, structural=False)
+        chosen = None
+        if best is not None and best[0][0] == 0:
+            chosen = outcomes[best[1]]
+        return self._finish_search(config, direction, outcomes, chosen)
 
     def _run_bi_acdc(
         self,

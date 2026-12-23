@@ -6,13 +6,16 @@ BI-ACDC-MXL : the random-coefficient (mixed logit) extension.
 
 Utility for trip i and destination j::
 
-    V_ij = alpha_j
-         + beta_d ln(d_ij)
+    V_ij = beta_d ln(d_ij)
          + sum_g beta_g L_jg
          + sum_g (theta_g AC_ijg + phi_g AS_ijg)
          + sum_r sum_g gamma_rg Z_ir L_jg
          + sum_r delta_r Z_ir ln(d_ij)
          + sum_r sum_g (eta_rg Z_ir AC_ijg + kappa_rg Z_ir AS_ijg)
+
+There are no destination constants alpha_j. L_j, AC_j and AS_j are fixed
+attributes of a site, so a constant per destination would absorb all of their
+main effects.
 
 Individual characteristics Z_ir are constant within a choice set, so they enter
 only through interactions with destination-varying terms. This module enforces
@@ -25,6 +28,7 @@ to validate the production estimators.
 from __future__ import annotations
 
 import logging
+import warnings
 from dataclasses import dataclass, field, replace
 from itertools import combinations, product
 from typing import Iterable, Mapping, Sequence
@@ -1519,6 +1523,18 @@ def prepare_acdc2_frame(
         substitute_threshold=substitute_threshold,
         distance_power=distance_power,
     )
+    empty = [
+        name for name, column in features.to_dict().items()
+        if not np.any(column)
+    ]
+    if empty:
+        warnings.warn(
+            f"{', '.join(empty)} is zero at every site, so its coefficient is "
+            "not identified. AC_g is non-zero only where attribute g is at or "
+            "below substitute_threshold and AS_g only where it is above; "
+            "adjust substitute_threshold.",
+            RuntimeWarning, stacklevel=2,
+        )
     mapped, feature_names = map_acdc2_to_alternatives(
         features, frame[alternative_column].to_numpy(),
     )
@@ -1568,9 +1584,34 @@ def prepare_acdc2_fold(
 # Search space
 # ---------------------------------------------------------------------------
 
+INTERACTION_BLOCKS = ("distance", "landuse", "acdc")
+
+
+def _is_count(value) -> bool:
+    return (
+        isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    )
+
+
 @dataclass(frozen=True)
 class BIACDCSearchSpace:
-    """Enumerates admissible BI-ACDC specifications under explicit constraints.
+    """Admissible BI-ACDC specifications under explicit constraints.
+
+    :meth:`iter_specs` lists every specification, which is only practical for
+    small spaces. :meth:`neighbours` gives the single-step changes used by
+    ``Experiment.search_space``, which handles large ones.
+
+    ``individual`` holds the traveller variables; each may interact with
+    distance, a land use, or an AC/AS term. ``min_block_interactions`` sets a
+    minimum number of interactions per block, for example
+    ``{"distance": 1, "landuse": 1, "acdc": 1}``.
+
+    ``require_landuse_main`` admits ``AC_g``/``AS_g`` only together with land
+    use ``g``: ``AS_g`` is non-zero exactly where ``g`` is present, so on its
+    own it also picks up the attraction of ``g`` itself.
+
+    ``random_candidates`` limits which main effects may be random; empty means
+    all of them.
 
     Minimum-coverage settings are search-design requirements; they do not
     imply the corresponding effects are supported by the data.
@@ -1587,6 +1628,9 @@ class BIACDCSearchSpace:
     random_distributions: tuple[str, ...] = ("n", "ln", "nln", "tn")
     max_random: int = 2
     include_correlated: bool = True
+    min_acdc: int = 0
+    min_block_interactions: Mapping[str, int] = field(default_factory=dict)
+    require_landuse_main: bool = True
 
     def __post_init__(self) -> None:
         distributions = tuple(self.random_distributions)
@@ -1603,24 +1647,91 @@ class BIACDCSearchSpace:
             raise ValueError("max_random must be a positive integer")
         if not isinstance(self.include_correlated, bool):
             raise ValueError("include_correlated must be boolean")
-        object.__setattr__(
-            self, "random_candidates", tuple(self.random_candidates),
-        )
+        for name in ("landuse", "acdc", "individual", "random_candidates"):
+            object.__setattr__(
+                self, name, tuple(dict.fromkeys(getattr(self, name))),
+            )
         object.__setattr__(self, "random_distributions", distributions)
+        blocks = dict(self.min_block_interactions)
+        object.__setattr__(self, "min_block_interactions", blocks)
+        unknown = set(blocks) - set(INTERACTION_BLOCKS)
+        if unknown:
+            raise ValueError(
+                f"unknown interaction block(s) {sorted(unknown)}; expected "
+                f"{list(INTERACTION_BLOCKS)}"
+            )
+        if not _is_count(self.min_acdc) or self.min_acdc > len(self.acdc):
+            raise ValueError(
+                "min_acdc must be between 0 and the number of acdc variables"
+            )
+        if not all(_is_count(v) for v in blocks.values()):
+            raise ValueError(
+                "min_block_interactions must hold non-negative integers"
+            )
+        needed = sum(blocks.values())
+        if needed > self.max_interactions:
+            raise ValueError(
+                "min_block_interactions needs more terms than max_interactions"
+            )
+        if needed and not self.individual:
+            raise ValueError(
+                "min_block_interactions needs individual variables"
+            )
+        if blocks.get("acdc") and not self.acdc:
+            raise ValueError("acdc interactions need acdc variables")
 
     def candidate_interactions(self, spec: BIACDCSpec) -> list[tuple[str, str]]:
         return [(z, t) for z in self.individual for t in spec.main_effects]
 
+    # -- constraints -------------------------------------------------------
+    def _needs_landuse(self, g: str) -> bool:
+        return self.require_landuse_main and g in self.landuse
+
+    def _block(self, target: str) -> str:
+        if target == DIST:
+            return "distance"
+        return "landuse" if target in self.landuse else "acdc"
+
+    def within_limits(self, spec: BIACDCSpec) -> bool:
+        """Whether ``spec`` respects every maximum and the hierarchy."""
+        return (
+            spec.n_params <= self.max_params
+            and len(spec.interactions) <= self.max_interactions
+            and len(spec.random) <= self.max_random
+            and all(g in spec.landuse for g in spec.acdc
+                    if self._needs_landuse(g))
+        )
+
+    def shortfall(self, spec: BIACDCSpec) -> int:
+        """Number of required terms ``spec`` still lacks (0 = admissible)."""
+        counts = dict.fromkeys(INTERACTION_BLOCKS, 0)
+        for _z, target in spec.interactions:
+            counts[self._block(target)] += 1
+        return (
+            max(0, self.min_landuse - len(spec.landuse))
+            + max(0, self.min_acdc - len(spec.acdc))
+            + max(0, self.min_interactions - len(spec.interactions))
+            + sum(max(0, least - counts[block])
+                  for block, least in self.min_block_interactions.items())
+        )
+
+    # -- exhaustive listing ------------------------------------------------
     def iter_specs(self, include_mixed: bool = False) -> Iterable[BIACDCSpec]:
         seen = set()
         for nl in range(self.min_landuse, len(self.landuse) + 1):
             for lu in combinations(self.landuse, nl):
-                for na in range(len(self.acdc) + 1):
-                    for ac in combinations(self.acdc, na):
+                pool_acdc = [g for g in self.acdc
+                             if g in lu or not self._needs_landuse(g)]
+                for na in range(self.min_acdc, len(pool_acdc) + 1):
+                    for ac in combinations(pool_acdc, na):
                         base = BIACDCSpec(landuse=lu, acdc=ac)
                         pool = self.candidate_interactions(base)
                         for ni in range(self.min_interactions, self.max_interactions + 1):
                             for inter in combinations(pool, ni):
+                                if self.shortfall(
+                                    replace(base, interactions=inter)
+                                ):
+                                    continue
                                 for rnd, correlated in self._random_options(
                                     base, include_mixed,
                                 ):
@@ -1634,14 +1745,17 @@ class BIACDCSearchSpace:
                                     seen.add(spec.key())
                                     yield spec
 
+    def _random_pool(self, spec: BIACDCSpec) -> list[str]:
+        return [
+            name for name in (self.random_candidates or spec.main_effects)
+            if name in spec.main_effects
+        ]
+
     def _random_options(self, base, include_mixed):
         yield {}, False
         if not include_mixed:
             return
-        eligible = [
-            name for name in dict.fromkeys(self.random_candidates)
-            if name in base.main_effects
-        ]
+        eligible = self._random_pool(base)
         for size in range(1, min(self.max_random, len(eligible)) + 1):
             for names in combinations(eligible, size):
                 for distributions in product(
@@ -1651,3 +1765,115 @@ class BIACDCSearchSpace:
                     yield random, False
                     if self.include_correlated and size >= 2:
                         yield random, True
+
+    # -- local moves -------------------------------------------------------
+    def _build(self, landuse, acdc, interactions, random, correlated):
+        """Canonically ordered spec; terms that lost their main effect go."""
+        landuse = [v for v in self.landuse if v in landuse]
+        acdc = [g for g in self.acdc if g in acdc
+                and (g in landuse or not self._needs_landuse(g))]
+        mains = BIACDCSpec(landuse=landuse, acdc=acdc).main_effects
+        random = {n: random[n] for n in mains if n in random}
+        return BIACDCSpec(
+            landuse=landuse, acdc=acdc,
+            interactions=[(z, t) for z in self.individual for t in mains
+                          if (z, t) in interactions],
+            random=random, correlated=correlated and len(random) >= 2,
+        )
+
+    def _structural_moves(self, spec):
+        lu, ac, inter = set(spec.landuse), set(spec.acdc), set(spec.interactions)
+
+        def with_main(target):
+            """Main effects needed before ``target`` can be interacted."""
+            if target == DIST or target in lu:
+                return lu, ac
+            if target in self.landuse:
+                return lu | {target}, ac
+            g = target[3:]
+            own = {g} if self._needs_landuse(g) else set()
+            return lu | own, ac | {g}
+
+        for v in self.landuse:
+            yield lu ^ {v}, ac, inter
+        for g in self.acdc:
+            if g in ac:
+                yield lu, ac - {g}, inter
+            else:
+                yield (*with_main(f"AS_{g}"), inter)
+        for pair in spec.interactions:
+            yield lu, ac, inter - {pair}
+        targets = [DIST, *self.landuse]
+        for g in self.acdc:
+            targets += [f"AC_{g}", f"AS_{g}"]
+        full = len(inter) >= self.max_interactions
+        for z in self.individual:
+            for target in targets:
+                if (z, target) in inter:
+                    continue
+                mains = with_main(target)
+                if not full:
+                    yield (*mains, inter | {(z, target)})
+                    continue
+                for old in spec.interactions:  # no room: swap a term
+                    yield (*mains, (inter - {old}) | {(z, target)})
+
+    def _random_moves(self, spec):
+        random = dict(spec.random)
+        for name in random:
+            yield {n: d for n, d in random.items() if n != name}, spec.correlated
+        for name in self._random_pool(spec):
+            for dist in self.random_distributions:
+                if random.get(name) != dist:
+                    yield {**random, name: dist}, spec.correlated
+        if len(random) >= 2 and (self.include_correlated or spec.correlated):
+            yield random, not spec.correlated
+
+    def neighbours(self, spec: BIACDCSpec, include_mixed: bool = False,
+                   structural: bool = True) -> list[BIACDCSpec]:
+        """Specifications one change away from ``spec`` within the limits.
+
+        A change adds or drops a land use, an AC/AS pair or an interaction. A
+        term whose main effect is missing brings it along, so a land use that
+        matters only to some travellers can still be found. With
+        ``include_mixed`` a change may also make a coefficient random, change
+        its distribution, fix it, or switch correlation.
+        """
+        moves = []
+        if structural:
+            moves += [
+                self._build(lu, ac, inter, spec.random, spec.correlated)
+                for lu, ac, inter in self._structural_moves(spec)
+            ]
+        if include_mixed:
+            moves += [
+                self._build(spec.landuse, spec.acdc, spec.interactions, rnd, cor)
+                for rnd, cor in self._random_moves(spec)
+            ]
+        unique = {}
+        for move in moves:
+            if self.within_limits(move) and move.key() != spec.key():
+                unique.setdefault(move.key(), move)
+        return list(unique.values())
+
+    def starts(self) -> list[BIACDCSpec]:
+        """Smallest and largest main-effects models, to search from both ends."""
+        full = self._build(self.landuse, self.acdc, (), {}, False)
+        starts = [BIACDCSpec()]
+        if self.within_limits(full) and full.key() != starts[0].key():
+            starts.append(full)
+        return starts
+
+    @staticmethod
+    def to_config(base, spec: BIACDCSpec, name: str):
+        """Experiment configuration that estimates ``spec`` with ``base`` settings."""
+        return replace(
+            base, name=name,
+            model_family="bi_acdc_mxl" if spec.random else "bi_acdc_cl",
+            landuse_variables=spec.landuse, acdc_variables=spec.acdc,
+            interactions=spec.interactions,
+            random_coefficients=dict(spec.random),
+            include_distance=spec.include_distance,
+            correlated_random_coefficients=spec.correlated,
+            panel_integration=base.panel_integration and bool(spec.random),
+        )
