@@ -43,6 +43,10 @@ What it fixes (see original module docstring for the full story):
    handing the membership model a minimal flat class dataset (case × K
    altids). Canary-gated: deactivates itself once upstream larch wires
    membership for DataTree inputs natively.
+7. **Numba ``d_logloss`` drops the last case.** Its ``stop_case=-1`` default
+   slices off the final observation, so SLSQP/BFGS follow a gradient that does
+   not match the objective and report success short of the maximum (gradient
+   entries near 1 on a 600-case MNL). The patch asks for every case.
 
 Idempotent and a safe no-op when larch is not installed. Patches 5 and 6 share
 the marker attributes ``_graph_none_guard`` / ``_qut_membership_wiring``
@@ -58,11 +62,10 @@ asserts that every marker :func:`apply_larch_patches` installs has an entry,
 and that every entry states both a candidate and a removal condition, so a new
 patch cannot land without an exit plan.
 
-**File upstream first:** patches 5 and 6 (``_graph_none_guard``,
-``_qut_membership_wiring``). Both reproduce on stock larch with no
-SearchLibrium code in the picture, both fail loudly on the first
-``loglike()``/rebuild, and both are unconditional defects rather than
-missing conveniences. Patches 1-4 and 7 depend on SearchLibrium's own ridge
+**File upstream first:** patch 7 (``_full_gradient``), which silently returns
+wrong estimates, then patches 5 and 6 (``_graph_none_guard``,
+``_qut_membership_wiring``), which fail loudly. All three reproduce on stock
+larch with no SearchLibrium code in the picture. Patches 1-4 depend on SearchLibrium's own ridge
 objective or are call-compatibility shims, so they are ours to retire.
 
 **Removal order:** the ridge pair (``_ridge_patched``) and the two ``pf``
@@ -152,6 +155,26 @@ UPSTREAM_WORKAROUNDS: Tuple[UpstreamWorkaround, ...] = (
             "class_membership_model.datatree non-None for a DataTree input. "
             "Delete the patch and its canary once a supported larch release "
             "makes that canary return False."
+        ),
+    ),
+    UpstreamWorkaround(
+        key="numba_d_logloss_all_cases",
+        marker="_full_gradient",
+        target="NumbaModel.d_logloss",
+        optional=True,
+        upstream_issue=(
+            "larch 6.0.46 NumbaModel.d_logloss defaults to stop_case=-1, a "
+            "slice that drops the last case, while logloss uses every case. "
+            "Optimizers therefore follow an inconsistent gradient and stop "
+            "short of the maximum. Candidate report: 'd_logloss omits the "
+            "last case'; compare d_logloss(x) with "
+            "-d_loglike(x)/total_weight() on any numba model."
+        ),
+        removal_condition=(
+            "Already gated on the stop_case=-1 default: the patch is skipped "
+            "once upstream changes it. Delete it when every supported larch "
+            "release has d_logloss(x) == -d_loglike(x)/total_weight() "
+            "unpatched."
         ),
     ),
     UpstreamWorkaround(
@@ -304,6 +327,33 @@ def apply_larch_patches() -> bool:
     _check_larch_version(larch)
     if _APPLIED:
         return True
+
+    # ── numba engine: d_logloss must cover every case ────────────────
+    def _patch_d_logloss(cls):
+        import functools
+        import inspect
+
+        orig = cls.d_logloss
+        if getattr(orig, "_full_gradient", False):
+            return
+        stop = inspect.signature(orig).parameters.get("stop_case")
+        if stop is None or stop.default != -1:
+            return  # fixed upstream
+
+        @functools.wraps(orig)
+        def d_logloss(self, x=None, start_case=None, stop_case=None,
+                      step_case=None, **kwargs):
+            return orig(self, x, start_case=start_case, stop_case=stop_case,
+                        step_case=step_case, **kwargs)
+
+        d_logloss._full_gradient = True
+        cls.d_logloss = d_logloss
+
+    try:
+        from larch.model.numbamodel import NumbaModel as _NumbaModel
+        _patch_d_logloss(_NumbaModel)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("larch_compat: d_logloss patch skipped (%s)", e)
 
     # ── numba engine: ridge-aware d2_loglike ─────────────────────────
     try:
