@@ -65,9 +65,8 @@ if _JAX_AVAILABLE:
     def _jax_bisect_single(budget, util_idx, alpha, gamma):
         """Translated-utility KKT bisection for one observation.
 
-        Fully JAX-jittable and differentiable: uses ``jax.lax.scan`` for both
-        the initial bracket search and the bisection, so gradients flow through
-        the solver and ``fit_mle`` can use exact autodiff.
+        JAX-jittable. One Newton polish after the bisection supplies the
+        smooth derivative that the discrete comparison branches cannot.
         """
         _tol = 1e-9
         weights = jnp.exp(jnp.clip(util_idx, -40.0, 40.0))
@@ -95,9 +94,20 @@ if _JAX_AVAILABLE:
 
         (_, hi_f), _ = jax.lax.scan(_bisect_step, (_tol, hi), None, length=80)
 
+        # One smooth Newton step after the bisection. JAX treats the scan's
+        # comparisons as constants, so this step supplies the real derivative.
         power = 1.0 / jnp.clip(1.0 - alpha, _tol, None)
-        raw = jnp.power(weights / jnp.maximum(hi_f, _tol), power) - gamma
-        allocation = jnp.maximum(raw, 0.0)
+        lam = jnp.maximum(hi_f, _tol)
+        z = jnp.power(weights / lam, power)
+        raw = z - gamma
+        residual = jnp.maximum(raw, 0.0).sum() - budget
+        d_raw = -power * z / lam
+        d_sum = jnp.where(raw > 0.0, d_raw, 0.0).sum()
+        safe_d_sum = jnp.where(d_sum < -_tol, d_sum, -1.0)
+        hi_f = jnp.where(d_sum < -_tol, hi_f - residual / safe_d_sum, hi_f)
+
+        allocation = jnp.maximum(
+            jnp.power(weights / jnp.maximum(hi_f, _tol), power) - gamma, 0.0)
         total = allocation.sum()
         allocation = jnp.where(total > _tol, allocation * (budget / total), allocation)
         # zero-budget guard

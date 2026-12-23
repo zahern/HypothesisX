@@ -365,6 +365,56 @@ def test_gse_uniform_jax_matches_numpy():
     assert ll_gse == pytest.approx(ll_np, rel=1e-6, abs=1e-6)
 
 
+def test_gse_jax_gradient_matches_finite_differences(jax_x64):
+    """GSE gradient-latent and random-gamma terms get correct gradients."""
+    jax, jnp = jax_x64
+    from SearchLibrium.MixedLogitGSE import MixedLogitGSE
+
+    X, y, alts, ids = _data(n=60)
+    m = MixedLogitGSE()
+    m.setup(X=X, y=y, varnames=["alone", "male"], alts=alts,
+            isvars=["alone", "male"], randvars={"alone": "u"},
+            panels=ids, base_alt="walk", correlated_vars=None,
+            n_draws=16, mnl_init=False, maxiter=5,
+            reg_penalty=0.0, l1_penalty=0.0, sd_penalty=0.0)
+    m.draws, m.drawstrans = m.generate_draws(m.N, m.n_draws, m.halton)
+    m.Kgrad = m.Kr
+    m.Kgrad_w = m.Kr
+    rng = np.random.default_rng(1)
+    m.gradient_scores = rng.normal(size=(m.N, m.Kgrad))
+    m.gamma_draws = rng.normal(size=(m.N, m.Kgrad_w))
+    y_np = np.asarray(m.y)
+    if y_np.ndim > 3:
+        y_np = y_np[..., 0]
+    npar = m.Kf + m.Kr + m.Kgrad + m.Kgrad_w + m.Kchol + m.Kbw
+    theta = np.linspace(0.1, 0.5, npar)
+    X_jax = jnp.asarray(m.X)
+    y_jax = jnp.asarray(y_np)
+    panel_jax = jnp.asarray(m.panel_info)
+    draws_jax = jnp.asarray(m.draws)
+    kwargs = m._jax_negloglik_extra_kwargs()
+
+    def f(betas):
+        return m._jax_mxl_negloglik(
+            betas, X_jax, y_jax, panel_jax, draws_jax,
+            m.fxidx, m.rvidx, m.Kf, m.Kr, m.Kchol, m.Kbw,
+            m.rvdist, m.correlationLength, **kwargs)
+
+    value, grad = jax.value_and_grad(f)(jnp.asarray(theta))
+    assert np.isfinite(float(value))
+    grad = np.asarray(grad, dtype=float)
+    assert np.all(np.isfinite(grad))
+    assert np.all(np.abs(grad) > 1e-8)
+    eps = 1e-6
+    numeric = np.empty_like(grad)
+    for i in range(grad.size):
+        step = np.zeros_like(theta)
+        step[i] = eps
+        numeric[i] = (float(f(jnp.asarray(theta + step)))
+                      - float(f(jnp.asarray(theta - step)))) / (2.0 * eps)
+    np.testing.assert_allclose(grad, numeric, rtol=1e-4, atol=1e-4)
+
+
 @pytest.mark.parametrize("dist", ["n", "u"])
 def test_partial_correlation_jax_scan_matches_numpy(dist):
     jax = pytest.importorskip("jax")
