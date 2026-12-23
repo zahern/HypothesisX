@@ -71,6 +71,24 @@ explicit shared draws, and the JAX checks run in float64.
 | Larch | optional `larch>=6.0,<6.1` | Dedicated CI job pins `larch==6.0.46` on Python 3.12 and fails on skips. |
 | Biogeme | optional `biogeme>=3.3,<3.4` | Dedicated hybrid parity job on Python 3.12; fails on skips. |
 
+Larch model families available to the search (`models=[...]`):
+
+| Search model | Engine | Notes |
+| --- | --- | --- |
+| `larch_mnl` | Numba or JAX | Checked against the native MNL in `tests/test_larch_search.py`. |
+| `larch_nested` | Numba or JAX | Needs `nests`. |
+| `larch_mixed` | JAX only | Distributions `n`, `ln`, `nln`, `tn`, `u`, `t`; correlated Normal blocks; panels from `ind_id`; random individual-specific variables. Larch's Numba engine ignores mixtures, so it is never used here. `n`, `u`, `t` and `nln` are checked against the native mixed logit. |
+| `larch_latent_class` | JAX | Fixed coefficients within each class. |
+
+- Larch `tn` truncates at zero on the side of the coefficient's sign; the native
+  mixed logit always uses `max(b, 0)`, so the two differ for negative coefficients.
+- Panel `larch_mixed` ignores case weights and warns. Unknown distributions and
+  non-Normal correlated coefficients fail with a `RuntimeWarning` giving the reason.
+- The native search applies `l1_penalty=0.1` and `l2_penalty=0.5` by default and
+  Larch does not. Set both to 0 before ranking native against Larch candidates.
+- `asc_ind` adds constants to Larch models only; `'intercept'` in `isvars` adds
+  them to both.
+
 Unsupported or partial combinations:
 
 - `SL_ENGINE=numba` covers MixedLogit, RandomRegret and MixedRandomRegret only.
