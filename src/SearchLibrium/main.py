@@ -960,7 +960,7 @@ def test_higher_nested():
     nests = {
         "Private": {  # Top-level nest
             "sub_nests": {
-                "Private_Car": {"alternatives": [0, 1]},  # Sub-nest under "Private"
+                "Private_Car": {"alternatives": [0]},  # Sub-nest under "Private"
                 "Private_Bike": {"alternatives": [1]},  # Sub-nest under "Private"
             }
         },
