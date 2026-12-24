@@ -39,8 +39,9 @@ estimation of each candidate model.
 14. [Differential Evolution warm start](#differential-evolution-warm-start)
 15. [ML-guided latent classes](#ml-guided-latent-classes)
 16. [LLM-assisted experiment setup](#llm-assisted-experiment-setup)
-17. [Troubleshooting & FAQ](#troubleshooting--faq)
-18. [License](#license) / [Citation](#citation)
+17. [Checking a specification before estimation](#checking-a-specification-before-estimation)
+18. [Troubleshooting & FAQ](#troubleshooting--faq)
+19. [License](#license) / [Citation](#citation)
 
 ---
 
@@ -998,6 +999,40 @@ A zero-configuration demo on the bundled travel-mode dataset:
 ```bash
 python benchmarks/llm_setup_demo.py
 ```
+
+---
+
+## Checking a specification before estimation
+
+A model can converge, pass a rank test and still give a table that is misread.
+`check_choice_data` looks for the common causes in a long data frame:
+
+```python
+from SearchLibrium import check_choice_data
+
+for finding in check_choice_data(
+        df, ["distance", "AC_all", "AS_all"],
+        case="trip_id", alternative="suburb", choice="chosen",
+        person="person_id", person_columns=["age_group", "gender"]):
+    print(finding.kind, finding.terms, finding.message)
+```
+
+| `kind` | Problem |
+|---|---|
+| `component` | A total is entered next to one of its own parts (`AC + AS` and `AS`), so the part's coefficient is a difference, not an effect |
+| `interchangeable` | Two terms correlate at 0.95 or more within choice sets |
+| `no_variation` | A term is constant within every choice set |
+| `outcome_derived` | An attraction measure ranks alternatives as the observed choices do; it may have been counted from them |
+| `mixed_people` | A fixed trait changes within a person id, so grouped folds and clustered errors may be wrong |
+
+`duplicate_alternatives(names, distances)` lists alternatives that may be one
+place under two names. The pairs are for review: real neighbours can qualify.
+
+Every search logs these findings for its candidate pool when it starts, the
+BI-ACDC models warn about interchangeable terms when they are fitted, and
+`prepare_acdc2_frame` warns about duplicate sites and about attributes that
+share one geography. For those, `pool=True` gives one `AC_all` and one `AS_all`
+column, used with `BIACDCSpec(acdc=("all",))`.
 
 ---
 

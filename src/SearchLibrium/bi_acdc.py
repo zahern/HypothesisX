@@ -39,7 +39,8 @@ from scipy.special import logsumexp, ndtr
 from scipy.stats import chi2
 
 from ._choice_model import sandwich_covariance
-from .spatial.acdc import expanded_acdc2, map_acdc2_to_alternatives
+from .choice_checks import check_terms, duplicate_alternatives
+from .spatial.acdc import expanded_acdc2, map_acdc2_to_alternatives, pool_acdc2
 
 logger = logging.getLogger(__name__)
 
@@ -342,6 +343,9 @@ class BIACDCConditionalLogit:
         self.ident_ = identification_report(self.X, self.spec.coef_names, self.av)
         if not self.ident_["identified"]:
             raise ValueError(f"specification not identified: {self.ident_}")
+        for finding in check_terms(self.X, self.spec.coef_names, self.av):
+            if finding.kind == "interchangeable":
+                warnings.warn(finding.message, RuntimeWarning, stacklevel=3)
 
     def _set_cluster_panels(self, cluster_panels) -> None:
         if cluster_panels is None:
@@ -1464,6 +1468,7 @@ def prepare_acdc2_frame(
     site_id_column: str | None = None,
     substitute_threshold: float = 0.0,
     distance_power: float = 1.0,
+    pool: bool = False,
 ):
     """Return a copy of ``frame`` with fold-local AC/AS columns.
 
@@ -1471,6 +1476,14 @@ def prepare_acdc2_frame(
     on site-level attributes and site-to-site distances. They are mapped to
     each row's alternative id, so one call prepares the rows of one fold
     or split.
+
+    ``pool=True`` adds one ``AC_all`` and one ``AS_all`` column, summed over the
+    attributes, instead of a pair per attribute. Use ``acdc=("all",)`` in the
+    specification. Give the attributes a common scale first, such as 0/1
+    presence, or the largest one dominates the sum.
+
+    Sites that look like one place under two names, and attributes whose
+    accessibility is nearly the same variable, raise a ``RuntimeWarning``.
     """
     import pandas as pd
 
@@ -1523,6 +1536,21 @@ def prepare_acdc2_frame(
         substitute_threshold=substitute_threshold,
         distance_power=distance_power,
     )
+    for finding in duplicate_alternatives(ids, matrix):
+        warnings.warn(finding.message, RuntimeWarning, stacklevel=2)
+    if pool:
+        features = pool_acdc2(features)
+    elif len(names) > 1:
+        alike = [f.terms for f in check_terms(features.accessibility[None], names)
+                 if f.kind == "interchangeable"]
+        if alike:
+            pairs = ", ".join(" and ".join(pair) for pair in alike)
+            warnings.warn(
+                f"the accessibility of {pairs} is nearly the same variable "
+                "across sites, so separate AC/AS coefficients per attribute "
+                "are not reliable; pool=True gives one AC and one AS term.",
+                RuntimeWarning, stacklevel=2,
+            )
     empty = [
         name for name, column in features.to_dict().items()
         if not np.any(column)
@@ -1556,6 +1584,7 @@ def prepare_acdc2_fold(
     site_id_column: str | None = None,
     substitute_threshold: float = 0.0,
     distance_power: float = 1.0,
+    pool: bool = False,
 ):
     """Build AC/AS columns locally on the train and validation rows of one fold.
 
@@ -1570,6 +1599,7 @@ def prepare_acdc2_fold(
         site_id_column=site_id_column,
         substitute_threshold=substitute_threshold,
         distance_power=distance_power,
+        pool=pool,
     )
     train_frame = prepare_acdc2_frame(
         frame.iloc[np.asarray(train_idx, dtype=int)], **options
