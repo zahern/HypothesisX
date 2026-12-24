@@ -43,6 +43,16 @@ SKIPPED = (
     "*.pyc",
 )
 
+# Where Windows allows symlinks, build links python.exe into its environment.
+# Conda's Python then cannot find the DLL behind ctypes, and pip crashes, so
+# make build copy the interpreter instead.
+BUILD = ("-m", "build") if sys.platform != "win32" else (
+    "-c",
+    "import sys, build.env, build.__main__ as cli; "
+    "build.env._fs_supports_symlink = lambda: False; "
+    "cli.main(sys.argv[1:], 'python -m build')",
+)
+
 
 def _indent(line: str) -> int:
     return len(line) - len(line.lstrip())
@@ -132,7 +142,7 @@ def _build(tmp_path: Path):
     shutil.copytree(REPO, source, ignore=shutil.ignore_patterns(*SKIPPED))
     dist = tmp_path / "dist"
     result = subprocess.run(
-        [sys.executable, "-m", "build", "--outdir", str(dist)],
+        [sys.executable, *BUILD, "--outdir", str(dist)],
         cwd=source,
         capture_output=True,
         text=True,

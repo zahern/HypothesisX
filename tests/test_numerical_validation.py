@@ -41,6 +41,9 @@ from SearchLibrium import (ExplodedLogit, LatentClassMixedLogit,
                            MixedExplodedLogit, MixedRandomRegret,
                            MultinomialLogit, MultinomialProbit)
 from SearchLibrium.rrm import RandomRegret
+from tests.test_nested_and_gse_fits import (
+    BACKENDS, BETA, CROSS_ALPHA, CROSS_MU, TIGHT, cross_data, cross_model,
+    cross_probs, finite_difference, loglik, masked)
 
 # ---------------------------------------------------------------------------
 # Mixed Logit
@@ -1823,3 +1826,77 @@ def test_mixed_logit_gse_fit_creates_random_gamma_draws():
     assert model.gamma_draws is not None
     assert model.gamma_draws.shape == (n, 1)
     assert np.all(np.isfinite(model.gamma_draws))
+
+
+# ---------------------------------------------------------------------------
+# Cross-Nested Logit
+# ---------------------------------------------------------------------------
+# ``cross_probs`` is the textbook formula written with plain powers and sums;
+# it shares no code with the model.
+@pytest.mark.parametrize("use_avail", [False, True])
+def test_cross_nested_logit_probabilities_match_the_gev_formula(use_avail):
+    X, y = cross_data(50)
+    avail = masked(y) if use_avail else None
+    model = cross_model(X, y)
+    P = model.compute_probabilities(
+        np.r_[BETA, CROSS_MU, CROSS_ALPHA], X, avail)
+    np.testing.assert_allclose(
+        P, cross_probs(X @ BETA, CROSS_MU, CROSS_ALPHA, avail), atol=1e-12)
+    np.testing.assert_allclose(P.sum(axis=1), 1.0, atol=1e-12)
+
+
+@pytest.mark.parametrize("use_avail", [False, True])
+def test_cross_nested_logit_gradient_matches_finite_differences(use_avail):
+    X, y = cross_data(80)
+    avail = masked(y) if use_avail else None
+    w = np.random.default_rng(1).uniform(0.5, 2.0, 80)
+    model = cross_model(X, y, weights=np.repeat(w, 4),
+                        avail=None if avail is None else avail.ravel())
+    at = np.r_[0.4, -0.2, 1.7, 2.2, 0.35]
+
+    def nll(b):
+        P = cross_probs(X @ b[:2], b[2:4], b[4], avail)
+        return -float(np.sum(w * np.log(np.sum(P * y, axis=1))))
+
+    value, grad = model.get_loglik_and_gradient(
+        at, model.X, model.y, model.weights, model.avail)[:2]
+    assert value == pytest.approx(nll(at), abs=1e-8)
+    np.testing.assert_allclose(grad, finite_difference(nll, at), atol=1e-5)
+
+
+@BACKENDS
+def test_cross_nested_logit_recovers_parameters(backend):
+    X, y = cross_data(5000)
+    model = cross_model(X, y, backend, **TIGHT)
+    model.fit()
+
+    est = np.asarray(model.coeff_est)
+    truth = np.r_[BETA, CROSS_MU, CROSS_ALPHA]
+    se = np.asarray(model.stderr)
+    assert model.converged
+    assert list(model.coeff_names) == [
+        "x1", "x2", "lambda_road", "lambda_mass", "alpha"]
+    assert np.all(np.isfinite(se)) and np.all(se > 0)
+    assert np.all(np.abs(est - truth) < 3.5 * se), (est, se)
+    np.testing.assert_allclose(est, truth, atol=0.5)
+    assert model.loglik == pytest.approx(
+        loglik(cross_probs(X @ est[:2], est[2:4], est[4]), y), abs=1e-6)
+    assert model.loglik >= loglik(
+        cross_probs(X @ BETA, CROSS_MU, CROSS_ALPHA), y)
+
+
+def test_cross_nested_logit_standard_errors_match_an_independent_hessian():
+    X, y = cross_data(2000)
+    model = cross_model(X, y, **TIGHT)
+    model.fit()
+    est = np.asarray(model.coeff_est)
+
+    def nll(b):
+        return -loglik(cross_probs(X @ b[:2], b[2:4], b[4]), y)
+
+    H = np.array([finite_difference(
+        lambda b: finite_difference(nll, b, 1e-4)[i], est, 1e-4)
+        for i in range(5)])
+    np.testing.assert_allclose(
+        model.stderr, np.sqrt(np.diag(np.linalg.inv(H))), rtol=0.01)
+    assert model.covariance_status == "observed"

@@ -36,6 +36,7 @@ EXPECTED = {
     MixedRandomRegret: STABLE,
     NestedLogit: BETA,
     MultiLayerNestedLogit: BETA,
+    CrossNestedLogit: STABLE,
     MDCEVModel: BETA,
     OrderedLogit: BETA,
     OrderedLogitLong: BETA,
@@ -136,6 +137,15 @@ STABLE_EVIDENCE = {
         "covariance":
             "test_mixed_logit_gse_standard_errors_match_an_independent_hessian",
     },
+    CrossNestedLogit: {
+        "recovery": "test_cross_nested_logit_recovers_parameters",
+        "probability":
+            "test_cross_nested_logit_probabilities_match_the_gev_formula",
+        "gradient":
+            "test_cross_nested_logit_gradient_matches_finite_differences",
+        "covariance":
+            "test_cross_nested_logit_standard_errors_match_an_independent_hessian",
+    },
 }
 
 
@@ -217,18 +227,17 @@ def test_stable_evidence_points_at_real_asserting_tests():
 def test_stable_status_is_declared_not_inherited():
     """A validated base class must not promote an unvalidated subclass.
 
-    ``MultiLayerNestedLogit`` and ``CrossNestedLogit`` extend the STABLE
-    ``MultinomialLogit``; simply inheriting ``__status__`` would advertise
-    evidence that does not exist, so every STABLE model must set the attribute
-    on itself and every such subclass must say otherwise.
+    ``MultiLayerNestedLogit`` extends the STABLE ``MultinomialLogit``; simply
+    inheriting ``__status__`` would advertise evidence that does not exist, so
+    every STABLE model must set the attribute on itself and a subclass without
+    its own evidence must say otherwise.
     """
     for cls, status in EXPECTED.items():
         if status == STABLE:
             assert "__status__" in cls.__dict__, (
                 f"{cls.__name__} inherits STABLE instead of declaring it")
 
-    for cls in (MultiLayerNestedLogit, CrossNestedLogit):
-        assert status_of(cls) != STABLE, cls.__name__
+    assert status_of(MultiLayerNestedLogit) != STABLE
 
 
 def test_experimental_construction_warns_once():

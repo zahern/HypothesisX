@@ -464,7 +464,7 @@ The status is on the class itself (`Model.__status__`):
 | `RandomRegret` | `STABLE` |
 | `NestedLogit` | `BETA` |
 | `MultiLayerNestedLogit` | `BETA` — each alternative belongs to exactly one nest of the tree. Recovery, likelihood and gradient checks against an independent formula, with and without availability, are in `tests/test_nested_and_gse_fits.py`. |
-| `CrossNestedLogit` | `BETA` — one scale per nest (1 = plain logit, larger = closer substitutes) and one shared `alpha`: an alternative in several nests has share `alpha` in the first and splits the rest equally. Recovery, probability, gradient and standard-error checks are in `tests/test_nested_and_gse_fits.py`. Scales can grow very large when the data shows no nesting. |
+| `CrossNestedLogit` | `STABLE` — recovery, probability/availability, gradient and standard-error checks are in `tests/test_numerical_validation.py`; probabilities, estimates and standard errors match Larch in `tests/test_larch_recovery.py`. Import it from `SearchLibrium.multinomial_nested`. |
 | `OrderedLogit` / `OrderedLogitLong` | `BETA` |
 | `BinaryProbit` / `HeckmanTwoStep` | `BETA` |
 | `LatentClassMixedLogit` | `BETA` |
@@ -501,6 +501,13 @@ combination has been exercised. The limits below bound what a status means.
   the reported standard errors come from a numeric Hessian of that simulated
   objective, uncorrected for simulation noise; raise `n_draws` to reduce it.
   `cov_params()` needs a stored `Hinv` and raises without one.
+- **`CrossNestedLogit`.** Each nest has one scale (1 = plain logit, larger =
+  closer substitutes) and all overlapping alternatives share one `alpha`: the
+  share in the first nest listed is `alpha`, and later nests split the rest
+  equally. Scales and `alpha` need large samples: in simulations with four
+  alternatives, 95% intervals for `alpha` covered the truth 86% of the time at
+  1,000 choices and 94% at 4,000. A scale can grow very large when the data
+  shows no nesting.
 - **`MixedLogitGSE`.** The likelihood is simulated from fixed draws, and the
   reported standard errors come from finite differences of the analytic
   gradient of the simulated objective, uncorrected for simulation noise;

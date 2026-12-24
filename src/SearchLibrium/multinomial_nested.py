@@ -1924,8 +1924,9 @@ class CrossNestedLogit(MultinomialLogit):
     Parameters are ordered [MNL parameters | one scale per nest | alpha].
     """
 
-    # Extends the STABLE MultinomialLogit without that class's evidence.
-    __status__ = "BETA"
+    # Its own evidence: tests/test_numerical_validation.py, and a comparison
+    # with Larch in tests/test_larch_recovery.py.
+    __status__ = "STABLE"
     # On the class, not the instance: a module attribute blocks pickling.
     np = np
 
