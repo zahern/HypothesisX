@@ -463,7 +463,8 @@ The status is on the class itself (`Model.__status__`):
 | `LogisticRegression` | `STABLE` |
 | `RandomRegret` | `STABLE` |
 | `NestedLogit` | `BETA` |
-| `MultiLayerNestedLogit` | `BETA` — multi-layer nesting over the nested-logit likelihood; no dedicated validation tests. |
+| `MultiLayerNestedLogit` | `BETA` — each alternative belongs to exactly one nest of the tree. Recovery, likelihood and gradient checks against an independent formula, with and without availability, are in `tests/test_nested_and_gse_fits.py`. |
+| `CrossNestedLogit` | `BETA` — one scale per nest (1 = plain logit, larger = closer substitutes) and one shared `alpha`: an alternative in several nests has share `alpha` in the first and splits the rest equally. Recovery, probability, gradient and standard-error checks are in `tests/test_nested_and_gse_fits.py`. Scales can grow very large when the data shows no nesting. |
 | `OrderedLogit` / `OrderedLogitLong` | `BETA` |
 | `BinaryProbit` / `HeckmanTwoStep` | `BETA` |
 | `LatentClassMixedLogit` | `BETA` |

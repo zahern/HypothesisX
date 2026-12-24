@@ -1235,20 +1235,31 @@ class NestedLogit(MultinomialLogit):
 
 
 class MultiLayerNestedLogit(MultinomialLogit):
+    """Multi-layer nested logit for a flat or hierarchical alternative tree.
+
+    A nest node may contain ``alternatives`` and/or ``sub_nests`` (or be a
+    plain sequence of alternative indices).  Lambdas are positive scale
+    parameters estimated directly; probabilities and their analytic score are
+    evaluated by recursive inclusive-value softmaxes.  Every alternative must
+    belong to exactly one nest.  Recovery, likelihood and gradient checks live
+    in ``tests/test_nested_and_gse_fits.py``.
     """
-    Multi-Layer Nested Logit Model (inherits from MultinomialLogit).
-    Handles hierarchical nested structure of alternatives.
-    """
-    # Shares MultinomialLogit's likelihood but has no dedicated validation
-    # tests, so it must not inherit that class's STABLE claim (issue #6).
     __status__ = "BETA"
+    # On the class, not the instance: a module attribute blocks pickling.
+    np = np
     verbose = False
 
-    def __init__(self):
-        super(MultiLayerNestedLogit, self).__init__()
+    def __init__(self, _jax=None):
+        super(MultiLayerNestedLogit, self).__init__(_jax)
         self.descr = "Multi-Layer Nested Logit"
-        self.grad = False
-        self.return_grad = False
+        self._pure_mnl_information_criteria = True
+        self._tree = []
+        self.nest_list = []
+        self.nest_names = []
+        self.lambdas_mapping = {}
+        self._base_n_params = 0
+        self._lambda_lower = 1e-4
+        self._lambda_upper = 10.0
 
     @classmethod
     def v_print(cls, message):
@@ -1256,98 +1267,281 @@ class MultiLayerNestedLogit(MultinomialLogit):
             print(message)
 
     def _assign_lambda_indices(self, nests, index=0, nest_list=None):
-        """
-        Recursively assign indices to each nest in the hierarchy and populate the nest list.
-        """
+        """Recursively assign one lambda index to each nest node."""
         if nest_list is None:
             nest_list = []
-
         for nest_name, nest in nests.items():
-            # Assign index for the current nest
             self.lambdas_mapping[nest_name] = index
             nest_list.append(nest_name)
             index += 1
-
-            # Recurse into sub-nests if they exist
-            if "sub_nests" in nest:
-                index, nest_list = self._assign_lambda_indices(nest["sub_nests"], index, nest_list)
-
-        print('nest list', nest_list)
+            if isinstance(nest, dict) and "sub_nests" in nest:
+                index, nest_list = self._assign_lambda_indices(
+                    nest["sub_nests"], index, nest_list)
         return index, nest_list
 
     def fit(self, **kwargs):
+        from time import time as _time
+        from scipy.optimize import minimize
 
-        args = (kwargs.get('betas', self.betas), kwargs.get('X', self.X), self.y, self.weights, self.avail,
-                self.maxiter, self.ftol, self.gtol, self.jac)
-        result = self.optimizer(*args)  # Unpack the tuple and apply the optimizer
+        self.fit_start_time = _time()
+        self.Hinv = None
+        fit_X = kwargs.get('X', self.X)
+        fit_y = kwargs.get('y', self.y)
+        start = np.asarray(kwargs.get('betas', self.betas), dtype=float).ravel()
+        expected = self._base_n_params + self.num_nests
+        if start.size != expected:
+            raise ValueError(
+                f"expected {expected} parameters, got {start.size}")
+        bounds = list(self.bounds) if self.bounds is not None else None
+        if bounds is not None and len(bounds) != start.size:
+            raise ValueError(
+                f"bounds length {len(bounds)} does not match {start.size} parameters")
 
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        # Save predicted and observed probabilities to display in summary
-        # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+        def _objective(params):
+            loglik, grad_loglik = self._loglik_and_gradient_full(
+                params, fit_X, fit_y, self.weights, self.avail)
+            return -float(loglik), -np.asarray(grad_loglik, dtype=float)
 
-        p = self.compute_probabilities(result['x'], self.X, self.avail)
+        result = minimize(
+            _objective, start, jac=True, method="L-BFGS-B", bounds=bounds,
+            options={
+                "maxiter": int(self.maxiter),
+                "ftol": float(self.ftol),
+                "gtol": float(self.gtol),
+                "disp": False,
+            },
+        )
+        fit_betas = np.asarray(result.x, dtype=float)
+        try:
+            result['x'] = fit_betas
+        except Exception:
+            result.x = fit_betas
+
+        # Accept a point whose score is stationary even if L-BFGS-B reports a
+        # line-search or iteration limit.
+        _, grad_nll = _objective(fit_betas)
+        if not bool(getattr(result, 'success', False)):
+            grad_norm = (float(np.max(np.abs(grad_nll)))
+                         if np.size(grad_nll) else 0.0)
+            if np.isfinite(grad_norm) and grad_norm <= max(float(self.gtol), 1e-5):
+                try:
+                    result['success'] = True
+                    result.success = True
+                except Exception:
+                    pass
+
+        hess_inv, covariance_status, covariance_message = (
+            None, "not_requested", "")
+        if self.return_hess:
+            hess_inv, covariance_status, covariance_message = (
+                self._observed_covariance(
+                    fit_betas, fit_X, fit_y, self.weights, self.avail))
+        self.Hinv = hess_inv
+        self.covariance_status = covariance_status
+        self.covariance_message = covariance_message
+        self.covariance_matrix = hess_inv
+        try:
+            result['hess_inv'] = hess_inv
+            result['covariance_status'] = covariance_status
+            result['covariance_message'] = covariance_message
+        except Exception:
+            pass
+
+        p = np.asarray(
+            self.compute_probabilities(fit_betas, fit_X, self.avail),
+            dtype=float)
         self.ind_pred_prob = p
         self.choice_pred_prob = p
-        self.pred_prob = self.np.mean(p, axis=0)  # Compute: pred_prob[j] = average(p[:,j])
-        # }
-
-        sample_size = self.X.shape[0]  # Code shortcut for next line
-        # print('better name')
-
-        self.post_process(result, self.Xnames, sample_size)
+        self.pred_prob = np.mean(p, axis=0)
+        sample_size = int(fit_X.shape[0])
+        if (getattr(self, 'coeff_names', None) is not None
+                and len(self.coeff_names) == fit_betas.size):
+            coeff_names = [str(name) for name in self.coeff_names]
+        else:
+            coeff_names = ([str(name) for name in np.asarray(self.Xnames).ravel()]
+                           + [f"lambda_{name}" for name in self.nest_list])
+        self.post_process(result, coeff_names, sample_size)
+        self.betas = fit_betas.copy()
+        self.lambdas = fit_betas[self._base_n_params:].copy()
+        self.result = result
+        self.covariance_status = covariance_status
+        self.covariance_message = covariance_message
+        return result
 
 
     def setup(self, X, y, varnames=None, isvars=None, alts=None, ids=None,
-              nests=None, lambdas=None, fit_intercept=False, **kwargs):
-        """
-        Setup the Multi-Layer Nested Logit model.
-        """
-
-        filtered_kwargs = {key: value for key, value in kwargs.items() if key not in ['lambdas_mapping']}
-
-        # Call the parent class setup method with filtered kwargs
-        super().setup(X, y, varnames=varnames, isvars=isvars, alts=alts, ids=ids,
-                      fit_intercept=fit_intercept, **filtered_kwargs)
-        # Call the parent class setup method
-        # Validate nests
+              nests=None, lambdas=None, lambdas_mapping=None,
+              fit_intercept=False, **kwargs):
+        """Set up a multi-layer nested logit tree."""
+        filtered_kwargs = {
+            key: value for key, value in kwargs.items()
+            if key not in ('lambdas_mapping',)
+        }
+        super().setup(
+            X, y, varnames=varnames, isvars=isvars, alts=alts, ids=ids,
+            fit_intercept=fit_intercept, **filtered_kwargs)
         if not nests or not isinstance(nests, dict):
-            raise ValueError("`nests` must be a nested dictionary representing the hierarchy of alternatives.")
-
+            raise ValueError(
+                "`nests` must be a nested dictionary representing the hierarchy of alternatives.")
         self.nests = nests
-
-        # Initialize lambda_mapping and nest_list
         self.lambdas_mapping = {}
-        nest_list = []
-        _, self.nest_list = self._assign_lambda_indices(nests, nest_list=nest_list)
+        self.nest_list = []
+        self._tree = self._parse_nest_tree(nests)
+        self.nest_names = list(self.nest_list)
+        self.num_nests = len(self.nest_list)
 
-        # Ensure lambdas are provided or initialize them to default values (e.g., 1.0)
-        num_nests = len(self.lambdas_mapping)
+        seen = []
+
+        def _collect(node):
+            for child in node["children"]:
+                if child["kind"] == "alt":
+                    seen.append(child["alt"])
+                else:
+                    _collect(child["node"])
+
+        for node in self._tree:
+            _collect(node)
+        if len(seen) != len(set(seen)):
+            raise ValueError(
+                "each alternative must appear in exactly one nest")
+        expected_alts = set(range(int(self.J)))
+        if set(seen) != expected_alts:
+            missing = sorted(expected_alts - set(seen))
+            raise ValueError(
+                "every alternative must belong to exactly one nest; "
+                f"missing {missing}")
+
         if lambdas is None:
-            lambdas = self.np.ones(num_nests)  # Default value for lambdas
+            lambda_vec = np.ones(self.num_nests, dtype=float)
         elif isinstance(lambdas, dict):
-            # Convert lambdas dictionary to a flat array using the mapping
-            lambdas = self.np.array([lambdas.get(nest_name, 1.0) for nest_name in self.lambdas_mapping])
+            lambda_vec = np.array(
+                [float(lambdas.get(name, 1.0)) for name in self.nest_list],
+                dtype=float)
+        else:
+            lambda_vec = np.asarray(lambdas, dtype=float).ravel()
+            if lambda_vec.size != self.num_nests:
+                raise ValueError(
+                    f"lambdas has {lambda_vec.size} values but the nest "
+                    f"tree has {self.num_nests} nests")
+            lambda_vec = lambda_vec.copy()
+        if (np.any(~np.isfinite(lambda_vec))
+                or np.any(lambda_vec <= 0.0)):
+            raise ValueError("nest lambdas must be positive finite values")
 
-        self.lambdas = lambdas  # Store lambdas as a flat array
-        feature_bounds = [(None, None)] * len(self.betas)
-        lambda_bounds = [(0, 1)] * len(self.lambdas)
+        self._base_n_params = int(len(self.betas))
+        self.betas = np.concatenate([
+            np.asarray(self.betas, dtype=float), lambda_vec])
+        self.lambdas = lambda_vec.copy()
+        self.num_features = int(self.Kf + self.Kftrans)
+        base_names = [str(name) for name in np.asarray(self.Xnames).ravel()]
+        if len(base_names) < self._base_n_params:
+            base_names += [f"beta_{i}" for i in range(
+                len(base_names), self._base_n_params)]
+        elif len(base_names) > self._base_n_params:
+            base_names = base_names[:self._base_n_params]
+        self.coeff_names = base_names + [
+            f"lambda_{name}" for name in self.nest_list]
+        self.method = "L-BFGS-B"
+        self.bounds = (
+            [(None, None)] * self._base_n_params
+            + [(self._lambda_lower, self._lambda_upper)] * self.num_nests)
+        return self
 
-        self.bounds = feature_bounds + lambda_bounds
-        # Add lambdas to the betas array (treated as extra coefficients)
-        self.betas = self.np.concatenate([self.betas, lambdas])
+    def _parse_nest_tree(self, nests):
+        """Normalize flat or multi-level nest definitions into tree nodes."""
+        n_alts = int(self.J)
 
-        # Update coefficient names to include lambda parameters
-        if varnames is None:
-            varnames = []
+        def _alt_index(value):
+            try:
+                idx = int(value)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"invalid alternative {value!r} in nests") from None
+            if idx < 0 or idx >= n_alts:
+                raise ValueError(
+                    f"alternative index {idx} out of range 0..{n_alts - 1}")
+            return idx
 
-        ## bounds ##
+        def _parse_node(name, node):
+            name = str(name)
+            if name in self.lambdas_mapping:
+                raise ValueError(f"duplicate nest name {name!r}")
+            lambda_index = len(self.nest_list)
+            self.lambdas_mapping[name] = lambda_index
+            self.nest_list.append(name)
+            children = []
+            if isinstance(node, dict):
+                if ("alternatives" in node
+                        and node["alternatives"] is not None):
+                    alts_node = node["alternatives"]
+                    if isinstance(alts_node, dict):
+                        alts_node = list(alts_node.keys())
+                    if isinstance(alts_node, (str, bytes)):
+                        raise ValueError(
+                            f"nest {name!r} alternatives must be a sequence")
+                    for alt in alts_node:
+                        children.append(
+                            {"kind": "alt", "alt": _alt_index(alt)})
+                if ("sub_nests" in node
+                        and node["sub_nests"] is not None):
+                    sub = node["sub_nests"]
+                    if not isinstance(sub, dict) or not sub:
+                        raise ValueError(
+                            f"nest {name!r} sub_nests must be a non-empty dict")
+                    for child_name, child_node in sub.items():
+                        children.append({
+                            "kind": "node",
+                            "node": _parse_node(child_name, child_node),
+                        })
+                if not children and node:
+                    # Also accept a plain mapping of child nest names to
+                    # child definitions without the sub_nests wrapper.
+                    for child_name, child_node in node.items():
+                        children.append({
+                            "kind": "node",
+                            "node": _parse_node(child_name, child_node),
+                        })
+            elif isinstance(node, (list, tuple, set, np.ndarray)):
+                alts_node = list(node)
+                if not alts_node:
+                    raise ValueError(f"nest {name!r} is empty")
+                for alt in alts_node:
+                    children.append(
+                        {"kind": "alt", "alt": _alt_index(alt)})
+            else:
+                raise ValueError(
+                    f"invalid nest definition for {name!r}: expected a mapping or sequence")
+            if not children:
+                raise ValueError(f"nest {name!r} is empty")
+            alt_to_child = np.full(n_alts, -1, dtype=int)
+            all_alts = []
+            for c, child in enumerate(children):
+                if child["kind"] == "alt":
+                    alt = child["alt"]
+                    if alt_to_child[alt] != -1:
+                        raise ValueError(
+                            f"alternative {alt} appears more than once in nest {name!r}")
+                    alt_to_child[alt] = c
+                    all_alts.append(alt)
+                else:
+                    for alt in child["node"]["all_alts"]:
+                        if alt_to_child[alt] != -1:
+                            raise ValueError(
+                                f"alternative {alt} appears more than once in nest {name!r}")
+                        alt_to_child[alt] = c
+                        all_alts.append(alt)
+            return {
+                "name": name,
+                "lambda_index": lambda_index,
+                "children": children,
+                "all_alts": all_alts,
+                "alt_to_child": alt_to_child,
+            }
 
-        self.method = 'l-bfgs-b'
-        self.coeff_names = [self.coeff_names] + [f"lambda_{nest}" for nest in self.nest_list]
-
-
-        self.v_print(
-            f"Setup complete. Total nests: {num_nests}, Lambda mapping: {self.lambdas_mapping}, Nest list: {self.nest_list}")
+        tree = [_parse_node(name, node) for name, node in nests.items()]
+        if not tree:
+            raise ValueError("`nests` must contain at least one nest")
+        return tree
 
     def _initialize_lambdas(self, nests):
         """Recursively initialize lambda values for all nests."""
@@ -1368,157 +1562,313 @@ class MultiLayerNestedLogit(MultinomialLogit):
                 nest_list.extend(self._flatten_nests(value))
         return nest_list
 
-    def compute_probabilities(self, betas, X, avail):
-        """
-        Compute choice probabilities for a hierarchical structure of nests.
-        Handles both flat and multi-hierarchical nest structures.
+    @staticmethod
+    def _softmax_rows(values):
+        """Row-wise softmax and log-sum-exp; all-unavailable rows give zeros."""
+        values = np.asarray(values, dtype=float)
+        finite = np.isfinite(values)
+        row_max = np.max(np.where(finite, values, -np.inf), axis=1)
+        has_value = np.isfinite(row_max)
+        safe_max = np.where(has_value, row_max, 0.0)
+        with np.errstate(over="ignore", invalid="ignore"):
+            exp_values = np.where(
+                finite, np.exp(values - safe_max[:, None]), 0.0)
+        denom = np.sum(exp_values, axis=1)
+        probs = np.divide(
+            exp_values, denom[:, None], out=np.zeros_like(exp_values),
+            where=denom[:, None] > 0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            logsum = np.where(
+                has_value,
+                safe_max + np.log(np.maximum(denom, 1e-300)),
+                -np.inf,
+            )
+        return probs, logsum
 
-        Parameters:
-            betas: self.np.ndarray
-                Coefficients for features and nest lambdas (size: K + num_nests).
-            X: self.np.ndarray
-                Feature matrix of shape (N, J, K).
-            avail: self.np.ndarray or None
-                Availability mask of shape (N, J).
+    def _utilities(self, base_betas, X):
+        X_arr = np.asarray(X, dtype=float)
+        if X_arr.ndim != 3:
+            raise ValueError(f"X must be 3D (N, J, K). Got shape: {X_arr.shape}")
+        base_betas = np.asarray(base_betas, dtype=float).ravel()
+        utilities = np.zeros(X_arr.shape[:2], dtype=float)
+        if self.Kf > 0:
+            fxidx = np.asarray(self.fxidx, dtype=bool)
+            X_fixed = X_arr[:, :, fxidx]
+            utilities = np.einsum("njk,k->nj", X_fixed, base_betas[:self.Kf])
+        if self.Kftrans > 0:
+            fxtransidx = np.asarray(self.fxtransidx, dtype=bool)
+            X_trans = X_arr[:, :, fxtransidx]
+            trans_lambdas = base_betas[
+                self.Kf + self.Kftrans:self.Kf + 2 * self.Kftrans]
+            X_transformed = self.trans_func(X_trans, trans_lambdas)
+            utilities = utilities + np.einsum(
+                "njk,k->nj", X_transformed,
+                base_betas[self.Kf:self.Kf + self.Kftrans])
+        return utilities
 
-        Returns:
-            self.np.ndarray: Choice probabilities of shape (N, J).
-        """
+    def _forward_tree(self, betas, X, avail=None):
+        betas = np.asarray(betas, dtype=float).ravel()
+        expected = self._base_n_params + self.num_nests
+        if betas.size != expected:
+            raise ValueError(
+                f"expected {expected} parameters, got {betas.size}")
+        base_betas = betas[:self._base_n_params]
+        lambdas = betas[self._base_n_params:]
+        if np.any(~np.isfinite(lambdas)) or np.any(lambdas <= 0.0):
+            raise ValueError("nest lambdas must be positive finite values")
+        utilities = self._utilities(base_betas, X)
+        n_cases, n_alts = utilities.shape
+        if n_alts != int(self.J):
+            raise ValueError(
+                f"X has {n_alts} alternatives; model has {self.J}")
+        avail_mask = None
+        if avail is not None:
+            avail_arr = np.asarray(avail)
+            if avail_arr.size:
+                if avail_arr.ndim == 1 and avail_arr.size == n_cases * n_alts:
+                    avail_arr = avail_arr.reshape(n_cases, n_alts)
+                avail_arr = np.asarray(avail_arr, dtype=float)
+                if avail_arr.shape != (n_cases, n_alts):
+                    raise ValueError(
+                        f"avail must have shape ({n_cases}, {n_alts})")
+                avail_mask = avail_arr > 0.0
+        if not self._tree:
+            raise RuntimeError(
+                "MultiLayerNestedLogit must be set up before computing probabilities")
 
-        if len(X.shape) != 3:
-            raise ValueError(f"X must be 3D (N, J, K). Got shape: {X.shape}")
+        def _forward_node(node):
+            lam = float(lambdas[node["lambda_index"]])
+            children = node["children"]
+            child_values = np.empty((n_cases, len(children)), dtype=float)
+            child_runtimes = []
+            child_probs = []
+            for c, child in enumerate(children):
+                if child["kind"] == "alt":
+                    alt = child["alt"]
+                    value = utilities[:, alt].copy()
+                    if avail_mask is not None:
+                        value = np.where(avail_mask[:, alt], value, -np.inf)
+                    child_values[:, c] = value
+                    p_full = np.zeros((n_cases, n_alts), dtype=float)
+                    p_full[:, alt] = 1.0
+                    child_probs.append(p_full)
+                    child_runtimes.append(None)
+                else:
+                    rt = _forward_node(child["node"])
+                    child_values[:, c] = rt["W"]
+                    child_probs.append(rt["P_full"])
+                    child_runtimes.append(rt)
+            z = child_values / lam
+            p_child, log_z = self._softmax_rows(z)
+            w_node = lam * log_z
+            p_full = np.zeros((n_cases, n_alts), dtype=float)
+            for c, child in enumerate(children):
+                if child["kind"] == "alt":
+                    p_full[:, child["alt"]] += p_child[:, c]
+                else:
+                    p_full += p_child[:, c, None] * child_probs[c]
+            return {
+                "lambda": lam,
+                "lambda_index": node["lambda_index"],
+                "children": children,
+                "child_rts": child_runtimes,
+                "child_values": child_values,
+                "p_child": p_child,
+                "logZ": log_z,
+                "W": w_node,
+                "P_full": p_full,
+                "alt_to_child": node["alt_to_child"],
+            }
 
-        N, J, K = X.shape
-        num_features_old = K
-        num_features = self.Kf + self.Kftrans  # Tota
-        if num_features_old != num_features:
-            raise ValueError('conceptual error. features do not match')
+        top_runtimes = [_forward_node(node) for node in self._tree]
+        w_top = np.column_stack([rt["W"] for rt in top_runtimes])
+        p_top, log_z_top = self._softmax_rows(w_top)
+        probs = np.zeros((n_cases, n_alts), dtype=float)
+        for i, rt in enumerate(top_runtimes):
+            probs += p_top[:, i, None] * rt["P_full"]
+        return utilities, probs, top_runtimes, p_top, log_z_top, lambdas
 
-        # Separate betas for features and lambdas
-        lambdas = betas[num_features:]  # Lambda coefficients for nests
-        betas_fixed = betas[:self.Kf]  # Coefficients for features
-        betas_trans = betas[self.Kf:(self.Kf + self.Kftrans)]
-        if not isinstance(self.fxtransidx, self.np.ndarray):
-            self.fxtransidx = self.np.array(self.fxtransidx, dtype=bool)
-        #fxtransidx = self.np.array(self.fxtransidx)  # Ensu
+    def compute_probabilities(self, betas, X, avail=None, return_logsum=False):
+        """Compute hierarchical nested-logit probabilities, shape ``(N, J)``."""
+        _, probs, _, _, log_z_top, _ = self._forward_tree(betas, X, avail)
+        if return_logsum:
+            return probs, log_z_top
+        return probs
 
-        X_fixed = X[:, :, ~self.fxtransidx]  # Variables not requiring transformation
+    def _loglik_and_gradient_full(self, betas, X, y, weights=None, avail=None):
+        betas = np.asarray(betas, dtype=float).ravel()
+        utilities, probs, top_runtimes, p_top, _, _ = (
+            self._forward_tree(betas, X, avail))
+        y_arr = np.asarray(y, dtype=float)
+        if y_arr.ndim == 1:
+            y_arr = y_arr.reshape(utilities.shape[0], int(self.J))
+        n_cases, n_alts = y_arr.shape
+        if n_cases != utilities.shape[0] or n_alts != utilities.shape[1]:
+            raise ValueError("y shape does not match X choice situations")
+        if weights is not None:
+            w_arr = np.asarray(weights, dtype=float)
+            if w_arr.ndim > 1:
+                w_arr = w_arr[:, 0]
+            if w_arr.size != n_cases:
+                raise ValueError(f"weights must have {n_cases} entries")
+            case_w = w_arr
+        else:
+            case_w = np.ones(n_cases, dtype=float)
+        chosen_prob = np.clip(np.sum(y_arr * probs, axis=1), 1e-300, None)
+        loglik = float(np.sum(case_w * np.log(chosen_prob)))
 
-        X_trans = X[:, :, self.fxtransidx]  # Variables r
-        X_transformed = self.trans_func(X_trans, betas_trans)
+        if self.Kftrans > 0:
+            grad_loglik = self._numerical_gradient_loglik(
+                betas, X, y_arr, case_w, avail)
+            return loglik, grad_loglik
 
-        # Concatenate fixed and transformed variables into a unified matrix
-        X_combined = self.np.concatenate([X_fixed, X_transformed], axis=2)
+        chosen = np.argmax(y_arr, axis=1)
+        root_map = np.full(int(self.J), -1, dtype=int)
+        for i, node in enumerate(self._tree):
+            for alt in node["all_alts"]:
+                root_map[alt] = i
+        chosen_top = root_map[chosen]
+        top_count = len(top_runtimes)
+        selected_top = np.zeros((n_cases, top_count), dtype=float)
+        valid_top = chosen_top >= 0
+        selected_top[np.arange(n_cases)[valid_top], chosen_top[valid_top]] = 1.0
+        alpha_top = selected_top - p_top
+        score_v = np.zeros((n_cases, int(self.J)), dtype=float)
+        score_lambda = np.zeros((n_cases, self.num_nests), dtype=float)
 
-        # Combine coefficients for fixed and transformed variables
-        betas_combined = self.np.concatenate([betas_fixed, betas_trans])
+        def _backward(rt, alpha):
+            lam = rt["lambda"]
+            p_child = rt["p_child"]
+            child_values = rt["child_values"]
+            children = rt["children"]
+            alt_to_child = rt["alt_to_child"]
+            safe_chosen = np.clip(chosen, 0, int(self.J) - 1)
+            child_index = alt_to_child[safe_chosen].astype(int).copy()
+            contains = child_index >= 0
+            n_children = len(children)
+            selected = np.zeros((n_cases, n_children), dtype=float)
+            if np.any(contains):
+                selected[np.arange(n_cases)[contains],
+                         child_index[contains]] = 1.0
+            finite_child = np.isfinite(child_values)
+            safe_values = np.where(finite_child, child_values, 0.0)
+            expected_child = np.sum(p_child * safe_values, axis=1)
+            selected_value = np.sum(selected * safe_values, axis=1)
+            own = np.where(
+                contains,
+                (expected_child - selected_value) / (lam * lam),
+                0.0,
+            )
+            log_z = rt["logZ"]
+            dW_dlam = np.where(
+                np.isfinite(log_z), log_z - expected_child / lam, 0.0)
+            score_lambda[:, rt["lambda_index"]] += own + alpha * dW_dlam
+            alpha_child = alpha[:, None] * p_child
+            if np.any(contains):
+                alpha_child = alpha_child + np.where(
+                    contains[:, None], (selected - p_child) / lam, 0.0)
+            for c, child in enumerate(children):
+                if child["kind"] == "alt":
+                    score_v[:, child["alt"]] += alpha_child[:, c]
+                else:
+                    _backward(rt["child_rts"][c], alpha_child[:, c])
 
-        # Compute utilities: U = X @ betas
-        utilities = self.np.einsum('njk,k->nj', X_combined, betas_combined)  # Shape: (N, J)
+        for i, rt in enumerate(top_runtimes):
+            _backward(rt, alpha_top[:, i])
 
-        def _compute_probs_recursive(nests, lambda_mapping, current_nest=None):
-            """
-            Recursively compute probabilities for each level of the hierarchy.
-            """
-            if current_nest is None:
-                # Top-level nests: combine probabilities from all nests
-                final_probs = self.np.zeros_like(utilities)  # Initialize probability array (N, J)
-                inclusive_values = []  # Store inclusive values for all top-level nests
-
-                for nest_name, nest in nests.items():
-                    # Compute probabilities for each top-level nest
-                    nest_probs, inclusive_value = _compute_probs_recursive(
-                        nest, lambda_mapping, current_nest=nest_name
-                    )
-                    final_probs += nest_probs  # Add probabilities for this nest
-                    inclusive_values.append(inclusive_value)
-
-                # Compute top-level probabilities using inclusive values
-                inclusive_values = self.np.column_stack(inclusive_values)  # Shape: (N, num_nests)
-                top_lambdas = self.np.array([lambdas[lambda_mapping[nest_name]] for nest_name in nests.keys()])
-                scaled_inclusive_values = inclusive_values * top_lambdas  # Scale inclusive values by lambda
-
-                # Apply log-sum-exp trick for numerical stability
-                max_scaled = self.np.max(scaled_inclusive_values, axis=1, keepdims=True)
-                top_probs = self.np.exp(scaled_inclusive_values - max_scaled) / self.np.sum(
-                    self.np.exp(scaled_inclusive_values - max_scaled), axis=1, keepdims=True
-                )  # Shape: (N, num_nests)
-
-                # Combine top-level and lower-level probabilities
-                final_probs_weighted = self.np.zeros_like(utilities)
-                for i, nest_name in enumerate(nests.keys()):
-                    nest_probs, _ = _compute_probs_recursive(nests[nest_name], lambda_mapping, current_nest=nest_name)
-                    final_probs_weighted += top_probs[:, i, self.np.newaxis] * nest_probs
-
-                return final_probs_weighted
-
-            if "alternatives" in nests:
-                # Leaf node: compute probabilities for alternatives in the current nest
-                alternatives = nests["alternatives"]
-                lambda_value = lambdas[lambda_mapping[current_nest]]
-
-                # Compute utilities for the alternatives in the current nest
-                utilities_nest = utilities[:, alternatives] / lambda_value
-
-                # Apply log-sum-exp trick for numerical stability
-                max_utilities = self.np.max(utilities_nest, axis=1, keepdims=True)
-                exp_utilities = self.np.exp(utilities_nest - max_utilities)
-                nest_probs = exp_utilities / self.np.sum(exp_utilities, axis=1, keepdims=True)
-
-                # Apply availability mask (if provided)
-                if avail is not None:
-                    nest_probs *= avail[:, alternatives]
-
-                # Compute inclusive value for the current nest
-                inclusive_value = max_utilities.squeeze() + self.np.log(self.np.sum(exp_utilities, axis=1))
-
-                # Create a full probability array with zeros for unused alternatives
-                full_probs = self.np.zeros_like(utilities)
-                full_probs[:, alternatives] = nest_probs  # Assign nest probabilities to the relevant alternatives
-
-                return full_probs, inclusive_value
-
-            elif "sub_nests" in nests:
-                # Parent node: compute probabilities for sub-nests
-                lambda_value = lambdas[lambda_mapping[current_nest]]
-                sub_nests = nests["sub_nests"]
-
-                inclusive_values = []  # Store inclusive values for all sub-nests
-                sub_probs = []  # Store probabilities for all sub-nests
-
-                for sub_nest_name, sub_nest in sub_nests.items():
-                    # Compute probabilities recursively for the sub-nest
-                    sub_nest_probs, inclusive_value = _compute_probs_recursive(
-                        sub_nest, lambda_mapping, current_nest=sub_nest_name
-                    )
-                    sub_probs.append(sub_nest_probs)
-                    inclusive_values.append(inclusive_value)
-
-                # Compute upper-level probabilities using inclusive values
-                inclusive_values = self.np.column_stack(inclusive_values)  # Shape: (N, num_sub_nests)
-                scaled_inclusive_values = inclusive_values * lambda_value  # Scale by lambda
-                max_scaled = self.np.max(scaled_inclusive_values, axis=1, keepdims=True)
-                upper_probs = self.np.exp(scaled_inclusive_values - max_scaled) / self.np.sum(
-                    self.np.exp(scaled_inclusive_values - max_scaled), axis=1, keepdims=True
-                )  # Shape: (N, num_sub_nests)
-
-                # Combine upper-level and lower-level probabilities
-                final_probs = self.np.zeros_like(utilities)
-                for i, sub_prob in enumerate(sub_probs):
-                    final_probs += upper_probs[:, i, self.np.newaxis] * sub_prob
-
-                # Compute inclusive value for the parent nest
-                inclusive_value = max_scaled.squeeze() + self.np.log(
-                    self.np.sum(self.np.exp(scaled_inclusive_values - max_scaled), axis=1))
-
-                return final_probs, inclusive_value
-
+        weighted_score_v = score_v * case_w[:, None]
+        X_arr = np.asarray(X, dtype=float)
+        X_fixed = X_arr[:, :, np.asarray(self.fxidx, dtype=bool)]
+        grad_base = np.einsum("nj,njk->k", weighted_score_v, X_fixed)
+        if grad_base.size != self._base_n_params:
+            if grad_base.size < self._base_n_params:
+                grad_base = np.concatenate([
+                    grad_base,
+                    np.zeros(self._base_n_params - grad_base.size),
+                ])
             else:
-                (print('test check mario'))
+                grad_base = grad_base[:self._base_n_params]
+        grad_lambda = np.sum(score_lambda * case_w[:, None], axis=0)
+        return loglik, np.concatenate([grad_base, grad_lambda])
 
-        # Compute probabilities starting from the top-level nests
-        final_probs = _compute_probs_recursive(self.nests, self.lambdas_mapping)
-        return final_probs
+    def _loglik_only(self, betas, X, y_arr, case_w, avail):
+        _, probs, *_ = self._forward_tree(betas, X, avail)
+        chosen_prob = np.clip(np.sum(y_arr * probs, axis=1), 1e-300, None)
+        return float(np.sum(case_w * np.log(chosen_prob)))
+
+    def _numerical_gradient_loglik(self, betas, X, y_arr, case_w, avail,
+                                   eps=1e-6):
+        betas = np.asarray(betas, dtype=float).ravel()
+        grad = np.zeros_like(betas)
+        for i in range(betas.size):
+            step = eps * max(1.0, abs(float(betas[i])))
+            if i >= self._base_n_params:
+                step = min(step, 0.25 * max(float(betas[i]), self._lambda_lower))
+            up = betas.copy()
+            down = betas.copy()
+            up[i] += step
+            down[i] -= step
+            grad[i] = (
+                self._loglik_only(up, X, y_arr, case_w, avail)
+                - self._loglik_only(down, X, y_arr, case_w, avail)
+            ) / (2.0 * step)
+        return grad
+
+    def get_loglik_and_gradient(self, betas, X, y, weights, avail):
+        loglik, grad_loglik = self._loglik_and_gradient_full(
+            np.asarray(betas, dtype=float), X, y, weights, avail)
+        if getattr(self, "return_grad", True):
+            return (-float(loglik), -np.asarray(grad_loglik, dtype=float))
+        return (-float(loglik),)
+
+    def _observed_covariance(self, betas, X, y, weights, avail, eps=1e-4):
+        betas = np.asarray(betas, dtype=float).ravel()
+        n_params = betas.size
+        steps = np.array(
+            [eps * max(1.0, abs(float(v))) for v in betas], dtype=float)
+        for i in range(self._base_n_params, n_params):
+            if betas[i] - steps[i] <= 0.0:
+                steps[i] = 0.25 * max(float(betas[i]), self._lambda_lower)
+
+        def score_nll(vector):
+            _, grad_loglik = self._loglik_and_gradient_full(
+                np.asarray(vector, dtype=float), X, y, weights, avail)
+            return -np.asarray(grad_loglik, dtype=float)
+
+        hess = np.empty((n_params, n_params), dtype=float)
+        for i in range(n_params):
+            step = np.zeros(n_params, dtype=float)
+            step[i] = steps[i]
+            hess[:, i] = (
+                score_nll(betas + step) - score_nll(betas - step)
+            ) / (2.0 * steps[i])
+        hess = (hess + hess.T) / 2.0
+        try:
+            return self._invert_information(hess), "observed", ""
+        except Exception as exc:
+            eigvals, eigvecs = np.linalg.eigh(hess)
+            cutoff = max(float(np.max(eigvals)), 0.0) * 1e-8 \
+                if eigvals.size else 0.0
+            keep = eigvals > cutoff
+            if not np.any(keep):
+                return None, "failed", f"Observed information matrix unusable: {exc}"
+            cov = (eigvecs[:, keep] / eigvals[keep]) @ eigvecs[:, keep].T
+            cov = (cov + cov.T) / 2.0
+            status = f"observed-rank-deficient({int(keep.sum())}/{n_params})"
+            return cov, status, f"Rank-deficient observed information matrix: {exc}"
+
+    def predict_proba(self, X=None, avail=None):
+        if getattr(self, "coeff_est", None) is None:
+            raise RuntimeError(
+                "MultiLayerNestedLogit must be fit before prediction")
+        if X is None:
+            if avail is None and hasattr(self, "ind_pred_prob"):
+                return np.asarray(self.ind_pred_prob, dtype=float)
+            X = self.X
+        if avail is None and X is self.X:
+            avail = self.avail
+        return np.asarray(
+            self.compute_probabilities(self.coeff_est, X, avail), dtype=float)
 
     def apply_combined_transformation(self, X, lambdas):
         """
@@ -1547,56 +1897,46 @@ class MultiLayerNestedLogit(MultinomialLogit):
         return X_transformed
 
     def summarise(self, file=None):
-        """
-        Summarize the model results, including multi-layer nests.
-        """
-
-
-
-
-        # Append nest-specific coefficient names
-        if hasattr(self, 'lambdas_mapping') and isinstance(self.lambdas_mapping, dict):
-            nest_coeffs = [f"lambda_{nest}" for nest in self.lambdas_mapping.keys()]
-            #nest_coeffs = 1 / (1 + np.exp(-nest_coeffs)) #TODO TRANSFORMATION, CHECK
-            #self.coeff_names = self.np.concatenate([self.coeff_names, nest_coeffs])
-            print(self.coeff_names)
-        #i need to transform self.coeff_est: to the new lambdas
-        #how
-        num_features = self.num_features
-        num_nests = self.num_nests
-
-        # Step 1: Copy the coefficients (from result or wherever you store them)
-        coeff_est = np.array(self.coeff_est, dtype=float)
-
-        # Step 2: Split them
-        betas = coeff_est[:num_features]
-        thetas = coeff_est[num_features:num_features + num_nests]
-
-        # Step 3: Transform lambdas
-        lambdas = 1 / (1 + np.exp(-thetas))
-
-        # Step 4: Merge back
-        self.coeff_est = np.concatenate([betas, lambdas])
-        super().summarise(file=file)
+        """Summarize the model results, including multi-layer nests."""
+        return super().summarise(file=file)
 
 
 class CrossNestedLogit(MultinomialLogit):
     """
     Cross-Nested Logit Model (inherits from MultinomialLogit).
-    Handles overlapping nest structures with membership parameters (ALPHA)
-    and nest scaling parameters (MU) to be estimated.
+
+    An alternative may belong to several nests.  With membership shares
+    ``a[j, m]`` that sum to one over the nests of ``j``, and one scale
+    ``mu[m] >= 1`` per nest (named ``lambda_<nest>``), the probabilities are
+
+        P(j | m) = (a[j,m] e^V[j])^mu[m] / S[m],   S[m] = sum_j (a[j,m] e^V[j])^mu[m]
+        P(m)     = S[m]^(1/mu[m]) / sum_l S[l]^(1/mu[l])
+        P(j)     = sum_m P(m) P(j | m)
+
+    ``mu = 1`` in every nest gives the multinomial logit, and disjoint nests
+    give the nested logit with ``mu = 1 / lambda``.  Note the direction: a
+    *larger* scale means closer substitutes, unlike ``NestedLogit``'s lambda.
+
+    One ``alpha`` is shared by every alternative that sits in more than one
+    nest: its share in the first nest listed is ``alpha``, and the nests after
+    that split ``1 - alpha`` equally.
+
+    Parameters are ordered [MNL parameters | one scale per nest | alpha].
     """
 
-    # Extends the STABLE MultinomialLogit without its own validation tests.
+    # Extends the STABLE MultinomialLogit without that class's evidence.
     __status__ = "BETA"
+    # On the class, not the instance: a module attribute blocks pickling.
+    np = np
 
-    def __init__(self):
-        super(CrossNestedLogit, self).__init__()
+    def __init__(self, _jax=None):
+        super(CrossNestedLogit, self).__init__(_jax)
         self.descr = "Cross-Nested Logit"
+        # ``fit`` reports the likelihood itself, without search penalties.
+        self._pure_mnl_information_criteria = True
         self.nests = None  # Nest definitions
-        self.lambda_mapping = {}  # Mapping for scaling parameters (MU)
-        self.alpha_index = None  # Shared alpha parameter index
-        self.cross_names = []  # Names for cross-nested parameters
+        self.lambda_mapping = {}  # Position of each nest's scale in ``betas``
+        self.alpha_index = None  # Position of the shared alpha in ``betas``
 
     def setup(self, X, y, varnames=None, alts=None, ids=None, nests=None, fit_intercept=False, **kwargs):
         # Starting betas are a draw: take the caller's seed when it has one so a
@@ -1605,146 +1945,186 @@ class CrossNestedLogit(MultinomialLogit):
         _seed = (int(_seed) if isinstance(_seed, (int, np.integer))
                  and not isinstance(_seed, bool) else 0)
         super().setup(X, y, varnames=varnames, alts=alts, ids=ids, fit_intercept=fit_intercept, **kwargs)
-        #overide method
+        # The scales and alpha are bounded.  This method also keeps the fit on
+        # this class's own likelihood: the others hand it to the inherited JAX
+        # ``optimize``, whose objective is the plain multinomial logit.
         self.method = 'L-BFGS-B'
         if not nests or not isinstance(nests, dict):
             raise ValueError("`nests` must be a dictionary representing the nest structure.")
 
         self.nests = nests
+        member = np.zeros((self.J, len(nests)), dtype=bool)
+        for m, (name, nest) in enumerate(nests.items()):
+            for alt in (nest["alternatives"] if isinstance(nest, dict) else nest):
+                if not 0 <= int(alt) < self.J:
+                    raise ValueError(f"nest {name!r}: alternative index {alt} "
+                                     f"is out of range 0..{self.J - 1}")
+                member[int(alt), m] = True
+        outside = np.flatnonzero(~member.any(axis=1))
+        if outside.size:
+            raise ValueError("every alternative must belong to a nest; "
+                             f"missing {outside.tolist()}")
+        self._member = member
+        self._overlap = member.sum(axis=1) > 1
+        self._first_nest = member & (np.cumsum(member, axis=1) == 1)
 
-        # Initialize lambda_mapping (one lambda per nest)
-        self.lambda_mapping = {nest_name: i +self.Kf for i, nest_name in enumerate(nests.keys())}
+        num_base = self.Kf + 2 * self.Kftrans  # Box-Cox terms carry an exponent
+        num_lambdas = len(nests)
+        self.lambda_mapping = {name: num_base + m for m, name in enumerate(nests)}
+        self.alpha_index = num_base + num_lambdas
 
-        # Initialize alpha index
-        self.alpha_index = self.Kf + self.Kftrans +len(self.lambda_mapping)  # Alpha comes after lambdas
-
-        # Total number of parameters: features + lambdas + alpha
-        num_features = self.Kf + self.Kftrans
-        num_lambdas = len(self.lambda_mapping)
-        num_alphas = 1  # One shared alpha
-        for i in range(num_lambdas):
-            self.cross_names.append(f'lamba {i}')
-        self.cross_names.append('lambda_mu')
-
-        # Initialize betas: features + lambdas + alpha, from this fit's own
+        # Initialize betas: features + scales + alpha, from this fit's own
         # seeded source instead of the process-wide np.random stream.
         rng = np.random.default_rng(_seed)
-        self.betas = self.np.concatenate(
-            [
-                rng.random(num_features) * 0.01,  # Small random values for features
-                rng.random(num_lambdas) + 1,      # Lambdas (initialized near 1)
-                [0.5],                            # Shared alpha (initialized to 0.5)
-            ]
-        )
-        feature_bounds = [(None, None)] * num_features
-        lambda_bounds = [(1, None)] * num_lambdas
-        alpha_bounds = [(0.01, 0.99)] * num_alphas
-        self.bounds = feature_bounds + lambda_bounds + alpha_bounds
+        features = rng.random(num_base) * 0.01
+        # The scale of a one-alternative nest cancels out of the likelihood,
+        # and alpha does nothing without an overlap: hold those where they are.
+        estimated = member.sum(axis=0) > 1
+        scales = np.where(estimated, rng.random(num_lambdas) + 1, 1.0)
+        self.betas = np.concatenate([features, scales, [0.5]])
+        self.bounds = (
+            [(None, None)] * num_base
+            + [(1, None) if free else (1, 1) for free in estimated]
+            + [(0.01, 0.99) if self._overlap.any() else (0.5, 0.5)])
 
-        # Debugging: Print parameter initialization
-        print(f"Initial betas: {self.betas}")
-        print(f"Lambda mapping: {self.lambda_mapping}")
-        print(f"Alpha index: {self.alpha_index}")
+    def _log_shares(self, alpha):
+        """Log membership shares, shape (J, M); zero outside the nest."""
+        others = np.maximum(self._member.sum(axis=1, keepdims=True) - 1, 1)
+        share = np.where(self._first_nest, alpha, (1 - alpha) / others)
+        return np.where(self._member & self._overlap[:, None], np.log(share), 0.0)
+
+    def _nest_terms(self, betas, X, avail):
+        """Log-space pieces of the probabilities, for N cases and M nests."""
+        num_base = self.alpha_index - len(self.nests)
+        mu = betas[num_base:self.alpha_index]
+        V = self._mnl_utility(betas[:num_base], X)
+        # u = log(a[j,m] e^V[j]); ``use`` drops non-members and unavailable ones.
+        u = V[:, :, None] + self._log_shares(betas[self.alpha_index])
+        use = np.broadcast_to(self._member, u.shape)
+        if avail is not None:
+            use = use & (avail > 0)[:, :, None]
+        w = np.where(use, mu * u, -np.inf)
+        logS = logsumexp(w, axis=1)  # (N, M); -inf for an empty nest
+        has_any = np.isfinite(logS)
+        within = np.exp(w - np.where(has_any, logS, 0.0)[:, None, :])  # P(j | m)
+        inclusive = logS / mu
+        upper = np.exp(inclusive - logsumexp(inclusive, axis=1, keepdims=True))  # P(m)
+        return mu, u, np.where(has_any, logS, 0.0), within, upper
 
     def compute_probabilities(self, betas, X, avail):
-        N, J, K = X.shape  # N: observations, J: alternatives, K: features
-
-        # Extract lambdas and alpha
-        lambdas = {name: betas[idx] for name, idx in self.lambda_mapping.items()}
-        alpha = max(0.2, min(betas[self.alpha_index], 0.8))
-
-        # Compute utilities
-        utilities = self.np.einsum("njk,k->nj", X, betas[:K])
-
-        # Compute inclusive values for each nest
-        inclusive_values = self.np.zeros((N, len(self.nests)))
-        for nest_idx, (nest_name, nest_info) in enumerate(self.nests.items()):
-            lambda_value = max(lambdas[nest_name], 1)
-            scaled_utilities = self.np.zeros_like(utilities)
-
-            for alt in nest_info["alternatives"]:
-                scaled_utilities[:, alt] += (alpha * utilities[:, alt]) / lambda_value
-
-            max_utilities = self.np.max(scaled_utilities, axis=1, keepdims=True)
-            exp_utilities = self.np.exp(scaled_utilities - max_utilities)
-            log_sum_exp = (max_utilities.squeeze() + self.np.log(self.np.sum(exp_utilities, axis=1))) / lambda_value
-            inclusive_values[:, nest_idx] = log_sum_exp
-
-        # Compute final probabilities
-        final_probs = self.np.zeros((N, J))
-        max_utility = self.np.max(utilities, axis=1, keepdims=True)
-        utilities -= max_utility  # Stabilize utilities
-
-        for j in range(J):
-            total_contribution = 0
-            for nest_idx, (nest_name, nest_info) in enumerate(self.nests.items()):
-                if j in nest_info["alternatives"]:
-                    total_contribution += inclusive_values[:, nest_idx] * (alpha / lambdas[nest_name])
-
-            final_probs[:, j] = self.np.exp(utilities[:, j] + total_contribution)
-
-        # Normalize probabilities
-        final_probs /= self.np.sum(final_probs, axis=1, keepdims=True)
-
-        # Apply availability mask if provided
-        if avail is not None:
-            final_probs *= avail
-
-        return final_probs
+        _, _, _, within, upper = self._nest_terms(np.asarray(betas, dtype=float), X, avail)
+        return np.einsum('njm,nm->nj', within, upper)
 
     def get_loglik_and_gradient(self, betas, X, y, weights=None, avail=None):
+        """Negative log-likelihood and, with ``return_grad``, its gradient."""
         self.total_fun_eval += 1
+        betas = np.asarray(betas, dtype=float)
+        mu, u, logS, within, upper = self._nest_terms(betas, X, avail)
+        joint = within * upper[:, None, :]  # P(j, m)
+        chosen = np.maximum(np.sum(y[:, :, None] * joint, axis=(1, 2)), 1e-300)
+        case_w = np.ones(len(chosen)) if weights is None else weights[:, 0]
+        loglik = float(np.sum(case_w * np.log(chosen)))
+        if not self.return_grad:
+            return (-loglik,)
 
-        # Compute probabilities
-        p = self.compute_probabilities(betas, X, avail)
-        #print(f"Probabilities: {p}")  # Debug probabilities
+        # ``post`` is P(m | chosen alternative).  ``score_u`` is the derivative
+        # with respect to u[j, m]; V and alpha act on the likelihood through u.
+        post = np.sum(y[:, :, None] * joint, axis=1) / chosen[:, None]
+        score_u = (post[:, None, :] * ((1 - mu) * within + mu * y[:, :, None]) - joint)
+        mean_u = np.sum(within * u, axis=1)
+        chosen_u = np.sum(y[:, :, None] * u, axis=1)
+        d_inclusive = mean_u / mu - logS / mu ** 2
+        score_mu = post * (d_inclusive + chosen_u - mean_u) - upper * d_inclusive
+        alpha = betas[self.alpha_index]
+        d_log_share = np.where(self._first_nest, 1 / alpha, -1 / (1 - alpha))
+        d_log_share = d_log_share * (self._member & self._overlap[:, None])
 
-        # Prevent probabilities from becoming exactly 0
-        p = self.np.maximum(p, 1e-15)
+        score_V = case_w[:, None] * score_u.sum(axis=2)
+        grad = np.concatenate([
+            self._utility_gradient(betas, X, score_V),
+            case_w @ score_mu,
+            [np.einsum('n,njm,jm->', case_w, score_u, d_log_share)]])
 
-        # Convert y to indices (assuming one-hot encoding for y)
-        y = self.np.argmax(y, axis=1)
+        # A gradient that only pushes against a bound does not count as slope.
+        lower, upper_bound = self._bound_arrays()
+        blocked = ((betas <= lower) & (grad < 0)) | ((betas >= upper_bound) & (grad > 0))
+        self.gtol_res = np.max(np.abs(np.where(blocked, 0.0, grad)))
+        return (-loglik, -grad)
 
-        # Compute log-likelihood per observation
-        loglik_obs = self.np.log(p[self.np.arange(len(y)), y])
+    def _utility_gradient(self, betas, X, score_V):
+        """Chain rule from the utilities to the features and Box-Cox terms."""
+        parts = [np.einsum('nj,njk->k', score_V, X[:, :, self.fxidx])]
+        if self.Kftrans > 0:
+            Kmax = self.Kf + self.Kftrans
+            X_trans = X[:, :, self.fxtransidx]
+            exponents = betas[Kmax:Kmax + self.Kftrans]
+            parts.append(np.einsum(
+                'nj,njk->k', score_V, self.trans_func(X_trans, exponents)))
+            parts.append(betas[self.Kf:Kmax] * np.einsum(
+                'nj,njk->k', score_V, self.transform_deriv(X_trans, exponents)))
+        return np.concatenate(parts)
 
-        #print(f"loglik_obs: {loglik_obs}")  # Debug log-likelihood per observation
+    def _bound_arrays(self):
+        lower = np.array([-np.inf if b[0] is None else b[0] for b in self.bounds])
+        upper = np.array([np.inf if b[1] is None else b[1] for b in self.bounds])
+        return lower, upper
 
-        # Handle weights
-        if weights is None:
-            weights = self.np.ones(len(y))
-        loglik = self.np.sum(loglik_obs*weights)
-        loglik = self.np.nan_to_num(loglik, -1000000, -1000000, -1000000)
+    def _observed_covariance(self, betas, X):
+        """Inverse observed information, as ``(matrix or None, status, message)``.
 
-        # Debugging: Print log-likelihood
-        print(f"Total Log-Likelihood: {loglik}")
-
-        # Placeholder for gradient computation (to be implemented)
-        grad = None
-
-        return (-loglik, -grad) if self.return_grad else (-loglik,)
-
-    def summarise(self, file=None):
+        A parameter held at a bound has no standard error, so it is treated as
+        fixed and its row stays zero.  So is alpha once every nest it touches
+        has scale 1, because the model is then a plain logit for any alpha.
         """
-        Summarize the model results, including cross-nested structure.
-        """
-        print(f"Summary of Cross-Nested Logit Model:")
-        print(f"Nests: {self.nests}")
-        print(f"Lambda mapping: {self.lambda_mapping}")
-        print(f"Alpha index: {self.alpha_index}")
-        self.coeff_names = self.np.concatenate([self.coeff_names, self.cross_names])
-        super().summarise(file=file)
-'''
-    def summarise(self, file=None):
-        """
-        Summarize the model results, including cross-nested structure.
-        """
-        print(f"Summary of Cross-Nested Logit Model:")
-        print(f"Nests: {self.nests}")
-        #print(f"Lambda coefficients (MU): {self.lambdas}")
-        #print(f"Nest membership parameters (ALPHA): {self.alphas}")
-        print('self')
-        #self.Xnames = [self.Xnames, self.nest_names]
-        self.coeff_names = self.np.concatenate([self.coeff_names, self.cross_names])
-        super().summarise(file=file)
-'''
+        lower, upper = self._bound_arrays()
+        held = (betas <= lower + 1e-6) | (betas >= upper - 1e-6)
+        scales_held = held[self.alpha_index - len(self.nests):self.alpha_index]
+        if scales_held[self._member[self._overlap].any(axis=0)].all():
+            held[self.alpha_index] = True
+        free = np.flatnonzero(~held)
+
+        columns = []
+        return_grad, self.return_grad = self.return_grad, True
+        try:
+            for i in free:
+                step = np.zeros_like(betas)
+                step[i] = 1e-5 * max(1.0, abs(betas[i]))
+                up, down = (self.get_loglik_and_gradient(
+                    betas + s, X, self.y, self.weights, self.avail)[1]
+                    for s in (step, -step))
+                columns.append((up - down)[free] / (2 * step[i]))
+        finally:
+            self.return_grad = return_grad
+        names = [self._parameter_names()[i] for i in np.flatnonzero(held)]
+        message = f"held at a bound or not identified: {', '.join(names)}" if names else ''
+        try:
+            inverse = self._invert_information(np.array(columns))
+        except Exception as exc:
+            return None, 'failed', f'Observed information unusable: {exc}'
+        covariance = np.zeros((len(betas), len(betas)))
+        covariance[np.ix_(free, free)] = inverse
+        return covariance, 'observed', message
+
+    def _parameter_names(self):
+        num_base = self.alpha_index - len(self.nests)
+        base = [str(name) for name in self.Xnames][:num_base]
+        base += [f"lambda.{name}" for name in base[self.Kf:]][:num_base - len(base)]
+        return base + [f"lambda_{nest}" for nest in self.nests] + ["alpha"]
+
+    def fit(self, **kwargs):
+        X = kwargs.get('X', self.X)
+        result = self.optimizer(
+            kwargs.get('betas', self.betas), X, self.y, self.weights, self.avail,
+            self.maxiter, self.ftol, self.gtol, self.jac)
+        self._accept_stationary_point(result, X)
+
+        self.Hinv, self.covariance_status, self.covariance_message = (
+            self._observed_covariance(np.asarray(result['x'], dtype=float), X)
+            if self.return_hess else (None, 'not_requested', ''))
+        result['hess_inv'] = self.Hinv
+
+        p = self.compute_probabilities(result['x'], X, self.avail)
+        self.ind_pred_prob = p
+        self.choice_pred_prob = p
+        self.pred_prob = np.mean(p, axis=0)
+        self.post_process(result, self._parameter_names(), X.shape[0])
