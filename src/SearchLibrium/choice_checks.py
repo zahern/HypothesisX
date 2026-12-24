@@ -28,6 +28,9 @@ import numpy as np
 #: Within-choice-set correlation from which two terms count as one variable.
 CORRELATION_LIMIT = 0.95
 
+#: Fewer alternatives than this can share a ranking with the choices by chance.
+MIN_RANKED_ALTERNATIVES = 6
+
 
 @dataclass(frozen=True)
 class Finding:
@@ -47,9 +50,6 @@ def _is_component(total, part, available) -> bool:
     """
     used = available & (total != 0)
     on = used & (part != 0)
-    # Most pairs differ in the first few cases already.
-    if not np.allclose(part[:20][on[:20]], total[:20][on[:20]]):
-        return False
     if not on.any() or np.any(part[available & ~on] != 0):
         return False
     if not np.allclose(part[on], total[on]):
@@ -59,17 +59,27 @@ def _is_component(total, part, available) -> bool:
 
 def check_terms(X, names: Sequence[str], availability=None,
                 correlation_limit: float = CORRELATION_LIMIT) -> list[Finding]:
-    """Check the utility terms of a design with shape (cases, alternatives, terms)."""
+    """Check the utility terms of a design with shape (cases, alternatives, terms).
+
+    Values of unavailable alternatives are ignored and may be blank.
+    """
     X = np.asarray(X, float)
     names = list(names)
     if X.ndim != 3 or X.shape[2] != len(names):
         raise ValueError("X must have shape (cases, alternatives, len(names))")
     available = (np.ones(X.shape[:2], bool) if availability is None
                  else np.asarray(availability, bool))
+    X = np.where(available[..., None], X, 0.0)
+    blank = ~np.isfinite(X).all(axis=(0, 1))
+    if blank.any():
+        raise ValueError("missing or infinite values in "
+                         + ", ".join(np.array(names, str)[blank]))
     weight = available / available.sum(axis=1, keepdims=True)
     centred = (X - np.einsum("nj,njk->nk", weight, X)[:, None, :])[available]
     length = np.sqrt((centred ** 2).sum(axis=0))
-    scale = np.sqrt((X[available] ** 2).sum(axis=0))
+    values = X[available]
+    product = values.T @ values
+    scale = np.sqrt(np.diag(product))
     flat = length <= 1e-10 * np.maximum(scale, 1.0)
     findings = [Finding("no_variation", (names[k],),
                         f"{names[k]} does not vary within any choice set, so "
@@ -78,12 +88,16 @@ def check_terms(X, names: Sequence[str], availability=None,
                 for k in np.flatnonzero(flat)]
     unit = centred / np.where(flat, 1.0, length)
     correlation = unit.T @ unit
+    # A part p of a total t has p * t == p * p everywhere.  Few pairs meet even
+    # the sum of that, so the row-by-row comparison runs for those only.
+    may_be_part = np.isclose(product, np.diag(product), rtol=1e-4, atol=0.0)
     for i in range(len(names)):
         for j in range(i + 1, len(names)):
             if flat[i] or flat[j]:
                 continue
             for total, part in ((i, j), (j, i)):
-                if _is_component(X[..., total], X[..., part], available):
+                if may_be_part[total, part] and _is_component(
+                        X[..., total], X[..., part], available):
                     t, p = names[total], names[part]
                     findings.append(Finding(
                         "component", (t, p),
@@ -131,9 +145,9 @@ def duplicate_alternatives(names: Sequence, distances) -> list[Finding]:
 
 def _outcome_derived(frame, terms, alternative, choice) -> list[Finding]:
     """Alternative attributes that rank alternatives as the choices do."""
-    by_alternative = frame.groupby(alternative)
+    by_alternative = frame.groupby(alternative, observed=True)
     chosen = by_alternative[choice].sum()
-    if chosen.nunique() < 3:
+    if len(chosen) < MIN_RANKED_ALTERNATIVES or chosen.nunique() < 3:
         return []
     findings = []
     for term in terms:
@@ -151,7 +165,8 @@ def _outcome_derived(frame, terms, alternative, choice) -> list[Finding]:
 
 
 def _mixed_people(frame, person, columns) -> list[Finding]:
-    varying = frame.groupby(person)[list(columns)].nunique(dropna=False) > 1
+    varying = frame.groupby(person, observed=True)[list(columns)].nunique(
+        dropna=False) > 1
     return [Finding("mixed_people", (column,),
                     f"{column} changes within {int(varying[column].sum())} "
                     f"value(s) of {person}: either {column} is recorded "
@@ -163,21 +178,24 @@ def _mixed_people(frame, person, columns) -> list[Finding]:
 def check_choice_data(frame, terms: Sequence[str], *, case: str,
                       alternative: str, choice: str, person: str | None = None,
                       person_columns: Sequence[str] = (),
-                      max_cases: int = 5000) -> list[Finding]:
+                      max_cells: int = 20_000_000) -> list[Finding]:
     """Check a long data frame with one row per case and available alternative.
 
     ``person_columns`` are fixed traits such as age group or gender; they are
-    used to test whether ``person`` really identifies one person.  The terms are
-    compared on at most ``max_cases`` evenly spaced cases, to bound the memory.
+    used to test whether ``person`` really identifies one person.  To bound the
+    memory, terms are compared on evenly spaced cases once cases x alternatives
+    x terms exceeds ``max_cells``.
     """
     terms = list(terms)
+    if frame[[case, alternative]].isna().any(axis=None):
+        raise ValueError(f"missing values in {case} or {alternative}")
     if frame.duplicated([case, alternative]).any():
         raise ValueError("an alternative appears twice in a choice set")
-    if not (frame.groupby(case)[choice].sum() == 1).all():
+    if not (frame.groupby(case, observed=True)[choice].sum() == 1).all():
         raise ValueError("each case needs exactly one chosen alternative")
     rows, cases = frame[case].factorize()
     columns, alternatives = frame[alternative].factorize()
-    step = -(-len(cases) // max_cases)
+    step = -(-len(cases) * len(alternatives) * max(len(terms), 1) // max_cells)
     used = rows % step == 0
     rows, columns = rows[used] // step, columns[used]
     X = np.zeros((rows.max() + 1, len(alternatives), len(terms)))
@@ -185,6 +203,11 @@ def check_choice_data(frame, terms: Sequence[str], *, case: str,
     X[rows, columns] = frame.loc[used, terms].to_numpy(float)
     available[rows, columns] = True
     findings = check_terms(X, terms, available)
+    if step > 1:
+        # A rare term can look constant in the cases that were compared.
+        by_case = frame.groupby(case, observed=True)
+        findings = [f for f in findings if f.kind != "no_variation"
+                    or by_case[f.terms[0]].nunique().max() <= 1]
     findings += _outcome_derived(frame, terms, alternative, choice)
     if person is not None:
         findings += _mixed_people(frame, person, person_columns)

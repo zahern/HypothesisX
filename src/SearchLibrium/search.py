@@ -1892,15 +1892,17 @@ class Search():
             frame['__case'] = np.asarray(param.choice_id)
             frame['__alt'] = np.asarray(param.alt_var)
             # ``choices`` is a 0/1 indicator or the label of the chosen alternative.
-            choices = np.asarray(param.choices)
-            frame['__chosen'] = (choices == 1).astype(int)
+            choices = pd.Series(np.asarray(param.choices))
+            frame['__chosen'] = choices.eq(1).astype(int)
             if not (frame.groupby('__case')['__chosen'].sum() == 1).all():
                 frame['__chosen'] = (
                     choices.astype(str) == frame['__alt'].astype(str)).astype(int)
+            if param.avail is not None:
+                frame = frame[np.asarray(param.avail).astype(bool)]
             findings = check_choice_data(frame, names, case='__case',
                                          alternative='__alt', choice='__chosen')
         except Exception as e:  # noqa: BLE001 - ordered or unusual layouts
-            logging.debug("[_check_candidate_terms] skipped: %s", e)
+            logging.info("Candidate term checks skipped: %s", e)
             return
         for finding in findings:
             logging.warning("[ChoiceCheck] %s", finding.message)
@@ -2080,7 +2082,7 @@ class Search():
 
     def _subset_vifs(self, varlist):
         """VIF of each variable given only the others in ``varlist``."""
-        cols = [v for v in varlist if v in self._corr_matrix.columns]
+        cols = [v for v in dict.fromkeys(varlist) if v in self._corr_matrix.columns]
         corr = self._corr_matrix.loc[cols, cols].dropna(how='all')
         cols = list(corr.index)
         if len(cols) < 2:

@@ -1022,7 +1022,7 @@ for finding in check_choice_data(
 | `component` | A total is entered next to one of its own parts (`AC + AS` and `AS`), so the part's coefficient is a difference, not an effect |
 | `interchangeable` | Two terms correlate at 0.95 or more within choice sets |
 | `no_variation` | A term is constant within every choice set |
-| `outcome_derived` | An attraction measure ranks alternatives as the observed choices do; it may have been counted from them |
+| `outcome_derived` | An attraction measure ranks alternatives as the observed choices do; it may have been counted from them (needs six or more alternatives) |
 | `mixed_people` | A fixed trait changes within a person id, so grouped folds and clustered errors may be wrong |
 
 `duplicate_alternatives(names, distances)` lists alternatives that may be one

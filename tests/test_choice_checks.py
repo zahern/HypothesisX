@@ -170,6 +170,45 @@ def test_row_order_does_not_matter(frame):
         == {"interchangeable"}
 
 
+def test_blank_values_of_unavailable_alternatives_do_not_hide_a_problem(rng):
+    x = rng.normal(size=(N, J))
+    X = np.stack([x, x + 1e-6 * rng.normal(size=x.shape)], axis=-1)
+    available = np.ones((N, J), bool)
+    available[:, -1] = False
+    X[~available] = np.nan
+    assert kinds(check_terms(X, ["a", "b"], available)) == {"interchangeable"}
+
+
+def test_missing_values_are_refused_instead_of_passing_unchecked(frame):
+    frame["copy"] = frame["distance"]
+    frame.loc[3, "copy"] = np.nan
+    with pytest.raises(ValueError, match="copy"):
+        check_choice_data(frame, ["distance", "copy"], **ROLES)
+
+
+def test_missing_ids_are_refused(frame):
+    frame["trip"] = frame["trip"].astype(float)
+    frame.loc[0, "trip"] = np.nan
+    with pytest.raises(ValueError, match="missing"):
+        check_choice_data(frame, ["distance"], **ROLES)
+
+
+def test_a_few_alternatives_cannot_show_that_a_measure_is_outcome_derived():
+    """Three modes share a ranking by chance one time in six."""
+    chosen = np.repeat([0, 1, 2], [10, 20, 30])
+    data = pd.DataFrame({"trip": np.repeat(np.arange(60), 3),
+                         "zone": np.tile([0, 1, 2], 60)})
+    data["chosen"] = (data["zone"] == chosen[data["trip"]]).astype(int)
+    data["comfort"] = data["zone"].map({0: 0.1, 1: 0.5, 2: 0.7})
+    assert check_choice_data(data, ["comfort"], **ROLES) == []
+
+
+def test_thinning_large_data_does_not_invent_a_constant_term(frame):
+    frame["rare"] = ((frame["trip"] == 1) & (frame["zone"] == 2)).astype(float)
+    assert check_choice_data(frame, ["distance", "rare"], max_cells=N * J // 2,
+                             **ROLES) == []
+
+
 # -- one AC and one AS -------------------------------------------------------
 
 @pytest.fixture
@@ -252,6 +291,7 @@ def test_search_keeps_one_of_a_group_of_interchangeable_variables(rng):
     search._precompute_correlations()
     kept = search.remove_collinear_vars(list(df))
     assert "cost" in kept and len(kept) == 2
+    assert search.remove_collinear_vars(["cost", "a0", "cost"]) == ["cost", "a0", "cost"]
 
 
 @pytest.mark.parametrize("coding", ["indicator", "label"])
@@ -276,3 +316,21 @@ def test_search_warns_about_misleading_candidates_at_the_start(frame, caplog, co
     assert "trips_here ranks the alternatives" in text
     # Individual-specific variables are constant within a choice set by design.
     assert "age does not vary" not in text
+
+
+def test_search_ignores_the_values_of_unavailable_alternatives(frame, caplog):
+    """A shared filler such as 999 would make unrelated terms look alike."""
+    from SearchLibrium.search import Parameters
+    rng = np.random.default_rng(3)
+    frame["cost"] = rng.uniform(1, 9, len(frame))
+    available = ((frame["chosen"] == 1) | (rng.random(len(frame)) < 0.7)).astype(int)
+    names = ["distance", "cost"]
+    frame.loc[available == 0, names] = 999.0
+    param = Parameters(
+        criterions=[["bic", -1]], df=frame, varnames=names, asvarnames=names,
+        isvarnames=[], choice_id=frame["trip"], ind_id=frame["person"],
+        alt_var=frame["zone"], choice_set=sorted(frame["zone"].unique()),
+        choices=frame["chosen"], avail=available.to_numpy(), models=["multinomial"])
+    with caplog.at_level("INFO"):
+        Search(param)
+    assert "[ChoiceCheck]" not in caplog.text
