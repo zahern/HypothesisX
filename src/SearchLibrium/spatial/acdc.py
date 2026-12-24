@@ -88,6 +88,19 @@ def expanded_acdc2(
     return ACDC2Features(complement, substitute, accessibility, b.copy(), ids.copy(), names)
 
 
+def pool_acdc2(features: ACDC2Features) -> ACDC2Features:
+    """Sum the attribute classes into one ``AC_all`` and one ``AS_all`` term.
+
+    Facility classes usually share one geography, so their accessibility terms
+    are close to one variable and a term per class cannot be told apart.
+    """
+    return ACDC2Features(
+        *(values.sum(axis=1, keepdims=True) for values in (
+            features.complement, features.substitute,
+            features.accessibility, features.attributes)),
+        features.site_ids, ("all",))
+
+
 def select_acdc2_attributes(
     attributes: np.ndarray,
     attribute_names: Sequence[str],

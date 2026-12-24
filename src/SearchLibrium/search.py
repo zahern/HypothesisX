@@ -79,8 +79,10 @@ try:
     from ordered_logit import OrderedLogitLong
     from multinomial_nested import NestedLogit, MultiLayerNestedLogit
     import misc
+    from choice_checks import check_choice_data
     from addicty import Dict
 except ImportError:
+    from .choice_checks import check_choice_data
     from .misc import list_of_zeros, make_list
     from .MixedLogit import MixedLogit
     from .multinomial_logit import MultinomialLogit
@@ -1874,7 +1876,36 @@ class Search():
 
         # Pre-compute pairwise correlations & VIF for collinearity-aware solution generation
         self._precompute_correlations()
+        self._check_candidate_terms()
     # }
+
+    def _check_candidate_terms(self):
+        """Log candidates that would fit but be misread (see choice_checks).
+
+        Only warnings: a search over a pool may use any one of them safely.
+        """
+        param = self.param
+        try:
+            names = [v for v in param.asvarnames if v in param.df.columns
+                     and pd.api.types.is_numeric_dtype(param.df[v])]
+            frame = param.df[names].reset_index(drop=True)
+            frame['__case'] = np.asarray(param.choice_id)
+            frame['__alt'] = np.asarray(param.alt_var)
+            # ``choices`` is a 0/1 indicator or the label of the chosen alternative.
+            choices = pd.Series(np.asarray(param.choices))
+            frame['__chosen'] = choices.eq(1).astype(int)
+            if not (frame.groupby('__case')['__chosen'].sum() == 1).all():
+                frame['__chosen'] = (
+                    choices.astype(str) == frame['__alt'].astype(str)).astype(int)
+            if param.avail is not None:
+                frame = frame[np.asarray(param.avail).astype(bool)]
+            findings = check_choice_data(frame, names, case='__case',
+                                         alternative='__alt', choice='__chosen')
+        except Exception as e:  # noqa: BLE001 - ordered or unusual layouts
+            logging.info("Candidate term checks skipped: %s", e)
+            return
+        for finding in findings:
+            logging.warning("[ChoiceCheck] %s", finding.message)
 
     ''' ---------------------------------------------------------- '''
     ''' Function. Pre-compute pairwise Pearson correlations and    '''
@@ -2006,16 +2037,21 @@ class Search():
         removed = set()
 
         # ── Step 1: VIF-based removal ─────────────────────────────
-        for var in list(active):
-            if var in removed or var in protected:
-                continue
-            vif = self._vif_scores.get(var, 0.0)
-            if vif > self._vif_threshold:
-                removed.add(var)
-                logging.info(
-                    "[CollinearityConstraint] Removed '%s' (VIF=%.1f > %.1f)",
-                    var, vif, self._vif_threshold,
-                )
+        # One at a time, recomputing after each removal: the members of a
+        # collinear group all have a high VIF because of each other, so the
+        # scores of the full pool would remove every one and lose the effect.
+        while True:
+            vifs = self._subset_vifs([v for v in active if v not in removed])
+            high = {v: s for v, s in vifs.items()
+                    if s > self._vif_threshold and v not in protected}
+            if not high:
+                break
+            var = max(high, key=high.get)
+            removed.add(var)
+            logging.info(
+                "[CollinearityConstraint] Removed '%s' (VIF=%.1f > %.1f)",
+                var, high[var], self._vif_threshold,
+            )
 
         # ── Step 2: Pairwise correlation removal ──────────────────
         for va, vb, r in self._high_corr_pairs:
@@ -2043,6 +2079,17 @@ class Search():
 
         filtered = [v for v in active if v not in removed]
         return filtered if filtered else list(varlist)   # fallback: never return empty
+
+    def _subset_vifs(self, varlist):
+        """VIF of each variable given only the others in ``varlist``."""
+        cols = [v for v in dict.fromkeys(varlist) if v in self._corr_matrix.columns]
+        corr = self._corr_matrix.loc[cols, cols].dropna(how='all')
+        cols = list(corr.index)
+        if len(cols) < 2:
+            return {}
+        # The small ridge keeps exact duplicates finite (and very large).
+        corr = corr[cols].to_numpy(float) + 1e-10 * np.eye(len(cols))
+        return dict(zip(cols, np.diag(np.linalg.inv(corr))))
 
     ''' ---------------------------------------------------------- '''
     ''' Function. Check model prerequisites before fitting.        '''
