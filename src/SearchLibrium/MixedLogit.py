@@ -1268,6 +1268,7 @@ class MixedLogit(DiscreteChoiceModel):
                 and self.minimise_func is None):
             jax_result = self.optimize_jax(betas, draws, drawstrans)
             if jax_result is not None:
+                jax_result['shrinkage'] = self._jax_shrinkage(jax_result['x'])
                 # ── L-BFGS-B polish for stable Hessian ──────────────────
                 # JAX Hessian through 500 simulation draws is often near-
                 # singular; scipy's L-BFGS-B quasi-Newton Hessian is much
@@ -1294,6 +1295,7 @@ class MixedLogit(DiscreteChoiceModel):
                         if (polish.get('fun', float('inf'))
                                 < jax_result.get('fun', float('inf')) + 0.1):
                             jax_result.update(polish)
+                            jax_result['shrinkage'] = self._shrinkage_at(polish.x)
                             jax_result['hess_inv'] = getattr(polish, 'hess_inv', None)
                     except Exception:
                         pass
@@ -1432,6 +1434,23 @@ class MixedLogit(DiscreteChoiceModel):
         self._refresh_corr_from_varlist()
         self.post_process(result, self.Xnames, self.N)
     # }
+
+    def _shrinkage_at(self, betas):
+        return self._shrinkage_from_objective(self._get_loglik_gradient, betas)
+
+    def _jax_shrinkage(self, betas):
+        """Penalties ``_jax_mxl_negloglik`` adds: no lasso on this route.
+
+        Read from what the kernel is actually given, because a subclass kernel
+        may take no penalty at all, whatever the model's attributes say.
+        """
+        given = self._jax_negloglik_extra_kwargs()
+        betas = np.asarray(betas, dtype=float)
+        start = int(self.Kf + self.Kr + self.Kchol
+                    + given.get('Kgrad', 0) + given.get('Kgrad_w', 0))
+        sds = betas[start:start + int(self.Kbw)]
+        return (float(given.get('reg_penalty') or 0.0) * np.sum(betas ** 2)
+                + float(given.get('sd_penalty') or 0.0) * np.sum(sds ** 2))
 
     def get_hessian(self, x, func, eps=1e-8):
         # {

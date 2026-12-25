@@ -321,9 +321,16 @@ def _print_dashboard(solver, best_sol, algorithm='SA'):
             return str(v)
 
     marker = lambda n: '◄ criterion' if n in crit_names else ''
-    print(row('Log-likelihood', fmt(best_sol.get('loglik'))))
-    print(row('AIC',            fmt(best_sol.get('aic')),    marker('aic')))
-    print(row('BIC',            fmt(best_sol.get('bic')),    marker('bic')))
+    # The model reports the likelihood of the data; the solution holds what the
+    # search ranked on, which also charges shrinkage and insignificant terms.
+    model = best_sol.get('model')
+    for label, name in (('Log-likelihood', 'loglik'), ('AIC', 'aic'), ('BIC', 'bic')):
+        ranked = best_sol.get(name)
+        reported = getattr(model, name, None)
+        reported = ranked if reported is None else reported
+        print(row(label, fmt(reported), marker(name)))
+        if name in crit_names and fmt(ranked) != fmt(reported):
+            print(row(f'{label} (search score)', fmt(ranked)))
     if best_sol.get('mae') is not None:
         print(row('MAE',        fmt(best_sol.get('mae')),    marker('mae')))
 

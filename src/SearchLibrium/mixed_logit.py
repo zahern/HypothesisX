@@ -803,6 +803,9 @@ class MixedLogit(DiscreteChoiceModel):
         self.post_process(result, self.Xnames, self.N)
     # }
 
+    def _shrinkage_at(self, betas):
+        return self._shrinkage_from_objective(self._get_loglik_gradient, betas)
+
     def release_memory(self):
         """Drop prob_full if not explicitly saved. Safe between GA candidates."""
         if not getattr(self, "save_prob_full", False):

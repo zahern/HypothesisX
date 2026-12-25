@@ -222,6 +222,11 @@ class MultinomialLogit(DiscreteChoiceModel):
     ''' ---------------------------------------------------------- '''
     ''' Function.                                                  '''
     ''' ---------------------------------------------------------- '''
+    def _shrinkage_at(self, betas):
+        return self._shrinkage_from_objective(
+            lambda b: self.get_loglik_and_gradient(
+                b, self.X, self.y, self.weights, self.avail), betas)
+
     def compute_hessian_inverse_dummy(self, grad):
         return None
 
@@ -610,7 +615,9 @@ class MultinomialLogit(DiscreteChoiceModel):
             logp = np.sum(self.y * utility, axis=1) - logsumexp(masked, axis=1)
             if self.weights is not None:
                 logp = logp * self.weights[:, 0]
-            result['fun'] = -float(np.sum(logp))
+            pure = -float(np.sum(logp))
+            result['shrinkage'] = max(float(result['fun']) - pure, 0.0)
+            result['fun'] = pure + result['shrinkage']
 
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # Save predicted and observed probabilities to display in summary

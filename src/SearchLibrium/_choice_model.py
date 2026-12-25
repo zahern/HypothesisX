@@ -256,6 +256,23 @@ def get_backend(jax=True):
 ''' ---------------------------------------------------------- '''
 ''' CLASS FOR ESTIMATION OF DISCRETE CHOICE MODEL              '''
 ''' ---------------------------------------------------------- '''
+def ranking_measures(model):
+    """AIC, BIC and log-likelihood a specification search ranks ``model`` on.
+
+    ``model.loglik``, ``model.aic`` and ``model.bic`` describe the fit alone.
+    A search also charges for shrinkage and for insignificant coefficients;
+    this adds those charges back, so reporting the likelihood of the data does
+    not change which specification a search prefers.
+    """
+    cost = float(getattr(model, 'ranking_cost', 0.0) or 0.0)
+    aic = getattr(model, 'aic', None)
+    bic = getattr(model, 'bic', None)
+    loglik = getattr(model, 'loglik', None)
+    return (float('inf') if aic is None else aic + 2 * cost,
+            float('inf') if bic is None else bic + 2 * cost,
+            float('-inf') if loglik is None else loglik - cost)
+
+
 class DiscreteChoiceModel(ABC):
 # {
     """ Docstring """
@@ -568,7 +585,10 @@ class DiscreteChoiceModel(ABC):
     # {
         self.converged = _result_get(result, 'success', False)
         self.coeff_est = _result_get(result, 'x')
-        self.loglik = -_result_get(result, 'fun', np.nan)
+        # ``fun`` is what the optimiser minimised, shrinkage included.  The
+        # estimates stay shrunk; the reported fit is the likelihood alone.
+        self.shrinkage_penalty = self._applied_shrinkage(result)
+        self.loglik = -_result_get(result, 'fun', np.nan) + self.shrinkage_penalty
         self.total_iter = _result_get(result, 'nit', 0)
 
         self.estim_time_sec = time() - self.fit_start_time
@@ -711,10 +731,12 @@ class DiscreteChoiceModel(ABC):
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         non_sigs = self.num_of_exceeding_pvalues(self.pvalues, getattr(self, 'pval_threshold', 0.05))
         #print('log like is before', self.loglik)
-        if not getattr(self, '_pure_mnl_information_criteria', False):
-            self.loglik -= non_sigs*self.pval_penalty # penalise the non-sigs
-        logging.info('applying pval')
-        #print('log like is', self.loglik)
+        # Charged to the search ranking only (``ranking_measures``).
+        if getattr(self, '_pure_mnl_information_criteria', False):
+            self.selection_penalty = self.ranking_cost = 0.0
+        else:
+            self.selection_penalty = float(non_sigs * self.pval_penalty)
+            self.ranking_cost = self.shrinkage_penalty + self.selection_penalty
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # Compute aic and bic
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -743,7 +765,8 @@ class DiscreteChoiceModel(ABC):
         if (not getattr(self, '_pure_mnl_information_criteria', False)
                 and bool(getattr(self, 'converged', True))
                 and (not std_err_estimated or np.all(np.abs(self.stderr) < 1e-8))):
-            sv_penalty = max(200.0, min(0.05 * abs(self.bic), 2000.0))
+            sv_penalty = max(200.0, min(
+                0.05 * abs(self.bic + 2 * self.ranking_cost), 2000.0))
             self.aic += sv_penalty
             self.bic += sv_penalty
             self._singularity_penalised = True
@@ -1645,6 +1668,39 @@ class DiscreteChoiceModel(ABC):
     ''' Function. Regularization of the loglike                       '''
     ''' Flag affects whether penalty is added or subtracted           '''
     ''' ------------------------------------------------------------- '''
+    def _applied_shrinkage(self, result):
+        """Shrinkage contained in ``result.fun``, in log-likelihood units.
+
+        A fitting route that knows what it added records it as
+        ``shrinkage``; otherwise ask the model (``_shrinkage_at``).
+        """
+        recorded = _result_get(result, 'shrinkage')
+        if recorded is None:
+            recorded = self._shrinkage_at(_result_get(result, 'x'))
+        return float(recorded)
+
+    def _shrinkage_at(self, betas):
+        """Shrinkage this model's own objective adds; none by default."""
+        return 0.0
+
+    def _shrinkage_from_objective(self, objective, betas):
+        """Difference the penalties make to ``objective`` at ``betas``.
+
+        Evaluating the objective twice stays right for subclasses that
+        override the likelihood and drop, or repeat, the penalty.
+        """
+        saved = dict(self.__dict__)
+        try:
+            penalised = objective(betas)[0]
+            for name in ('reg_penalty', 'l1_penalty', 'l2_penalty', 'sd_penalty'):
+                if name in saved:
+                    setattr(self, name, 0.0)
+            difference = float(penalised - objective(betas)[0])
+        finally:
+            self.__dict__.clear()
+            self.__dict__.update(saved)
+        return difference if np.isfinite(difference) else 0.0
+
     def regularize_loglik(self, betas, negative=False):
     # {
         penalty = self.reg_penalty * np.sum(np.square(betas))
@@ -2010,6 +2066,8 @@ class DiscreteChoiceModel(ABC):
 
             p("  In-Sample")
             p(f"  LOGLIK = {self.loglik:.0f}  |  AIC = {self.aic:.0f}  |  BIC = {self.bic:.0f}  |  McFadden Adj.R²: = {adjlik:.3f}")
+            if getattr(self, 'shrinkage_penalty', 0.0) > 1e-6:
+                p(f"  Estimates are shrunk; the shrinkage penalty ({self.shrinkage_penalty:.1f}) is not in LOGLIK, AIC or BIC")
             mae = getattr(self, 'mae', None)
             if mae is not None:
                 p("")
@@ -2227,6 +2285,8 @@ class DiscreteChoiceModel(ABC):
         
         p("  In-Sample")
         p(f"  LOGLIK = {self.loglik:.0f}  |  AIC = {self.aic:.0f}  |  BIC = {self.bic:.0f}  |  McFadden Adj.R²: = {adjlik:.3f}")
+        if getattr(self, 'shrinkage_penalty', 0.0) > 1e-6:
+            p(f"  Estimates are shrunk; the shrinkage penalty ({self.shrinkage_penalty:.1f}) is not in LOGLIK, AIC or BIC")
         
         if self.mae is not None:
             p("")

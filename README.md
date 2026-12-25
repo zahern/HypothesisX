@@ -174,7 +174,7 @@ best["asvars"]      # e.g. ['gcost', 'wait']     – included alternative-specif
 best["isvars"]      # e.g. ['income']            – included individual-specific vars
 best["randvars"]    # e.g. {'gcost': 'n'}        – random parameters + distributions
 best["bcvars"]      # Box–Cox transformed variables
-best["bic"]         # objective values: bic / aic / loglik / mae
+best["bic"]         # what the search ranked on: bic / aic / loglik / mae
 best["converged"]   # True
 model = best["model"]                     # the fitted model object itself
 list(zip(model.coeff_names, model.coeff_est, model.pvalues))   # coefficients & p-values
@@ -612,6 +612,15 @@ and `alts` / `ids` the per-row alternative labels / observation ids.
 
 Fitted models expose: `coeff_est`, `coeff_names`, `stderr`, `zvalues`, `pvalues`,
 `loglik`, `aic`, `bic`, `converged`, and `summarise()` for a formatted report.
+
+`loglik`, `aic` and `bic` describe the data alone, in every model. Penalties used
+while fitting or searching are taken back out: `shrinkage_penalty` holds what
+`reg_penalty` / `l2_penalty`, `l1_penalty` and `sd_penalty` cost at the estimates,
+and `selection_penalty` the `pval_penalty` (default 5) per insignificant
+coefficient. A search still ranks on the charged values, so `best["bic"]` can be
+larger than `best["model"].bic`. The estimates themselves stay shrunk; set the
+penalties to 0 and refit to get maximum-likelihood estimates and standard errors.
+A `[singularity]` warning still means a surcharge was added to `aic` and `bic`.
 
 For standalone MNL, `avail` is a binary long-format availability mask. Each
 choice set must contain an available alternative and the chosen alternative

@@ -385,6 +385,11 @@ def make_numba_minimiser(model):
             # redo this fit the standard way instead of reporting garbage.
             return _scipy_fallback(x0, f"diverged (start={f0:.6g}, "
                                        f"end={_fun:.6g}, success={_ok})")
+        # What ``_negloglik_nb`` added to ``fun``: ridge and SD, no lasso.
+        _x = np.asarray(_res['x'], dtype=float)
+        _sds = _x[Kf + Kr + Kchol:Kf + Kr + Kchol + Kbw]
+        _res['shrinkage'] = float(
+            reg * np.sum(_x ** 2) + sdp * np.sum(_sds ** 2))
         return _res
 
     return _numba_minimiser

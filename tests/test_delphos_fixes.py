@@ -95,8 +95,9 @@ def test_pval_penalty_reaches_a_mixed_logit(data):
         [Term("time"), Term("cost", distribution="n")])
     assert pure.model == "mixed_logit"
     insignificant = sum(p > 0.05 for p in pure.pvalues.values())
-    assert pure.loglik == pytest.approx(
-        penalised.loglik + 5.0 * insignificant, rel=1e-9)
+    assert insignificant >= 1
+    assert pure.loglik == pytest.approx(penalised.loglik, rel=1e-9)
+    assert pure.reward > penalised.reward
 
 
 # ---------------------------------------------------------------------------
