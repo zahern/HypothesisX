@@ -150,7 +150,7 @@ markers = [
 ]
 
 [tool.bumpver]
-current_version = "0.0.328"
+current_version = "0.0.329"
 version_pattern = "MAJOR.MINOR.PATCH"
 commit_message = "[skip ci] Bump version {old_version} -> {new_version}"
 commit = true
