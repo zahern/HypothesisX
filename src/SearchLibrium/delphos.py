@@ -64,10 +64,12 @@ import numpy as np
 import pandas as pd
 
 try:  # pragma: no cover - package import
+    from ._choice_model import ranking_measures
     from .MixedLogit import MixedLogit
     from .multinomial_logit import MultinomialLogit
     from .spec_grammar import SpecSpace, Term, delphos_reward, sign_violations
 except ImportError:  # pragma: no cover - flat import when run from source
+    from _choice_model import ranking_measures
     from MixedLogit import MixedLogit
     from multinomial_logit import MultinomialLogit
     from spec_grammar import SpecSpace, Term, delphos_reward, sign_violations
@@ -212,10 +214,11 @@ class SpecEnvironment:
     pval_penalty
         Log-likelihood penalty per coefficient with p above the estimator's
         threshold (0.05), handed to the estimator after it is set up.  The
-        estimator's own default is 5.  ``0.0`` makes ``loglik``, ``aic``,
-        ``bic`` and therefore the reward pure likelihood -- the quantity a
-        specification search should maximise -- while ``None`` keeps the
-        estimator default and so leaves earlier results reproducible.
+        estimator's own default is 5.  It is charged to the reward only;
+        ``loglik``, ``aic`` and ``bic`` never contain it.  ``0.0`` makes the
+        reward pure likelihood -- the quantity a specification search should
+        maximise -- while ``None`` keeps the estimator default and so leaves
+        earlier searches reproducible.
     structural
         Variables every specification must contain, typically the alternative
         specific constants.  Episodes start from these terms and no ``change``
@@ -1012,7 +1015,7 @@ class SpecEnvironment:
             model = self._setup_mxl(X, names, randvars, start)
             model.fit()
             self.optimisations += 1
-            if best is None or float(model.loglik) > float(best.loglik):
+            if best is None or ranking_measures(model)[2] > ranking_measures(best)[2]:
                 best = model
         return best
 
@@ -1131,7 +1134,7 @@ class SpecEnvironment:
             violations = sign_violations(coeffs, expected)
 
         reward = delphos_reward(
-            loglik, self.null_loglik, self.n_obs, k,
+            float(ranking_measures(model)[2]), self.null_loglik, self.n_obs, k,
             converged=converged, behavioural_ok=not violations,
             metric=self.metric, invalid_reward=self.invalid_reward,
         )

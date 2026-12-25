@@ -2006,7 +2006,11 @@ class ExplodedLogit:
         
         self.params = result.x
         self.converged = result.success
-        self.loglik = -result.fun
+        self.shrinkage_penalty = float(
+            self.reg_penalty * np.sum(np.square(result.x))
+            + self.l1_penalty * np.sum(np.abs(result.x)))
+        self.ranking_cost = self.shrinkage_penalty
+        self.loglik = float(-result.fun) + self.shrinkage_penalty
         self.result = result
         self._compute_se()
         return self

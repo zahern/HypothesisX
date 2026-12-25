@@ -656,6 +656,10 @@ def score_spec(model, hessian=None, bic=None, min_share=0.01,
     kw = dict(penalty_kwargs or {})
     pen = identification_penalty(rep_u, **kw) + identification_penalty(rep_m,
                                                                        **kw)
+    if bic is None:
+        # What the fit was charged for shrinkage stays in the score, not in
+        # the reported BIC.
+        pen += 2 * float(getattr(model, "ranking_cost", 0.0) or 0.0)
     base = (float(bic) if bic is not None
             else float(getattr(model, "bic", np.nan)))
     out = base + pen if np.isfinite(base) else pen

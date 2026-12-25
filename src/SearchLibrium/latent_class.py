@@ -532,6 +532,22 @@ class LatentClassMixedLogit(DiscreteChoiceModel):
             return self.l1_penalty * sum(float(np.sum(np.abs(np.asarray(b)))) for b in betas)
         return self.l1_penalty * float(np.sum(np.abs(np.asarray(betas))))
 
+    def _report_loglik(self, penalised):
+        """Report the likelihood of the data at the fitted parameters.
+
+        ``penalised`` is the value the fit maximised, which is what a search
+        keeps ranking on.  Call before the classes are sorted: sorting changes
+        the membership reference class and with it the size of the penalty.
+        """
+        betas, gammas = self.class_betas, self.class_gammas
+        self.shrinkage_penalty = (
+            self._regularize_l2_betas(betas) + self._regularize_l1_betas(betas)
+            + self._regularize_l2_gammas(gammas)
+            + self._regularize_l1_gammas(gammas))
+        self.loglik = self.shrinkage_penalty + self._squarem_loglik(
+            betas, self.class_probs, gammas)
+        self.ranking_cost = self.loglik - float(penalised)
+
     def _regularize_l2_gammas(self, gammas):
         if gammas is None or self.l2_penalty == 0:
             return 0.0
@@ -1652,7 +1668,7 @@ class LatentClassMixedLogit(DiscreteChoiceModel):
         self.class_probs = best_result["class_probs"]
         self.class_gammas = best_result["gammas"]
         self.posterior = best_result["posterior"]
-        self.loglik = best_result["loglik"]
+        self._report_loglik(best_result["loglik"])
         self.converged = best_result["converged"]
         self.total_iter = best_result["iterations"]
         self.em_method = em_method
@@ -1821,7 +1837,7 @@ class LatentClassMixedLogit(DiscreteChoiceModel):
         else:
             self.class_gammas = None
 
-        self.loglik = -float(result.fun)
+        self._report_loglik(-float(result.fun))
         self.converged = result.success
 
         self.coeff_est = np.concatenate([np.asarray(b).ravel() for b in betas_flat])

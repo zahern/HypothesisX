@@ -1784,7 +1784,7 @@ class ExperimentAssistant:
                 "Last solution",
                 "-------------",
                 f"model       : {self.solution.get('model_n')}",
-                f"BIC         : {self.solution.get('bic')}",
+                f"BIC         : {getattr(self.solution.get('model'), 'bic', None) or self.solution.get('bic')}",
                 f"converged   : {self.solution.get('converged')}",
                 f"AS variables: {self.solution.get('asvars')}",
                 f"IS variables: {self.solution.get('isvars')}",

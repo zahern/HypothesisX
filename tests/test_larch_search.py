@@ -99,9 +99,10 @@ def test_larch_honours_the_search_pval_penalty(data):
     """An insignificant parameter costs what ``pval_penalty`` says, not the
     model default, or native and Larch candidates rank on different scales."""
     df = data.assign(x=np.random.default_rng(0).normal(size=len(data)))
-    free = _search(df).evaluate_larch_mnl(_sol())[-1]["model"]
-    taxed = _search(df, pval_penalty=7.0).evaluate_larch_mnl(_sol())[-1]["model"]
-    lost = free.loglik - taxed.loglik
+    free = _search(df).evaluate_larch_mnl(_sol())
+    taxed = _search(df, pval_penalty=7.0).evaluate_larch_mnl(_sol())
+    assert taxed[-1]["model"].loglik == pytest.approx(free[-1]["model"].loglik)
+    lost = free[2] - taxed[2]
     assert lost > 0 and lost % 7.0 == pytest.approx(0.0, abs=1e-6)
 
 

@@ -79,9 +79,11 @@ try:
     from ordered_logit import OrderedLogitLong
     from multinomial_nested import NestedLogit, MultiLayerNestedLogit
     import misc
+    from _choice_model import ranking_measures
     from choice_checks import check_choice_data
     from addicty import Dict
 except ImportError:
+    from ._choice_model import ranking_measures
     from .choice_checks import check_choice_data
     from .misc import list_of_zeros, make_list
     from .MixedLogit import MixedLogit
@@ -4068,7 +4070,7 @@ class Search():
             if model.converged or _nearly or getattr(self.param, 'verbose_convergence', False):
                 model.summarise()
             else:
-                loglik = solution.get('loglik', float('nan'))
+                loglik = getattr(model, 'loglik', float('nan'))
                 gnorm  = getattr(model, 'gtol_res', '?')
                 p(f"  [accepted, not fully converged]  loglik={loglik:.3f}"
                 f"  grad_norm={gnorm}"
@@ -5746,9 +5748,10 @@ class Search():
     ''' Function. Apply the Parameters-level p-value penalty to a   '''
     ''' freshly built model.                                       '''
     '''                                                            '''
-    ''' The estimator penalises the likelihood by ``pval_penalty``  '''
-    ''' per insignificant coefficient *before* it forms AIC and BIC '''
-    ''' (default 5), so significance is baked into the fit numbers. '''
+    ''' ``ranking_measures`` charges ``pval_penalty`` (default 5)   '''
+    ''' per insignificant coefficient to the values a search ranks  '''
+    ''' on, so significance is baked into the ranking; the fit the  '''
+    ''' model itself reports is not charged.                        '''
     ''' That is the paper's acceptance rule for Delphos, and         '''
     ''' ``SpecEnvironment`` can already override it, but a search    '''
     ''' ranking purely on fit has no way to switch it off from the   '''
@@ -6103,7 +6106,7 @@ class Search():
         sol['coeff'] = model.betas #tring this
         
         converged = model.converged
-        aic, bic, loglik = model.aic, model.bic, model.loglik
+        aic, bic, loglik = ranking_measures(model)
 
         # REMOVE: pvals, pvals_member = model.pvalues, []
         # REMOVE: coeff, coeff_names = model.coeff_est, model.coeff_names
@@ -6203,8 +6206,7 @@ class Search():
                 num_classes=num_classes, panels=panels,
                 tn_signs=tn_signs)
             model.boxcox_lambda = float(lam)
-            if best is None or float(getattr(model, 'bic', np.inf)) < float(
-                    getattr(best, 'bic', np.inf)):
+            if best is None or ranking_measures(model)[1] < ranking_measures(best)[1]:
                 best = model
         return best
 
@@ -6298,9 +6300,7 @@ class Search():
         sol['coeff'] = model.coeff_est
         sol['model_n'] = 'larch_latent_class'
         return (
-            getattr(model, 'aic', float('inf')),
-            getattr(model, 'bic', float('inf')),
-            getattr(model, 'loglik', float('-inf')),
+            *ranking_measures(model),
             float('inf'),
             sol.get('asvars', []), sol.get('isvars', []),
             {}, self.define_bc_vars(sol), sol.get('corvars', []),
@@ -6446,7 +6446,7 @@ class Search():
         sol['coeff'] = model.coeff_est
         sol['model_n'] = 'hybrid_choice'
         converged = bool(getattr(model, 'converged', False))
-        aic, bic, loglik = model.aic, model.bic, model.loglik
+        aic, bic, loglik = ranking_measures(model)
         if self.mae_is_an_objective():
             self._hybrid_mae(model, all_vars, is_vars, latent_spec, asc_ind, sol)
         mae = getattr(model, 'mae', None)
@@ -6596,7 +6596,7 @@ class Search():
         sol['model'] = model
         sol['coeff'] = model.betas
         converged = model.converged
-        aic, bic, loglik = model.aic, model.bic, model.loglik
+        aic, bic, loglik = ranking_measures(model)
         bc_vars = [var for var in bc_vars if var not in self.param.isvarnames]
         rand_vars, cor_vars = {}, []
         if self.mae_is_an_objective():
@@ -6626,7 +6626,7 @@ class Search():
         sol['model'] = model
         sol['coeff'] = model.betas
         converged = model.converged
-        aic, bic, loglik = model.aic, model.bic, model.loglik
+        aic, bic, loglik = ranking_measures(model)
         bc_vars = [var for var in bc_vars if var not in self.param.isvarnames]
         rand_vars, cor_vars = {}, []
         if self.mae_is_an_objective():
@@ -6672,7 +6672,7 @@ class Search():
         sol['model'] = model
         sol['coeff'] = model.coeff_est
         converged = model.converged
-        aic, bic, loglik = model.aic, model.bic, model.loglik
+        aic, bic, loglik = ranking_measures(model)
         if self.mae_is_an_objective():
             self._larch_mae('LarchMixedLogit', model, all_vars, is_vars, bc_vars, asc_ind,
                             randvars=rand_vars if isinstance(rand_vars, dict) else {},
@@ -6746,7 +6746,7 @@ class Search():
         sol['model'] = model  # Store the model object
         sol['coeff'] = model.coeff_est
         converged = model.converged
-        aic, bic, loglik = model.aic, model.bic, model.loglik
+        aic, bic, loglik = ranking_measures(model)
         # REMOVED: coeff, coeff_names = model.coeff_est, model.coeff_names
         # REMOVED: pvals, pvals_member = model.pvalues, []
         #alts = self.param.alt_var
@@ -6875,9 +6875,7 @@ class Search():
             except Exception as exc:
                 print(f"[LC] standard errors unavailable for this candidate: {exc}")
 
-        aic = getattr(model, 'aic', float('inf'))
-        bic = getattr(model, 'bic', float('inf'))
-        loglik = getattr(model, 'loglik', float('-inf'))
+        aic, bic, loglik = ranking_measures(model)
 
         mae = float('inf')
 
@@ -6932,7 +6930,7 @@ class Search():
         sol['model'] = model
         sol['coeff'] = model.coeff_est
         converged = model.converged
-        aic, bic, loglik = model.aic, model.bic, model.loglik
+        aic, bic, loglik = ranking_measures(model)
         # Handle MAE if it's an objective
         if self.mae_is_an_objective():
             _df_test = self.param.df_test if self.param.df_test is not None else self.param.df
@@ -7001,9 +6999,7 @@ class Search():
         sol['coeff'] = model.coeff_est
         converged = model.converged
 
-        aic = getattr(model, 'aic', float('inf'))
-        bic = getattr(model, 'bic', float('inf'))
-        loglik = getattr(model, 'loglik', float('-inf'))
+        aic, bic, loglik = ranking_measures(model)
         mae = getattr(model, 'mae', float('inf'))
 
         tuple_ = (aic, bic, loglik, mae, as_vars, is_vars, randvars, [], [], converged, sol)
@@ -7041,7 +7037,7 @@ class Search():
         sol['model'] = model
         sol['coeff'] = model.coeff_est
         converged = model.converged
-        aic, bic, loglik = model.aic, model.bic, model.loglik
+        aic, bic, loglik = ranking_measures(model)
 
 # Handle MAE if it's an objective
         if self.mae_is_an_objective():
@@ -7176,7 +7172,7 @@ class Search():
         sol['model']  = model
         sol['coeff']  = model.coeff_est if hasattr(model, 'coeff_est') else model.beta
         converged     = model.converged
-        aic, bic, loglik = model.aic, model.bic, model.loglik
+        aic, bic, loglik = ranking_measures(model)
         rand_vars, cor_vars = {}, []
 
         if self.mae_is_an_objective():
@@ -7234,8 +7230,7 @@ class Search():
                 _fb_mae = getattr(_fb, 'mae', float('inf'))
                 if _fb_mae is None or not np.isfinite(float(_fb_mae)):
                     _fb_mae = float('inf')
-                return (getattr(_fb, 'aic', float('inf')), getattr(_fb, 'bic', float('inf')),
-                        getattr(_fb, 'loglik', -float('inf')), _fb_mae,
+                return (*ranking_measures(_fb), _fb_mae,
                         as_vars, is_vars, {}, bc_vars, [], getattr(_fb, 'converged', False), sol)
             except Exception as e2:
                 print(f"[MixedRRM] fallback RRM also failed: {e2}")
@@ -7247,9 +7242,7 @@ class Search():
         # Report the same scale as the names: ``beta`` holds the log-sd.
         sol['coeff'] = getattr(model, 'coeff_est', None)
         converged    = getattr(model, 'converged', False)
-        aic          = getattr(model, 'aic',    float('inf'))
-        bic          = getattr(model, 'bic',    float('inf'))
-        loglik       = getattr(model, 'loglik', -float('inf'))
+        aic, bic, loglik = ranking_measures(model)
 
         # Out-of-sample MAE by *prediction* (no refit): score the test design
         # with the train-fitted theta. A full simulated refit per candidate
@@ -7315,7 +7308,7 @@ class Search():
         sol['model'] = model
         sol['coeff'] = model.coeff_est
         converged = model.converged
-        aic, bic, loglik = model.aic, model.bic, model.loglik
+        aic, bic, loglik = ranking_measures(model)
         alts = self.param.alt_var
         rand_vars, cor_vars = {}, []
 
@@ -7443,7 +7436,7 @@ class Search():
         sol['model'] = model
         sol['coeff'] = model.get_coeff()
         converged = model.converged
-        aic, bic, loglik = model.aic, model.bic, model.loglik
+        aic, bic, loglik = ranking_measures(model)
         alts = self.param.alt_var
         rand_vars, cor_vars = {}, []
 
@@ -7537,7 +7530,7 @@ class Search():
         sol['model'] = model
         sol['coeff'] = model.get_coeff()
         converged = model.converged
-        aic, bic, loglik = model.aic, model.bic, model.loglik
+        aic, bic, loglik = ranking_measures(model)
         alts = self.param.alt_var
 
         # Handle MAE if it's an objective

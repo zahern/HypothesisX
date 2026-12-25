@@ -358,7 +358,7 @@ class MixedNested(MixedLogit):
         post = SimpleNamespace(
             success=bool(result.success), x=self.coeff_est,
             fun=float(result.fun), nit=int(getattr(result, "nit", 0)),
-            hess_inv=hess_inv, stderr=None)
+            hess_inv=hess_inv, stderr=None, shrinkage=0.0)
         # The flat parameter names include lambda names; MixedLogit's
         # Xnames otherwise match the [Bf | Br_b | chol | Br_w] block.
         names = [str(v) for v in np.asarray(self.Xnames).ravel()]
